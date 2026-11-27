@@ -5,12 +5,14 @@
 //! process lifecycle and the exit codes, with no dependency on installed
 //! agents.
 
+use std::collections::VecDeque;
+use std::ffi::OsStr;
 use std::path::{Path, PathBuf};
 use std::time::Duration;
 
 use tempfile::TempDir;
 
-use super::{HELP, check_connected, run_with, sanitize, strip_ansi};
+use super::{HELP, Outcome, check_connected, run_with, sanitize, setup_with, strip_ansi};
 use crate::acp::protocol::{AgentCapabilities, AuthMethod, InitializeResponse};
 use crate::acp::sim::{self, SimOptions};
 use crate::config::{AgentProfile, Config};
@@ -389,4 +391,441 @@ async fn a_timed_out_agent_is_killed_without_leaving_children() {
         !status.success(),
         "the agent process {pid} must not survive the timeout"
     );
+}
+
+// --- pmp agents setup -------------------------------------------------------
+
+/// A console with scripted answers. Prompts are recorded so the tests can
+/// assert what the user was shown; `None` at the end means end of input.
+struct Scripted {
+    terminal: bool,
+    answers: VecDeque<Option<String>>,
+    prompts: Vec<String>,
+}
+
+impl Scripted {
+    fn new(terminal: bool, answers: &[&str]) -> Self {
+        Self {
+            terminal,
+            answers: answers
+                .iter()
+                .map(|answer| Some((*answer).to_string()))
+                .collect(),
+            prompts: Vec::new(),
+        }
+    }
+
+    fn prompts(&self) -> String {
+        self.prompts.join("")
+    }
+}
+
+impl super::Console for Scripted {
+    fn is_terminal(&self) -> bool {
+        self.terminal
+    }
+
+    fn prompt(&mut self, prompt: &str) -> Result<Option<String>, String> {
+        self.prompts.push(prompt.to_string());
+        Ok(self.answers.pop_front().unwrap_or(None))
+    }
+}
+
+fn write(path: &Path, text: &str) {
+    std::fs::create_dir_all(path.parent().unwrap()).unwrap();
+    std::fs::write(path, text).unwrap();
+}
+
+fn setup_sandbox() -> (TempDir, PathBuf) {
+    let dir = tempfile::tempdir().expect("a temporary directory");
+    let config_file = dir.path().join("pmp").join("config.toml");
+    (dir, config_file)
+}
+
+fn setup(config_file: &Path, args: &[&str], console: &mut Scripted) -> Outcome {
+    let args: Vec<String> = args.iter().map(|arg| arg.to_string()).collect();
+    setup_with(
+        &config(""),
+        config_file,
+        &args,
+        Some(OsStr::new("/nonexistent-pmp-path")),
+        console,
+    )
+}
+
+fn setup_with_config(
+    config: &Config,
+    config_file: &Path,
+    args: &[&str],
+    console: &mut Scripted,
+) -> Outcome {
+    let args: Vec<String> = args.iter().map(|arg| arg.to_string()).collect();
+    setup_with(
+        config,
+        config_file,
+        &args,
+        Some(OsStr::new("/nonexistent-pmp-path")),
+        console,
+    )
+}
+
+fn read_or_empty(path: &Path) -> String {
+    std::fs::read_to_string(path).unwrap_or_default()
+}
+
+#[test]
+fn setup_without_a_terminal_requires_agent_and_yes() {
+    let (_dir, config_file) = setup_sandbox();
+    let mut console = Scripted::new(false, &[]);
+
+    let no_agent = setup(&config_file, &[], &mut console);
+    assert_eq!(no_agent.code, 1);
+    assert!(no_agent.stderr.contains("--agent <id>"), "{no_agent:?}");
+
+    let no_yes = setup(&config_file, &["--agent", "codex"], &mut console);
+    assert_eq!(no_yes.code, 1);
+    assert!(no_yes.stderr.contains("--yes"), "{no_yes:?}");
+    assert!(!config_file.exists(), "nothing may be written");
+
+    let dry_run = setup(
+        &config_file,
+        &["--agent", "codex", "--dry-run"],
+        &mut console,
+    );
+    assert_eq!(dry_run.code, 0, "{dry_run:?}");
+    assert!(!config_file.exists(), "a dry run must not write");
+}
+
+#[test]
+fn setup_creates_a_catalog_profile_non_interactively() {
+    let (_dir, config_file) = setup_sandbox();
+    let mut console = Scripted::new(false, &[]);
+
+    let outcome = setup(&config_file, &["--agent", "codex", "--yes"], &mut console);
+
+    assert_eq!(outcome.code, 0, "{outcome:?}");
+    let text = read_or_empty(&config_file);
+    assert!(text.contains("[agents.codex]"), "{text}");
+    assert!(text.contains("command = \"codex-acp\""), "{text}");
+    assert!(
+        outcome.stdout.contains("Created profile 'codex'"),
+        "{}",
+        outcome.stdout
+    );
+    assert!(
+        outcome.stdout.contains("pmp agents test codex"),
+        "{}",
+        outcome.stdout
+    );
+    assert!(
+        outcome.stdout.contains("npm install -g"),
+        "a missing agent must show its install instructions:\n{}",
+        outcome.stdout
+    );
+    assert_eq!(console.prompts(), "", "there is no terminal to ask");
+}
+
+#[test]
+fn setup_is_idempotent_and_keeps_manual_edits() {
+    let (_dir, config_file) = setup_sandbox();
+    let mut console = Scripted::new(false, &[]);
+    setup(&config_file, &["--agent", "codex", "--yes"], &mut console);
+
+    let edited = format!("{}# added by hand\n", read_or_empty(&config_file));
+    std::fs::write(&config_file, &edited).unwrap();
+
+    let outcome = setup(&config_file, &["--agent", "codex", "--yes"], &mut console);
+
+    assert_eq!(outcome.code, 0, "{outcome:?}");
+    assert!(
+        outcome.stdout.contains("already configured"),
+        "{}",
+        outcome.stdout
+    );
+    assert_eq!(read_or_empty(&config_file), edited);
+}
+
+#[test]
+fn setup_dry_run_shows_the_profile_and_writes_nothing() {
+    let (_dir, config_file) = setup_sandbox();
+    let mut console = Scripted::new(false, &[]);
+
+    let outcome = setup(
+        &config_file,
+        &["--agent", "gemini", "--dry-run"],
+        &mut console,
+    );
+
+    assert_eq!(outcome.code, 0, "{outcome:?}");
+    assert!(!config_file.exists(), "a dry run must not create the file");
+    assert!(
+        outcome.stdout.contains("[agents.gemini]") && outcome.stdout.contains("args = [\"--acp\"]"),
+        "{}",
+        outcome.stdout
+    );
+    assert!(
+        outcome.stdout.contains("dry run: nothing written"),
+        "{}",
+        outcome.stdout
+    );
+}
+
+#[test]
+fn setup_creates_a_custom_profile() {
+    let (_dir, config_file) = setup_sandbox();
+    let mut console = Scripted::new(false, &[]);
+
+    let outcome = setup(
+        &config_file,
+        &[
+            "--agent",
+            "custom",
+            "--name",
+            "reviewer",
+            "--command",
+            "/usr/bin/reviewer",
+            "--args",
+            "[\"--acp\", \"--verbose\"]",
+            "--yes",
+        ],
+        &mut console,
+    );
+
+    assert_eq!(outcome.code, 0, "{outcome:?}");
+    let text = read_or_empty(&config_file);
+    assert!(text.contains("[agents.reviewer]"), "{text}");
+    assert!(text.contains("command = \"/usr/bin/reviewer\""), "{text}");
+    assert!(text.contains("args = [\"--acp\", \"--verbose\"]"), "{text}");
+}
+
+#[test]
+fn setup_validates_custom_options_before_writing() {
+    let (_dir, config_file) = setup_sandbox();
+    let mut console = Scripted::new(false, &[]);
+    let cases: &[(&[&str], &str)] = &[
+        (
+            &["--agent", "custom", "--name", "x", "--yes"],
+            "custom agents need --command",
+        ),
+        (
+            &["--agent", "custom", "--command", "x", "--yes"],
+            "custom agents need --name",
+        ),
+        (
+            &[
+                "--agent",
+                "custom",
+                "--name",
+                "bad name",
+                "--command",
+                "x",
+                "--yes",
+            ],
+            "not valid",
+        ),
+        (
+            &[
+                "--agent",
+                "custom",
+                "--name",
+                "x",
+                "--command",
+                "x",
+                "--args",
+                "nope",
+                "--yes",
+            ],
+            "TOML array",
+        ),
+        (
+            &["--agent", "codex", "--command", "x", "--yes"],
+            "only valid with --agent custom",
+        ),
+        (&["--agent", "nope", "--yes"], "supported agents"),
+        (
+            &["--agent", "codex", "--wat", "--yes"],
+            "unknown setup option",
+        ),
+    ];
+    for (args, message) in cases {
+        let outcome = setup(&config_file, args, &mut console);
+        assert_eq!(outcome.code, 1, "{args:?} should fail: {outcome:?}");
+        assert!(
+            outcome.stderr.contains(message),
+            "{args:?}: expected {message:?} in {:?}",
+            outcome.stderr
+        );
+        assert!(!config_file.exists(), "{args:?} must not write");
+    }
+}
+
+#[test]
+fn setup_help_lists_setup_and_test() {
+    let (_dir, config_file) = setup_sandbox();
+    let mut console = Scripted::new(false, &[]);
+
+    for args in [&["--help"][..], &["help"][..]] {
+        let outcome = setup(&config_file, args, &mut console);
+        assert_eq!(outcome.code, 0);
+        assert_eq!(outcome.stdout, HELP);
+    }
+    assert!(HELP.contains("setup"), "{HELP}");
+    assert!(HELP.contains("--dry-run"), "{HELP}");
+    assert!(HELP.contains("test [PROFILE]"), "{HELP}");
+}
+
+#[test]
+fn an_interactive_run_chooses_a_detected_agent_and_confirms() {
+    let (_dir, config_file) = setup_sandbox();
+    // Menu choice (Codex is the second entry), "configure anyway" because the
+    // PATH is empty, the default profile name and the final confirmation.
+    let mut console = Scripted::new(true, &["2", "y", "", "y"]);
+
+    let outcome = setup(&config_file, &[], &mut console);
+
+    assert_eq!(outcome.code, 0, "{outcome:?}");
+    let prompts = console.prompts();
+    assert!(prompts.contains("Available agents:"), "{prompts}");
+    assert!(prompts.contains("Codex"), "{prompts}");
+    assert!(prompts.contains("Configure it anyway?"), "{prompts}");
+    assert!(prompts.contains("Profile name [codex]"), "{prompts}");
+    assert!(prompts.contains("Write it to"), "{prompts}");
+    assert!(prompts.contains("[agents.codex]"), "the preview is shown");
+    let text = read_or_empty(&config_file);
+    assert!(text.contains("[agents.codex]"), "{text}");
+    assert!(outcome.stdout.contains("Created profile 'codex'"));
+}
+
+#[test]
+fn an_interactive_run_accepts_a_custom_agent() {
+    let (_dir, config_file) = setup_sandbox();
+    let mut console = Scripted::new(true, &["c", "mine", "my-agent", "[\"--acp\"]", "y"]);
+
+    let outcome = setup(&config_file, &[], &mut console);
+
+    assert_eq!(outcome.code, 0, "{outcome:?}");
+    let text = read_or_empty(&config_file);
+    assert!(text.contains("[agents.mine]"), "{text}");
+    assert!(text.contains("command = \"my-agent\""), "{text}");
+    assert!(text.contains("args = [\"--acp\"]"), "{text}");
+    assert!(console.prompts().contains("Args (TOML array)"));
+}
+
+#[test]
+fn an_interactive_run_can_decline_to_write() {
+    let (_dir, config_file) = setup_sandbox();
+    let mut console = Scripted::new(true, &["2", "y", "", "n"]);
+
+    let outcome = setup(&config_file, &[], &mut console);
+
+    assert_eq!(outcome.code, 0, "declining is not an error: {outcome:?}");
+    assert!(!config_file.exists(), "nothing may be written");
+    assert!(outcome.stdout.contains("Nothing was written"));
+}
+
+#[test]
+fn an_interactive_run_can_stop_before_configuring_a_missing_agent() {
+    let (_dir, config_file) = setup_sandbox();
+    let mut console = Scripted::new(true, &["2", "n"]);
+
+    let outcome = setup(&config_file, &[], &mut console);
+
+    assert_eq!(outcome.code, 0, "{outcome:?}");
+    assert!(!config_file.exists());
+    assert!(outcome.stdout.contains("nothing was written"));
+}
+
+#[test]
+fn an_interactive_run_reprompts_after_an_invalid_name() {
+    let (_dir, config_file) = setup_sandbox();
+    let mut console = Scripted::new(true, &["2", "y", "bad name", "good-name", "y"]);
+
+    let outcome = setup(&config_file, &[], &mut console);
+
+    assert_eq!(outcome.code, 0, "{outcome:?}");
+    assert!(
+        console.prompts().contains("not valid"),
+        "{}",
+        console.prompts()
+    );
+    let text = read_or_empty(&config_file);
+    assert!(text.contains("[agents.good-name]"), "{text}");
+}
+
+#[test]
+fn an_interactive_conflict_requires_confirmation_and_keeps_env() {
+    let (dir, config_file) = setup_sandbox();
+    write(
+        &config_file,
+        "[agents.codex]\ncommand = \"old-codex\"\n\
+         env = { API_KEY = \"super-secret\" }\n",
+    );
+    let config = Config::from_sources(
+        Some("[agents.codex]\ncommand = \"old-codex\"\nenv = { API_KEY = \"super-secret\" }\n"),
+        None,
+        |_| None,
+    );
+    // Menu choice, configure anyway, keep the name, overwrite, write.
+    let mut console = Scripted::new(true, &["2", "y", "", "y", "y"]);
+
+    let outcome = setup_with_config(&config, &config_file, &[], &mut console);
+
+    assert_eq!(outcome.code, 0, "{outcome:?}");
+    assert!(
+        console.prompts().contains("Overwrite command and args?"),
+        "{}",
+        console.prompts()
+    );
+    let text = read_or_empty(&config_file);
+    assert!(text.contains("command = \"codex-acp\""), "{text}");
+    assert!(text.contains("API_KEY = \"super-secret\""), "{text}");
+    assert!(
+        !outcome.stdout.contains("super-secret"),
+        "the summary must not print credentials:\n{}",
+        outcome.stdout
+    );
+    let _ = dir;
+}
+
+#[test]
+fn an_interactive_conflict_can_be_kept_untouched() {
+    let (dir, config_file) = setup_sandbox();
+    let original = "[agents.codex]\ncommand = \"old-codex\"\n";
+    write(&config_file, original);
+    let config = Config::from_sources(Some(original), None, |_| None);
+    // Menu choice, configure anyway, keep the name, decline the overwrite.
+    let mut console = Scripted::new(true, &["2", "y", "", "n"]);
+
+    let outcome = setup_with_config(&config, &config_file, &[], &mut console);
+
+    assert_eq!(outcome.code, 0, "{outcome:?}");
+    assert!(
+        outcome.stdout.contains("Nothing was written"),
+        "{outcome:?}"
+    );
+    assert_eq!(read_or_empty(&config_file), original);
+    let _ = dir;
+}
+
+#[test]
+fn a_catalog_conflict_is_shown_by_a_dry_run_without_writing() {
+    let (_dir, config_file) = setup_sandbox();
+    let original = "[agents.codex]\ncommand = \"old-codex\"\n";
+    write(&config_file, original);
+    let mut console = Scripted::new(false, &[]);
+
+    let outcome = setup(
+        &config_file,
+        &["--agent", "codex", "--dry-run"],
+        &mut console,
+    );
+
+    assert_eq!(outcome.code, 0, "{outcome:?}");
+    assert!(
+        outcome.stdout.contains("command = \"codex-acp\""),
+        "{}",
+        outcome.stdout
+    );
+    assert!(outcome.stdout.contains("Would write"));
+    assert_eq!(read_or_empty(&config_file), original);
 }

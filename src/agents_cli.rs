@@ -2,22 +2,32 @@
 // SPDX-License-Identifier: AGPL-3.0-or-later
 //! `pmp agents`: configure and verify ACP agents.
 //!
-//! Today this is `pmp agents test [PROFILE]`, a real handshake instead of the
-//! lighter executable check in `pmp doctor`: it launches the agent, sends
-//! `initialize`, validates the ACP version, reports the agent identity and
-//! closes the process. The simulated agent and process tests cover the success,
-//! error and timeout paths; nothing here installs software or reads secrets.
+//! * `pmp agents setup` creates or updates an `[agents.<name>]` profile from
+//!   the local catalog or from a custom command, after showing the detected
+//!   agents, the resulting profile and asking for confirmation. It never
+//!   installs software, never asks for tokens and never touches `env`.
+//! * `pmp agents test [PROFILE]` is a real handshake instead of the lighter
+//!   executable check in `pmp doctor`: it launches the agent, sends
+//!   `initialize`, validates the ACP version, reports the agent identity and
+//!   closes the process.
 //!
-//! The profile `env` table can hold credentials, so every message is scrubbed
-//! of those values (and of terminal escapes) before it reaches the terminal.
+//! The simulated agent and process tests cover the success, error and timeout
+//! paths of the handshake. The profile `env` table can hold credentials, so
+//! every message is scrubbed of those values (and of terminal escapes) before
+//! it reaches the terminal.
 
+use std::collections::BTreeSet;
+use std::ffi::OsStr;
+use std::io::{IsTerminal, Write};
+use std::path::Path;
 use std::time::Duration;
 
 use crate::acp::AcpClient;
-use crate::acp::catalog::{self, CatalogEntry};
+use crate::acp::catalog::{self, CatalogEntry, Detection, Platform, State};
 use crate::acp::profiles;
 use crate::acp::protocol::InitializeResponse;
-use crate::config::{AgentProfile, Config};
+use crate::config::{self, AgentProfile, Config};
+use crate::config_file::{self, Change, Existing, Profile};
 use crate::domain::error::{AppError, ErrorCode};
 
 /// Help printed by `pmp agents`, `pmp agents -h` and unknown subcommands.
@@ -65,6 +75,7 @@ pub async fn run(config: &Config, args: &[String]) -> i32 {
 /// tests do not wait for the production deadline.
 async fn run_with(config: &Config, args: &[String], timeout: Duration) -> Outcome {
     match args.first().map(String::as_str) {
+        Some("setup") => setup_command(config, &args[1..]),
         Some("test") => test(config, args.get(1).map(String::as_str), timeout).await,
         None | Some("-h" | "--help" | "help") => Outcome::ok(HELP),
         Some(other) => Outcome::failure(format!("unknown agents command '{other}'\n\n{HELP}")),
@@ -273,6 +284,557 @@ fn strip_ansi(text: &str) -> String {
         }
     }
     out
+}
+
+/// Usage shown with every `setup` argument error.
+const SETUP_USAGE: &str = "usage: pmp agents setup [--agent <id>] [--name <name>] \
+[--command <command>] [--args <toml-array>] [--yes] [--dry-run]";
+
+/// Production `pmp agents setup`: resolves `config.toml` and talks to the
+/// terminal.
+fn setup_command(config: &Config, args: &[String]) -> Outcome {
+    let Some(config_file) = dirs::config_dir().map(|dir| dir.join(config::CONFIG_FILE)) else {
+        return Outcome::failure(
+            "pmp agents setup: no config directory is known; set XDG_CONFIG_HOME or HOME",
+        );
+    };
+    let path = std::env::var_os("PATH");
+    setup_with(
+        config,
+        &config_file,
+        args,
+        path.as_deref(),
+        &mut TerminalConsole,
+    )
+}
+
+/// Parsed `pmp agents setup` flags.
+#[derive(Debug, Default, Clone, PartialEq, Eq)]
+struct SetupArgs {
+    agent: Option<String>,
+    name: Option<String>,
+    command: Option<String>,
+    args: Option<String>,
+    yes: bool,
+    dry_run: bool,
+}
+
+enum SetupCommand {
+    Help,
+    Options(SetupArgs),
+}
+
+fn parse_setup_args(args: &[String]) -> Result<SetupCommand, String> {
+    let mut options = SetupArgs::default();
+    let mut seen = BTreeSet::new();
+    let mut index = 0;
+    while index < args.len() {
+        let argument = args[index].clone();
+        let (flag, inline) = match argument.split_once('=') {
+            Some((flag, value)) => (flag.to_string(), Some(value.to_string())),
+            None => (argument.clone(), None),
+        };
+        match flag.as_str() {
+            "-h" | "--help" | "help" => return Ok(SetupCommand::Help),
+            "--yes" | "--dry-run" => {
+                if inline.is_some() {
+                    return Err(format!("{flag} takes no value\n\n{SETUP_USAGE}"));
+                }
+                if flag == "--yes" {
+                    options.yes = true;
+                } else {
+                    options.dry_run = true;
+                }
+            }
+            "--agent" | "--name" | "--command" | "--args" => {
+                let value = match inline {
+                    Some(value) => value,
+                    None => {
+                        index += 1;
+                        args.get(index)
+                            .cloned()
+                            .ok_or_else(|| format!("{flag} needs a value\n\n{SETUP_USAGE}"))?
+                    }
+                };
+                if !seen.insert(flag.clone()) {
+                    return Err(format!("{flag} was given more than once\n\n{SETUP_USAGE}"));
+                }
+                match flag.as_str() {
+                    "--agent" => options.agent = Some(value),
+                    "--name" => options.name = Some(value),
+                    "--command" => options.command = Some(value),
+                    _ => options.args = Some(value),
+                }
+            }
+            other => {
+                return Err(format!("unknown setup option '{other}'\n\n{SETUP_USAGE}"));
+            }
+        }
+        index += 1;
+    }
+    Ok(SetupCommand::Options(options))
+}
+
+/// The terminal reads and writes used by the assistant. Tests substitute a
+/// scripted implementation, which is also how the interactive branches are
+/// covered without a real TTY.
+trait Console {
+    fn is_terminal(&self) -> bool;
+    /// Prints `prompt` and returns the answer, or `None` at end of input.
+    fn prompt(&mut self, prompt: &str) -> Result<Option<String>, String>;
+}
+
+struct TerminalConsole;
+
+impl Console for TerminalConsole {
+    fn is_terminal(&self) -> bool {
+        std::io::stdin().is_terminal()
+    }
+
+    fn prompt(&mut self, prompt: &str) -> Result<Option<String>, String> {
+        print!("{prompt}");
+        std::io::stdout()
+            .flush()
+            .map_err(|error| format!("cannot write to the terminal: {error}"))?;
+        let mut line = String::new();
+        match std::io::stdin().read_line(&mut line) {
+            Ok(0) => Ok(None),
+            Ok(_) => Ok(Some(line.trim_end_matches(['\n', '\r']).to_string())),
+            Err(error) => Err(format!("cannot read the answer: {error}")),
+        }
+    }
+}
+
+enum Target {
+    Catalog(&'static CatalogEntry),
+    Custom,
+}
+
+/// Testable core of `pmp agents setup`. `path` is the `PATH` used to detect
+/// installed agents, so tests do not depend on the machine.
+fn setup_with(
+    config: &Config,
+    config_file: &Path,
+    args: &[String],
+    path: Option<&OsStr>,
+    console: &mut dyn Console,
+) -> Outcome {
+    let options = match parse_setup_args(args) {
+        Ok(SetupCommand::Help) => return Outcome::ok(HELP),
+        Ok(SetupCommand::Options(options)) => options,
+        Err(error) => return Outcome::failure(error),
+    };
+    let interactive = console.is_terminal();
+    if !interactive && !options.dry_run && !options.yes {
+        return Outcome::failure(format!(
+            "pmp agents setup needs an interactive terminal or --yes to write; \
+             add --agent <id> --yes (or --dry-run to preview)\n\n{SETUP_USAGE}"
+        ));
+    }
+    if !interactive && options.agent.is_none() {
+        return Outcome::failure(format!(
+            "pmp agents setup needs --agent <id> when stdin is not a terminal\n\n{SETUP_USAGE}"
+        ));
+    }
+    if options.agent.as_deref() != Some("custom")
+        && (options.command.is_some() || options.args.is_some())
+    {
+        return Outcome::failure(format!(
+            "--command and --args are only valid with --agent custom\n\n{SETUP_USAGE}"
+        ));
+    }
+
+    let detections = catalog::detect_with(config, path);
+    let target = match resolve_target(&options, &detections, interactive, console) {
+        Ok(target) => target,
+        Err(error) => return Outcome::failure(error),
+    };
+
+    let mut out = String::new();
+    let draft = match target {
+        Target::Catalog(entry) => {
+            let detection = detections
+                .iter()
+                .find(|detection| detection.entry.id == entry.id)
+                .expect("every catalog entry is detected");
+            out.push_str(&format!("{}: {}\n", entry.name, detection.state().label()));
+            if detection.binary.is_none() {
+                out.push_str(&install_instructions(entry));
+                if interactive && !options.yes {
+                    match ask(console, "Configure it anyway? [y/N]: ") {
+                        Ok(Some(answer)) if is_yes(&answer) => {}
+                        Ok(_) => return Outcome::ok(format!("{out}nothing was written\n")),
+                        Err(error) => return Outcome::failure(error),
+                    }
+                }
+            }
+            match catalog_profile(entry, detection, &options, interactive, console) {
+                Ok(profile) => profile,
+                Err(error) => return Outcome::failure(error),
+            }
+        }
+        Target::Custom => match custom_profile(&options, interactive, console) {
+            Ok(profile) => profile,
+            Err(error) => return Outcome::failure(error),
+        },
+    };
+
+    match apply_profile(
+        config_file,
+        &draft,
+        &options,
+        interactive,
+        console,
+        &mut out,
+    ) {
+        Ok(()) => {}
+        Err(error) => return Outcome::failure(error),
+    }
+    Outcome::ok(out)
+}
+
+fn resolve_target(
+    options: &SetupArgs,
+    detections: &[Detection],
+    interactive: bool,
+    console: &mut dyn Console,
+) -> Result<Target, String> {
+    if let Some(agent) = options.agent.as_deref() {
+        if agent == "custom" {
+            return Ok(Target::Custom);
+        }
+        return catalog::find(agent).map(Target::Catalog).ok_or_else(|| {
+            let ids: Vec<&str> = catalog::CATALOG.iter().map(|entry| entry.id).collect();
+            format!(
+                "unknown agent '{}'; supported agents: {} (or 'custom')",
+                agent.trim(),
+                ids.join(", ")
+            )
+        });
+    }
+    if !interactive {
+        return Err(format!(
+            "pmp agents setup needs --agent <id> when stdin is not a terminal\n\n{SETUP_USAGE}"
+        ));
+    }
+    choose_agent(detections, console)
+}
+
+fn choose_agent(detections: &[Detection], console: &mut dyn Console) -> Result<Target, String> {
+    // Prefer an installed agent that is not configured yet: that is the most
+    // likely reason to run the assistant.
+    let default = detections
+        .iter()
+        .position(|detection| detection.state() == State::InstalledWithoutProfile)
+        .or_else(|| {
+            detections
+                .iter()
+                .position(|detection| detection.binary.is_some())
+        })
+        .unwrap_or(0);
+    let mut menu = String::from("Available agents:\n");
+    for (index, detection) in detections.iter().enumerate() {
+        menu.push_str(&format!(
+            "  {}) {} ({}) - {}\n",
+            index + 1,
+            detection.entry.name,
+            detection.entry.id,
+            detection.state().label()
+        ));
+    }
+    menu.push_str("  c) Custom agent\n");
+
+    let Some(answer) = ask(
+        console,
+        &format!("{menu}Choose an agent [{}]: ", default + 1),
+    )?
+    else {
+        return Err("cancelled: no agent was chosen".to_string());
+    };
+    if let Some(target) = parse_choice(answer.trim(), detections, default) {
+        return Ok(target);
+    }
+    // One retry keeps a typo from aborting the assistant, without hiding the
+    // menu in a long loop.
+    let retry = ask(
+        console,
+        &format!(
+            "Unknown choice '{}'; enter a number, an id or 'c'.\nChoose an agent: ",
+            answer.trim()
+        ),
+    )?;
+    match retry {
+        Some(retry) => parse_choice(retry.trim(), detections, default)
+            .ok_or_else(|| format!("'{}' is not a known choice", retry.trim())),
+        None => Err("cancelled: no agent was chosen".to_string()),
+    }
+}
+
+fn parse_choice(answer: &str, detections: &[Detection], default: usize) -> Option<Target> {
+    if answer.is_empty() {
+        return Some(Target::Catalog(detections[default].entry));
+    }
+    if answer.eq_ignore_ascii_case("c") || answer.eq_ignore_ascii_case("custom") {
+        return Some(Target::Custom);
+    }
+    if let Ok(number) = answer.parse::<usize>()
+        && (1..=detections.len()).contains(&number)
+    {
+        return Some(Target::Catalog(detections[number - 1].entry));
+    }
+    catalog::find(answer).map(Target::Catalog)
+}
+
+fn catalog_profile(
+    entry: &'static CatalogEntry,
+    detection: &Detection,
+    options: &SetupArgs,
+    interactive: bool,
+    console: &mut dyn Console,
+) -> Result<Profile, String> {
+    let default_name = detection
+        .profiles
+        .first()
+        .cloned()
+        .unwrap_or_else(|| entry.id.to_string());
+    let command = entry.executables[0];
+    let args: Vec<String> = entry
+        .args_for(Platform::current())
+        .iter()
+        .map(|arg| arg.to_string())
+        .collect();
+
+    let mut proposed = options.name.clone().unwrap_or_else(|| default_name.clone());
+    let mut error: Option<String> = None;
+    loop {
+        let name = if interactive {
+            let prompt = match &error {
+                Some(error) => format!("{error}\nProfile name [{proposed}]: "),
+                None => format!("Profile name [{proposed}]: "),
+            };
+            match ask(console, &prompt)? {
+                Some(answer) if !answer.trim().is_empty() => answer.trim().to_string(),
+                Some(_) => proposed.clone(),
+                None => return Err("cancelled: no profile name was provided".to_string()),
+            }
+        } else {
+            proposed.clone()
+        };
+        match Profile::new(name, command, args.clone()) {
+            Ok(profile) => return Ok(profile),
+            Err(message) if interactive => {
+                // Keep the name and ask again; the command and args come from
+                // the catalog and are already valid.
+                proposed = default_name.clone();
+                error = Some(message);
+            }
+            Err(message) => return Err(message),
+        }
+    }
+}
+
+fn custom_profile(
+    options: &SetupArgs,
+    interactive: bool,
+    console: &mut dyn Console,
+) -> Result<Profile, String> {
+    let name = required_option(
+        options.name.clone(),
+        "custom agents need --name",
+        interactive,
+        console,
+        "Profile name: ",
+    )?;
+    let command = required_option(
+        options.command.clone(),
+        "custom agents need --command",
+        interactive,
+        console,
+        "Command: ",
+    )?;
+    let args = match options.args.clone() {
+        Some(raw) => config_file::parse_args(&raw)?,
+        None if interactive => {
+            let mut error: Option<String> = None;
+            loop {
+                let prompt = match &error {
+                    Some(error) => format!("{error}\nArgs [\"--acp\"]: "),
+                    None => "Args (TOML array) [\"--acp\"]: ".to_string(),
+                };
+                let Some(answer) = ask(console, &prompt)? else {
+                    return Err("cancelled: no args were provided".to_string());
+                };
+                let raw = if answer.trim().is_empty() {
+                    "[]"
+                } else {
+                    answer.trim()
+                };
+                match config_file::parse_args(raw) {
+                    Ok(args) => break args,
+                    Err(message) => error = Some(message),
+                }
+            }
+        }
+        None => Vec::new(),
+    };
+    Profile::new(name, command, args)
+}
+
+fn required_option(
+    option: Option<String>,
+    missing: &str,
+    interactive: bool,
+    console: &mut dyn Console,
+    prompt: &str,
+) -> Result<String, String> {
+    if let Some(value) = option {
+        return Ok(value);
+    }
+    if !interactive {
+        return Err(format!("{missing}\n\n{SETUP_USAGE}"));
+    }
+    let mut error: Option<String> = None;
+    loop {
+        let question = match &error {
+            Some(error) => format!("{error}\n{prompt}"),
+            None => prompt.to_string(),
+        };
+        let Some(answer) = ask(console, &question)? else {
+            return Err("cancelled".to_string());
+        };
+        if !answer.trim().is_empty() {
+            return Ok(answer.trim().to_string());
+        }
+        error = Some("the value cannot be empty".to_string());
+    }
+}
+
+fn apply_profile(
+    config_file: &Path,
+    draft: &Profile,
+    options: &SetupArgs,
+    interactive: bool,
+    console: &mut dyn Console,
+    out: &mut String,
+) -> Result<(), String> {
+    let inspection =
+        config_file::plan_agent_profile(config_file, draft.clone(), Existing::Preserve)?;
+    match inspection.change() {
+        Change::Unchanged => {
+            out.push_str(&format!(
+                "Profile '{}' is already configured; nothing to do.\n",
+                draft.name()
+            ));
+            return Ok(());
+        }
+        Change::Created => {}
+        Change::Skipped => {
+            if options.dry_run || options.yes {
+                // The preview or the write below already reflects the replace.
+            } else if interactive {
+                out.push_str(&format!(
+                    "Profile '{}' already exists with a different command or args.\n",
+                    draft.name()
+                ));
+                match ask(
+                    console,
+                    "Overwrite command and args? env and comments are kept. [y/N]: ",
+                )? {
+                    Some(answer) if is_yes(&answer) => {}
+                    Some(_) => {
+                        out.push_str("Nothing was written.\n");
+                        return Ok(());
+                    }
+                    None => return Err("cancelled: nothing was written".to_string()),
+                }
+            } else {
+                return Err(format!(
+                    "profile '{}' already exists with a different command or args; \
+                     rerun with --yes to overwrite it (env is preserved)",
+                    draft.name()
+                ));
+            }
+        }
+        Change::Updated => {}
+    }
+
+    // `Replace` also covers a fresh profile; only this policy lets the preview
+    // show what a dry run would write over an existing profile.
+    let plan = config_file::plan_agent_profile(config_file, draft.clone(), Existing::Replace)?;
+    if options.dry_run {
+        out.push_str("Profile:\n");
+        out.push_str(&plan.preview());
+        out.push_str(&format!(
+            "\nWould write to {} (dry run: nothing written)\n",
+            plan.path().display()
+        ));
+        return Ok(());
+    }
+    if interactive && !options.yes {
+        match ask(
+            console,
+            &format!(
+                "Profile:\n{}\nWrite it to {}? [Y/n]: ",
+                plan.preview(),
+                plan.path().display()
+            ),
+        )? {
+            Some(answer) if answer.trim().is_empty() || is_yes(&answer) => {}
+            Some(_) => {
+                out.push_str("Nothing was written.\n");
+                return Ok(());
+            }
+            None => return Err("cancelled: nothing was written".to_string()),
+        }
+    }
+    if !interactive {
+        out.push_str("Profile:\n");
+        out.push_str(&plan.preview());
+        out.push('\n');
+    }
+    let change = plan.commit()?;
+    match change {
+        Change::Created => out.push_str(&format!(
+            "Created profile '{}' in {}.\n",
+            draft.name(),
+            config_file.display()
+        )),
+        Change::Updated => out.push_str(&format!(
+            "Updated command and args of profile '{}' in {} (env and comments preserved).\n",
+            draft.name(),
+            config_file.display()
+        )),
+        Change::Unchanged | Change::Skipped => {}
+    }
+    out.push_str(&format!(
+        "Verify it with: pmp agents test {}\n",
+        draft.name()
+    ));
+    Ok(())
+}
+
+fn install_instructions(entry: &CatalogEntry) -> String {
+    let mut text = String::new();
+    match entry.install_command {
+        Some(command) => text.push_str(&format!("  Install it with: {command}\n")),
+        None => text.push_str(&format!("  Installation: {}\n", entry.install_url)),
+    }
+    text.push_str(&format!(
+        "  Documentation: {}\n  pmp agents test will fail until it is installed.\n",
+        entry.install_url
+    ));
+    text
+}
+
+fn ask(console: &mut dyn Console, prompt: &str) -> Result<Option<String>, String> {
+    console.prompt(prompt)
+}
+
+fn is_yes(answer: &str) -> bool {
+    matches!(
+        answer.trim().to_ascii_lowercase().as_str(),
+        "y" | "yes" | "s" | "si" | "sí"
+    )
 }
 
 #[cfg(test)]

@@ -427,3 +427,104 @@ fn binary_agents_test_reports_a_missing_executable_without_secrets() {
         "credentials must never be printed:\n{stdout}\n{stderr}"
     );
 }
+
+fn agents_setup(config_home: &std::path::Path, args: &[&str]) -> Command {
+    let mut command = config_command(config_home);
+    command.arg("agents").arg("setup").args(args);
+    command
+}
+
+#[test]
+fn binary_agents_setup_writes_a_catalog_profile_non_interactively() {
+    let config_home = tempfile::tempdir().unwrap();
+    let output = agents_setup(config_home.path(), &["--agent", "codex", "--yes"])
+        .output()
+        .expect("pmp agents setup should spawn");
+
+    assert!(output.status.success(), "{output:?}");
+    let stdout = String::from_utf8_lossy(&output.stdout);
+    assert!(stdout.contains("Created profile 'codex'"), "{stdout}");
+    assert!(stdout.contains("pmp agents test codex"), "{stdout}");
+
+    let config_file = config_home.path().join("pmp/config.toml");
+    let text = fs::read_to_string(&config_file).expect("config.toml was created");
+    assert!(text.contains("[agents.codex]"), "{text}");
+    assert!(text.contains("command = \"codex-acp\""), "{text}");
+}
+
+#[test]
+fn binary_agents_setup_is_idempotent_and_dry_run_writes_nothing() {
+    let config_home = tempfile::tempdir().unwrap();
+    let config_file = config_home.path().join("pmp/config.toml");
+
+    let dry = agents_setup(config_home.path(), &["--agent", "gemini", "--dry-run"])
+        .output()
+        .expect("pmp agents setup should spawn");
+    assert!(dry.status.success(), "{dry:?}");
+    assert!(!config_file.exists(), "a dry run must not write");
+    assert!(
+        String::from_utf8_lossy(&dry.stdout).contains("dry run: nothing written"),
+        "{dry:?}"
+    );
+
+    let first = agents_setup(config_home.path(), &["--agent", "gemini", "--yes"])
+        .output()
+        .expect("pmp agents setup should spawn");
+    assert!(first.status.success(), "{first:?}");
+    let written = fs::read_to_string(&config_file).unwrap();
+    let edited = format!("{written}# added by hand\n");
+    fs::write(&config_file, &edited).unwrap();
+
+    let second = agents_setup(config_home.path(), &["--agent", "gemini", "--yes"])
+        .output()
+        .expect("pmp agents setup should spawn");
+    assert!(second.status.success(), "{second:?}");
+    assert!(
+        String::from_utf8_lossy(&second.stdout).contains("already configured"),
+        "{second:?}"
+    );
+    assert_eq!(fs::read_to_string(&config_file).unwrap(), edited);
+}
+
+#[test]
+fn binary_agents_setup_requires_parameters_without_a_terminal() {
+    let config_home = tempfile::tempdir().unwrap();
+    let output = agents_setup(config_home.path(), &["--yes"])
+        .output()
+        .expect("pmp agents setup should spawn");
+
+    assert!(!output.status.success(), "{output:?}");
+    let stderr = String::from_utf8_lossy(&output.stderr);
+    assert!(stderr.contains("--agent <id>"), "{stderr}");
+    assert!(
+        !config_home.path().join("pmp/config.toml").exists(),
+        "nothing may be written"
+    );
+}
+
+#[test]
+fn binary_agents_setup_creates_a_custom_profile() {
+    let config_home = tempfile::tempdir().unwrap();
+    let output = agents_setup(
+        config_home.path(),
+        &[
+            "--agent",
+            "custom",
+            "--name",
+            "reviewer",
+            "--command",
+            "/usr/bin/reviewer",
+            "--args",
+            "[\"--acp\"]",
+            "--yes",
+        ],
+    )
+    .output()
+    .expect("pmp agents setup should spawn");
+
+    assert!(output.status.success(), "{output:?}");
+    let text = fs::read_to_string(config_home.path().join("pmp/config.toml"))
+        .expect("config.toml was created");
+    assert!(text.contains("[agents.reviewer]"), "{text}");
+    assert!(text.contains("command = \"/usr/bin/reviewer\""), "{text}");
+}
