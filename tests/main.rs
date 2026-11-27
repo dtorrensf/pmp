@@ -376,7 +376,12 @@ fn binary_agents_help_lists_the_test_subcommand() {
     assert!(output.status.success(), "{output:?}");
     let stdout = String::from_utf8_lossy(&output.stdout);
     assert!(stdout.contains("Usage: pmp agents"), "{stdout}");
-    assert!(stdout.contains("test [PROFILE]"), "{stdout}");
+    for command in ["setup", "test [PROFILE]"] {
+        assert!(
+            stdout.contains(command),
+            "the help must match the real subcommands, missing {command}:\n{stdout}"
+        );
+    }
     assert!(stdout.contains("Exit codes:"), "{stdout}");
 }
 

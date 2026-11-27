@@ -682,8 +682,20 @@ fn setup_help_lists_setup_and_test() {
         assert_eq!(outcome.stdout, HELP);
     }
     assert!(HELP.contains("setup"), "{HELP}");
-    assert!(HELP.contains("--dry-run"), "{HELP}");
     assert!(HELP.contains("test [PROFILE]"), "{HELP}");
+    for flag in [
+        "--agent",
+        "--name",
+        "--command",
+        "--args",
+        "--yes",
+        "--dry-run",
+    ] {
+        assert!(
+            HELP.contains(flag),
+            "help must document the real `{flag}` flag:\n{HELP}"
+        );
+    }
 }
 
 #[test]

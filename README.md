@@ -108,7 +108,8 @@ While the agent works, **Ctrl+x** asks it to stop. When the turn ends, PMP
 appends a note with the agent's output and leaves the task in progress: the
 final verification and the decision to mark it done stay with you. The agent
 profiles come from `[agents.<name>]`; with more than one configured, a picker
-asks which one to use.
+asks which one to use. `pmp agents setup` creates a profile and `pmp agents
+test` verifies it; see [Configuring ACP agents](#configuring-acp-agents).
 
 ### Configuration
 
@@ -139,9 +140,8 @@ level = "warn"       # trace | debug | info | warn | error
 file = "pmp.log"     # relative to the logs directory; empty disables it
 
 [agents.claude]      # profiles the ACP client can launch
-command = "claude-code-acp"
-args = ["--stdio"]
-env = { ANTHROPIC_API_KEY = "..." }
+command = "claude-agent-acp"
+env = { ANTHROPIC_API_KEY = "..." }   # optional; hidden from pmp config
 ```
 
 Precedence, lowest to highest: built-in defaults, the legacy `theme.toml`, this
@@ -175,6 +175,65 @@ colors, positive integers, valid log levels, `1..=100` retry attempts) and
 refuses to rewrite a malformed file. Agent profile `env` tables contain
 credentials: they are hidden as `N variable(s) (hidden)` and cannot be edited
 through this command; edit `config.toml` directly for those.
+
+#### Configuring ACP agents
+
+`pmp agents setup` creates or updates one `[agents.<name>]` profile from a
+catalog versioned with the binary. Run it with no arguments for an interactive
+assistant, or pass flags for scripts and dotfiles:
+
+```bash
+pmp agents setup                                   # interactive assistant
+pmp agents setup --agent codex                     # skip the agent menu
+pmp agents setup --agent gemini --yes              # write without asking
+pmp agents setup --agent codex --dry-run           # show the TOML, write nothing
+pmp agents setup --agent custom --name reviewer \
+  --command /usr/local/bin/reviewer --args '["--acp"]' --yes
+```
+
+| Agent | `--agent` | Command and args | Install |
+| --- | --- | --- | --- |
+| Claude Agent | `claude` | `claude-agent-acp` | `npm install -g @agentclientprotocol/claude-agent-acp` |
+| Codex | `codex` | `codex-acp` | `npm install -g @agentclientprotocol/codex-acp` |
+| Gemini CLI | `gemini` | `gemini --acp` | `npm install -g @google/gemini-cli` |
+| GitHub Copilot | `copilot` | `copilot --acp` | `npm install -g @github/copilot` |
+| Cursor | `cursor` | `cursor-agent acp` | <https://cursor.com/docs/cli/acp> |
+| goose | `goose` | `goose acp` | <https://block.github.io/goose/docs/getting-started/installation> |
+| OpenCode | `opencode` | `opencode acp` | <https://opencode.ai/docs> |
+| Pi | `pi` | `pi-acp` (needs `pi` in `PATH`) | `npm install -g pi-acp` |
+| Qwen Code | `qwen` | `qwen --acp` | `npm install -g @qwen-code/qwen-code` |
+
+The assistant shows which agents are installed, already configured, configured
+without the executable or missing, and prints the official install instructions
+for a missing one (it never installs anything). It proposes the catalog id, or
+the existing profile name, so repeating the command does not duplicate a
+profile. Interactive runs print the resulting TOML and ask before writing;
+`--yes` writes without asking and overwrites the `command` and `args` of an
+existing profile while preserving its `env` and the file's comments. It never
+asks for tokens, never accepts secrets as arguments and never prints or edits
+the values of an `env` table.
+
+After an effective write, setup runs the same handshake as `pmp agents test`
+(interactive runs ask first; `--dry-run` never verifies). A failed check reports
+the problem but keeps the saved profile, so an agent that still needs
+authentication can be configured and verified later. Without a terminal, setup
+requires `--agent` and `--yes` to write (or `--dry-run` to preview);
+`--command` and `--args` are only valid with `--agent custom`.
+
+`pmp agents test [profile]` launches one profile (or every configured one),
+performs the ACP `initialize` handshake with a 15 s deadline, prints the agent
+name, version, protocol version and available authentication methods, and exits
+`1` if any profile fails. The process is always closed and killed after the
+grace period, so a hung agent leaves no child behind. Messages never include the
+values of the profile's `env` table.
+
+| Symptom | What to do |
+| --- | --- |
+| `was not found in PATH` | Install the agent (the message includes the catalog command) or fix `command` in the profile. |
+| `timed out` or `closed during the handshake` | Check that the command starts an ACP server over stdio and run it once outside PMP to see its output. |
+| Authentication problem | Run the agent once to log in, or set its API key in the profile's `env` by editing `config.toml`. |
+| `speaks ACP vN` | The agent's protocol version is incompatible with this PMP release. |
+| `invalid ... response` | The command is not an ACP server; check that ACP mode is enabled (for example `--acp` or `acp`). |
 
 #### Appearance and environment
 
@@ -261,7 +320,7 @@ permissions
   ok    config directory: writable
 
 agents
-  fail  claude: claude-code-acp not found in PATH
+  fail  claude: claude-agent-acp not found in PATH; install it, then run 'pmp agents test claude'
 
 logging
   ok    level: warn (override with PMP_LOG)
@@ -359,6 +418,7 @@ the code instead of matching message text:
 ```bash
 pmp              # Start the interactive TUI
 pmp mcp          # Start the MCP server
+pmp agents       # Configure and verify ACP agents (setup, test)
 pmp config       # Inspect or edit config.toml without starting the app
 pmp snapshot     # Export or import a portable JSON snapshot of the whole store
 pmp doctor       # Print environment and database diagnostics
