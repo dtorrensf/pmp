@@ -17,9 +17,12 @@ use std::collections::BTreeSet;
 use std::path::{Path, PathBuf};
 
 use toml::Value as TomlValue;
-use toml_edit::{Array, DocumentMut, Item, Table, value};
+use toml_edit::{Array, DocumentMut, Item, value};
 
 use crate::config::{self, Config, is_valid_log_level};
+use crate::config_file::{
+    child, is_valid_name, load_document, parse_args, read_optional, validate_command, write_config,
+};
 use crate::db::busy::{
     BUSY_TIMEOUT_ENV, MAX_ATTEMPTS, RETRY_ATTEMPTS_ENV, RETRY_BASE_DELAY_ENV, RETRY_MAX_DELAY_ENV,
 };
@@ -144,14 +147,6 @@ fn load(config_file: &Path, lookup: &dyn Fn(&str) -> Option<String>) -> Result<S
 
 fn theme_path(config_file: &Path) -> Option<PathBuf> {
     config_file.parent().map(|dir| dir.join("theme.toml"))
-}
-
-fn read_optional(path: &Path) -> Result<Option<String>, String> {
-    match std::fs::read_to_string(path) {
-        Ok(text) => Ok(Some(text)),
-        Err(error) if error.kind() == std::io::ErrorKind::NotFound => Ok(None),
-        Err(error) => Err(format!("cannot read {}: {error}", path.display())),
-    }
 }
 
 fn list(config_file: &Path, lookup: &dyn Fn(&str) -> Option<String>) -> Outcome {
@@ -516,7 +511,7 @@ fn parse_setting(key: &str) -> Result<Setting, String> {
                 let (name, field) = rest.split_once('.').ok_or_else(|| {
                     "expected agents.<name>.command or agents.<name>.args".to_string()
                 })?;
-                if !simple_agent_name(name) {
+                if !is_valid_name(name) {
                     return Err(
                         "agent profile names may only use letters, digits, '-' and '_'".to_string(),
                     );
@@ -546,13 +541,6 @@ fn parse_setting(key: &str) -> Result<Setting, String> {
     Ok(setting)
 }
 
-fn simple_agent_name(name: &str) -> bool {
-    !name.is_empty()
-        && name
-            .chars()
-            .all(|ch| ch.is_ascii_alphanumeric() || ch == '-' || ch == '_')
-}
-
 fn set(config_file: &Path, args: &[String]) -> Outcome {
     let [key, raw_value] = args else {
         return Outcome::failure("usage: pmp config set <key> <value>");
@@ -569,7 +557,7 @@ fn set(config_file: &Path, args: &[String]) -> Outcome {
         Ok(display) => display,
         Err(error) => return Outcome::failure(error),
     };
-    if let Err(error) = write(config_file, &document.to_string()) {
+    if let Err(error) = write_config(config_file, &document.to_string()) {
         return Outcome::failure(error);
     }
     Outcome::ok(format!(
@@ -596,22 +584,10 @@ fn reset(config_file: &Path, section: Option<&str>) -> Outcome {
             config_file.display()
         ));
     }
-    if let Err(error) = write(config_file, &document.to_string()) {
+    if let Err(error) = write_config(config_file, &document.to_string()) {
         return Outcome::failure(error);
     }
     Outcome::ok(format!("reset '{section}' in {}\n", config_file.display()))
-}
-
-fn load_document(config_file: &Path) -> Result<DocumentMut, String> {
-    match read_optional(config_file)? {
-        Some(text) => text.parse::<DocumentMut>().map_err(|error| {
-            format!(
-                "{} is not valid TOML ({error}); fix it before editing it with pmp config",
-                config_file.display()
-            )
-        }),
-        None => Ok(DocumentMut::new()),
-    }
 }
 
 fn apply(document: &mut DocumentMut, setting: &Setting, raw: &str) -> Result<String, String> {
@@ -697,30 +673,13 @@ fn apply(document: &mut DocumentMut, setting: &Setting, raw: &str) -> Result<Str
             })
         }
         Setting::AgentCommand(name) => {
-            let command = raw.trim();
-            if command.is_empty() {
-                return Err("agent command cannot be empty".to_string());
-            }
+            let command = validate_command(raw)?;
             let profile = child(document, &["agents", name])?;
             profile.insert("command", value(command));
             Ok(command.to_string())
         }
         Setting::AgentArgs(name) => {
-            let parsed: TomlValue = toml::from_str(&format!("args = {raw}")).map_err(|error| {
-                format!("args must be a TOML array of strings, e.g. '[\"--stdio\"]': {error}")
-            })?;
-            let args: Vec<String> = parsed
-                .get("args")
-                .and_then(TomlValue::as_array)
-                .ok_or_else(|| "args must be a TOML array of strings".to_string())?
-                .iter()
-                .map(|value| {
-                    value
-                        .as_str()
-                        .map(str::to_string)
-                        .ok_or_else(|| "every arg must be a string".to_string())
-                })
-                .collect::<Result<_, _>>()?;
+            let args = parse_args(raw)?;
             let mut array = Array::new();
             for arg in &args {
                 array.push(arg.as_str());
@@ -730,35 +689,6 @@ fn apply(document: &mut DocumentMut, setting: &Setting, raw: &str) -> Result<Str
             Ok(format!("{args:?}"))
         }
     }
-}
-
-/// Navigates to (and creates) the table at `path`, refusing to turn an inline
-/// table or a scalar into a table behind the user's back.
-///
-/// Intermediate tables are created implicit, so setting `agents.claude.command`
-/// writes `[agents.claude]` without an empty `[agents]` header.
-fn child<'a>(document: &'a mut DocumentMut, path: &[&str]) -> Result<&'a mut Table, String> {
-    let mut table = document.as_table_mut();
-    for (index, key) in path.iter().enumerate() {
-        if !table.contains_key(key) {
-            let mut created = Table::new();
-            created.set_implicit(index + 1 < path.len());
-            table.insert(key, Item::Table(created));
-        }
-        let item = table
-            .get_mut(key)
-            .ok_or_else(|| format!("cannot access '{key}' in config.toml"))?;
-        table = match item {
-            Item::Table(table) => table,
-            _ => {
-                return Err(format!(
-                    "'{key}' is not a regular table in config.toml; edit it manually"
-                ));
-            }
-        };
-    }
-    table.set_implicit(false);
-    Ok(table)
 }
 
 fn remove_section(document: &mut DocumentMut, section: &str) -> Result<bool, String> {
@@ -780,7 +710,7 @@ fn remove_section(document: &mut DocumentMut, section: &str) -> Result<bool, Str
         }
         _ => {
             if let Some(name) = section.strip_prefix("agents.") {
-                if !simple_agent_name(name) {
+                if !is_valid_name(name) {
                     return Err(
                         "agent profile names may only use letters, digits, '-' and '_'".to_string(),
                     );
@@ -819,36 +749,6 @@ fn parse_positive(raw: &str, key: &str) -> Result<i64, String> {
         .ok()
         .filter(|number| *number > 0)
         .ok_or_else(|| format!("{key} must be a positive integer"))
-}
-
-fn write(config_file: &Path, text: &str) -> Result<(), String> {
-    // Follow a symlinked config (dotfiles setups) instead of replacing the
-    // link with a regular file.
-    let target = std::fs::canonicalize(config_file).unwrap_or_else(|_| config_file.to_path_buf());
-    let parent = target
-        .parent()
-        .ok_or_else(|| format!("{} has no parent directory", target.display()))?;
-    std::fs::create_dir_all(parent)
-        .map_err(|error| format!("cannot create {}: {error}", parent.display()))?;
-    // Replacing the file must not widen its permissions: it can contain agent
-    // credentials, so keep whatever mode the user already had (0600, 0640...).
-    let permissions = std::fs::metadata(&target)
-        .ok()
-        .map(|metadata| metadata.permissions());
-    let stamp = std::time::SystemTime::now()
-        .duration_since(std::time::UNIX_EPOCH)
-        .map(|duration| duration.as_nanos())
-        .unwrap_or(0);
-    let temporary = target.with_extension(format!("toml.tmp-{stamp}"));
-    std::fs::write(&temporary, text)
-        .map_err(|error| format!("cannot write {}: {error}", temporary.display()))?;
-    if let Some(permissions) = permissions {
-        let _ = std::fs::set_permissions(&temporary, permissions);
-    }
-    std::fs::rename(&temporary, &target).map_err(|error| {
-        let _ = std::fs::remove_file(&temporary);
-        format!("cannot replace {}: {error}", target.display())
-    })
 }
 
 #[cfg(test)]

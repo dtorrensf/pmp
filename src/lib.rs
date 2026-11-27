@@ -5,6 +5,7 @@ pub mod app;
 pub mod application;
 pub mod config;
 pub mod config_cli;
+pub mod config_file;
 pub mod db;
 pub mod doctor;
 pub mod domain;
@@ -25,8 +26,8 @@ mod tests {
     #[allow(unused_imports)]
     fn lib_reexports_public_modules() {
         use crate::{
-            acp, app, application, db, doctor, domain, logging, mcp, paths, repository, screens,
-            snapshot_cli, tui,
+            acp, app, application, config_file, db, doctor, domain, logging, mcp, paths,
+            repository, screens, snapshot_cli, tui,
         };
     }
 }
