@@ -111,7 +111,8 @@ pub fn render_picker(
 
     if agents.is_empty() {
         frame.render_widget(
-            Paragraph::new("No agent profiles are configured.").alignment(Alignment::Center),
+            Paragraph::new("No agent profiles are configured. Run pmp agents setup.")
+                .alignment(Alignment::Center),
             chunks[0],
         );
     } else {

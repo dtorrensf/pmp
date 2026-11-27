@@ -75,7 +75,7 @@ pub async fn run(config: &Config, args: &[String]) -> i32 {
 /// tests do not wait for the production deadline.
 async fn run_with(config: &Config, args: &[String], timeout: Duration) -> Outcome {
     match args.first().map(String::as_str) {
-        Some("setup") => setup_command(config, &args[1..]),
+        Some("setup") => setup_command(config, &args[1..]).await,
         Some("test") => test(config, args.get(1).map(String::as_str), timeout).await,
         None | Some("-h" | "--help" | "help") => Outcome::ok(HELP),
         Some(other) => Outcome::failure(format!("unknown agents command '{other}'\n\n{HELP}")),
@@ -292,7 +292,7 @@ const SETUP_USAGE: &str = "usage: pmp agents setup [--agent <id>] [--name <name>
 
 /// Production `pmp agents setup`: resolves `config.toml` and talks to the
 /// terminal.
-fn setup_command(config: &Config, args: &[String]) -> Outcome {
+async fn setup_command(config: &Config, args: &[String]) -> Outcome {
     let Some(config_file) = dirs::config_dir().map(|dir| dir.join(config::CONFIG_FILE)) else {
         return Outcome::failure(
             "pmp agents setup: no config directory is known; set XDG_CONFIG_HOME or HOME",
@@ -304,8 +304,10 @@ fn setup_command(config: &Config, args: &[String]) -> Outcome {
         &config_file,
         args,
         path.as_deref(),
+        Some(TEST_TIMEOUT),
         &mut TerminalConsole,
     )
+    .await
 }
 
 /// Parsed `pmp agents setup` flags.
@@ -411,12 +413,14 @@ enum Target {
 }
 
 /// Testable core of `pmp agents setup`. `path` is the `PATH` used to detect
-/// installed agents, so tests do not depend on the machine.
-fn setup_with(
+/// installed agents, so tests do not depend on the machine; `timeout` enables
+/// the handshake check after a write (`None` disables it in unit tests).
+async fn setup_with(
     config: &Config,
     config_file: &Path,
     args: &[String],
     path: Option<&OsStr>,
+    timeout: Option<Duration>,
     console: &mut dyn Console,
 ) -> Outcome {
     let options = match parse_setup_args(args) {
@@ -479,7 +483,7 @@ fn setup_with(
         },
     };
 
-    match apply_profile(
+    let applied = match apply_profile(
         config_file,
         &draft,
         &options,
@@ -487,10 +491,116 @@ fn setup_with(
         console,
         &mut out,
     ) {
-        Ok(()) => {}
+        Ok(applied) => applied,
         Err(error) => return Outcome::failure(error),
+    };
+
+    let mut check_result = None;
+    let effective = if matches!(applied, Applied::Written(_)) {
+        effective_profile(config_file, draft.name()).unwrap_or_else(|| agent_profile(&draft))
+    } else {
+        agent_profile(&draft)
+    };
+    if matches!(applied, Applied::Written(_)) {
+        let verify = match timeout {
+            None => false,
+            Some(_) if interactive && !options.yes => {
+                match ask(console, "Verify it now with 'pmp agents test'? [Y/n]: ") {
+                    Ok(Some(answer)) => answer.trim().is_empty() || is_yes(&answer),
+                    Ok(None) => false,
+                    Err(error) => return Outcome::failure(error),
+                }
+            }
+            Some(_) => true,
+        };
+        if verify {
+            check_result =
+                Some(check(draft.name(), &effective, timeout.unwrap_or(TEST_TIMEOUT)).await);
+        }
     }
+    out.push_str(&summarize(
+        &draft,
+        config_file,
+        applied,
+        check_result.as_ref(),
+        &effective,
+    ));
     Outcome::ok(out)
+}
+
+/// The profile as it now lives in `config.toml`, including any `env` that the
+/// write preserved. Verification must use it, and messages are scrubbed with
+/// it, so a credential never leaks through a handshake error.
+fn effective_profile(config_file: &Path, name: &str) -> Option<AgentProfile> {
+    let text = std::fs::read_to_string(config_file).ok()?;
+    let config = Config::from_sources(Some(&text), None, |_| None);
+    config.agents.get(name).cloned()
+}
+
+fn agent_profile(draft: &Profile) -> AgentProfile {
+    AgentProfile {
+        command: draft.command().to_string(),
+        args: draft.args().to_vec(),
+        env: Default::default(),
+    }
+}
+
+/// What `apply_profile` did, so setup can decide about verification and the
+/// final summary.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Applied {
+    Unchanged,
+    Written(Change),
+    Declined,
+    DryRun,
+}
+
+/// The final block: profile, file, handshake result and the next step in the
+/// TUI. A failed check never undoes the saved profile.
+fn summarize(
+    draft: &Profile,
+    config_file: &Path,
+    applied: Applied,
+    check_result: Option<&Result<Report, String>>,
+    effective: &AgentProfile,
+) -> String {
+    match applied {
+        Applied::Written(_) => {
+            let mut text = String::from("Summary:\n");
+            text.push_str(&format!(
+                "  profile: {}\n  file: {}\n",
+                draft.name(),
+                config_file.display()
+            ));
+            match check_result {
+                Some(Ok(report)) => {
+                    text.push_str(&format!("  ACP check: ok - {}\n", report.render()));
+                }
+                Some(Err(message)) => {
+                    text.push_str("  ACP check: failed\n");
+                    for line in sanitize(message, effective).lines() {
+                        text.push_str(&format!("    {line}\n"));
+                    }
+                    text.push_str(&format!(
+                        "  The profile was saved; fix the above and run 'pmp agents test {}'.\n",
+                        draft.name()
+                    ));
+                }
+                None => text.push_str("  ACP check: not run\n"),
+            }
+            text.push_str(&format!(
+                "  Next: run 'pmp agents test {}', then press 'i' on a task in the TUI \
+                 to use it.\n",
+                draft.name()
+            ));
+            text
+        }
+        Applied::Unchanged => format!(
+            "Next: run 'pmp agents test {}', then press 'i' on a task in the TUI.\n",
+            draft.name()
+        ),
+        Applied::Declined | Applied::DryRun => String::new(),
+    }
 }
 
 fn resolve_target(
@@ -716,7 +826,7 @@ fn apply_profile(
     interactive: bool,
     console: &mut dyn Console,
     out: &mut String,
-) -> Result<(), String> {
+) -> Result<Applied, String> {
     let inspection =
         config_file::plan_agent_profile(config_file, draft.clone(), Existing::Preserve)?;
     match inspection.change() {
@@ -725,7 +835,7 @@ fn apply_profile(
                 "Profile '{}' is already configured; nothing to do.\n",
                 draft.name()
             ));
-            return Ok(());
+            return Ok(Applied::Unchanged);
         }
         Change::Created => {}
         Change::Skipped => {
@@ -743,7 +853,7 @@ fn apply_profile(
                     Some(answer) if is_yes(&answer) => {}
                     Some(_) => {
                         out.push_str("Nothing was written.\n");
-                        return Ok(());
+                        return Ok(Applied::Declined);
                     }
                     None => return Err("cancelled: nothing was written".to_string()),
                 }
@@ -768,7 +878,7 @@ fn apply_profile(
             "\nWould write to {} (dry run: nothing written)\n",
             plan.path().display()
         ));
-        return Ok(());
+        return Ok(Applied::DryRun);
     }
     if interactive && !options.yes {
         match ask(
@@ -782,7 +892,7 @@ fn apply_profile(
             Some(answer) if answer.trim().is_empty() || is_yes(&answer) => {}
             Some(_) => {
                 out.push_str("Nothing was written.\n");
-                return Ok(());
+                return Ok(Applied::Declined);
             }
             None => return Err("cancelled: nothing was written".to_string()),
         }
@@ -806,11 +916,7 @@ fn apply_profile(
         )),
         Change::Unchanged | Change::Skipped => {}
     }
-    out.push_str(&format!(
-        "Verify it with: pmp agents test {}\n",
-        draft.name()
-    ));
-    Ok(())
+    Ok(Applied::Written(change))
 }
 
 fn install_instructions(entry: &CatalogEntry) -> String {

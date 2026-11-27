@@ -297,13 +297,22 @@ fn probe(label: &str, dir: &Path) -> Check {
 fn agents(config: &Config) -> Section {
     let mut section = Section::new("agents");
     if config.agents.is_empty() {
-        return section.with(Check::ok("profiles", "none configured"));
+        return section.with(Check::ok(
+            "profiles",
+            "none configured; run 'pmp agents setup'",
+        ));
     }
     let path = std::env::var_os("PATH");
     for (name, profile) in &config.agents {
         section = section.with(match resolve_command(&profile.command, path.as_deref()) {
             Some(binary) => Check::ok(name, binary.display().to_string()),
-            None => Check::fail(name, format!("{} not found in PATH", profile.command)),
+            None => Check::fail(
+                name,
+                format!(
+                    "{} not found in PATH; install it, then run 'pmp agents test {name}'",
+                    profile.command
+                ),
+            ),
         });
     }
     section
@@ -442,6 +451,28 @@ mod tests {
         );
         assert!(report.has_failures());
         assert_eq!(report.counts(), (1, 1, 1));
+    }
+
+    #[test]
+    fn the_agents_section_points_at_setup_and_test() {
+        let empty = agents(&Config::default());
+        assert_eq!(
+            empty.checks[0].detail,
+            "none configured; run 'pmp agents setup'"
+        );
+
+        let config = Config::from_sources(
+            Some("[agents.sim]\ncommand = \"pmp-agent-that-does-not-exist\"\n"),
+            None,
+            |_| None,
+        );
+        let section = agents(&config);
+        assert_eq!(section.checks[0].status, Status::Fail);
+        assert!(
+            section.checks[0].detail.contains("pmp agents test sim"),
+            "{:?}",
+            section.checks[0]
+        );
     }
 
     #[test]

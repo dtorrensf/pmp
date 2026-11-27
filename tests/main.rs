@@ -528,3 +528,197 @@ fn binary_agents_setup_creates_a_custom_profile() {
     assert!(text.contains("[agents.reviewer]"), "{text}");
     assert!(text.contains("command = \"/usr/bin/reviewer\""), "{text}");
 }
+
+#[cfg(unix)]
+fn acp_reply_script(dir: &std::path::Path, name: &str, reply: &str) -> std::path::PathBuf {
+    use std::os::unix::fs::PermissionsExt;
+
+    let path = dir.join(name);
+    let text = format!(
+        "#!/bin/sh\nwhile IFS= read -r line; do\n  \
+         id=$(printf '%s\\n' \"$line\" | sed -n 's/.*\"id\":\\([0-9][0-9]*\\).*/\\1/p')\n  \
+         case \"$line\" in\n    *'\"method\":\"initialize\"'*)\n      \
+         printf '{reply}\\n' \"$id\"\n      ;;\n  esac\ndone\n"
+    );
+    fs::write(&path, text).unwrap();
+    fs::set_permissions(&path, std::fs::Permissions::from_mode(0o755)).unwrap();
+    path
+}
+
+#[cfg(unix)]
+#[test]
+fn binary_agents_setup_verifies_the_written_profile_end_to_end() {
+    let config_home = tempfile::tempdir().unwrap();
+    let config_file = config_home.path().join("pmp/config.toml");
+    let agent = acp_reply_script(
+        config_home.path(),
+        "fake-acp",
+        r#"{"jsonrpc":"2.0","id":%s,"result":{"protocolVersion":1,"agentInfo":{"name":"fake","version":"1.2.3"}}}"#,
+    );
+    let args = [
+        "--agent",
+        "custom",
+        "--name",
+        "fake",
+        "--command",
+        &agent.display().to_string(),
+        "--args",
+        "[]",
+        "--yes",
+    ];
+
+    let first = agents_setup(config_home.path(), &args)
+        .output()
+        .expect("pmp agents setup should spawn");
+
+    assert!(first.status.success(), "{first:?}");
+    let stdout = String::from_utf8_lossy(&first.stdout);
+    assert!(
+        stdout.contains("ACP check: ok - fake 1.2.3 (ACP v1)"),
+        "{stdout}"
+    );
+    assert!(stdout.contains("Summary:"), "{stdout}");
+    assert!(
+        stdout.contains(&format!("file: {}", config_file.display())),
+        "{stdout}"
+    );
+    assert!(stdout.contains("press 'i' on a task"), "{stdout}");
+    assert!(
+        fs::read_to_string(&config_file)
+            .unwrap()
+            .contains("[agents.fake]")
+    );
+
+    let second = agents_setup(config_home.path(), &args)
+        .output()
+        .expect("pmp agents setup should spawn");
+    assert!(second.status.success(), "{second:?}");
+    let stdout = String::from_utf8_lossy(&second.stdout);
+    assert!(stdout.contains("already configured"), "{stdout}");
+    assert!(
+        !stdout.contains("ACP check"),
+        "an unchanged profile is not verified again:\n{stdout}"
+    );
+}
+
+#[cfg(unix)]
+#[test]
+fn binary_agents_setup_keeps_the_profile_when_the_handshake_fails() {
+    let config_home = tempfile::tempdir().unwrap();
+    let config_file = config_home.path().join("pmp/config.toml");
+
+    let output = agents_setup(
+        config_home.path(),
+        &[
+            "--agent",
+            "custom",
+            "--name",
+            "broken",
+            "--command",
+            "/bin/false",
+            "--args",
+            "[]",
+            "--yes",
+        ],
+    )
+    .output()
+    .expect("pmp agents setup should spawn");
+
+    assert!(
+        output.status.success(),
+        "a saved profile stays saved: {output:?}"
+    );
+    let stdout = String::from_utf8_lossy(&output.stdout);
+    assert!(stdout.contains("ACP check: failed"), "{stdout}");
+    assert!(stdout.contains("The profile was saved"), "{stdout}");
+    assert!(
+        fs::read_to_string(&config_file)
+            .unwrap()
+            .contains("[agents.broken]")
+    );
+}
+
+#[test]
+fn binary_agents_setup_dry_run_does_not_verify_or_write() {
+    let config_home = tempfile::tempdir().unwrap();
+
+    let output = agents_setup(
+        config_home.path(),
+        &[
+            "--agent",
+            "custom",
+            "--name",
+            "fake",
+            "--command",
+            "/bin/false",
+            "--args",
+            "[]",
+            "--dry-run",
+        ],
+    )
+    .output()
+    .expect("pmp agents setup should spawn");
+
+    assert!(output.status.success(), "{output:?}");
+    let stdout = String::from_utf8_lossy(&output.stdout);
+    assert!(!stdout.contains("ACP check"), "{stdout}");
+    assert!(
+        !config_home.path().join("pmp/config.toml").exists(),
+        "a dry run must not write"
+    );
+}
+
+#[cfg(unix)]
+#[test]
+fn binary_agents_setup_verification_never_prints_secrets() {
+    let config_home = tempfile::tempdir().unwrap();
+    let config_dir = config_home.path().join("pmp");
+    fs::create_dir_all(&config_dir).unwrap();
+    let config_file = config_dir.join("config.toml");
+    fs::write(
+        &config_file,
+        "[agents.fake]\ncommand = \"old\"\nenv = { API_KEY = \"super-secret\" }\n",
+    )
+    .unwrap();
+    let agent = acp_reply_script(
+        config_home.path(),
+        "secret-acp",
+        r#"{"jsonrpc":"2.0","id":%s,"error":{"code":-32603,"message":"login failed for super-secret"}}"#,
+    );
+
+    let output = agents_setup(
+        config_home.path(),
+        &[
+            "--agent",
+            "custom",
+            "--name",
+            "fake",
+            "--command",
+            &agent.display().to_string(),
+            "--args",
+            "[]",
+            "--yes",
+        ],
+    )
+    .output()
+    .expect("pmp agents setup should spawn");
+
+    assert!(output.status.success(), "{output:?}");
+    let stdout = String::from_utf8_lossy(&output.stdout);
+    let stderr = String::from_utf8_lossy(&output.stderr);
+    assert!(stdout.contains("ACP check: failed"), "{stdout}");
+    assert!(
+        stdout.contains("***"),
+        "the credential is redacted: {stdout}"
+    );
+    assert!(
+        !stdout.contains("super-secret") && !stderr.contains("super-secret"),
+        "credentials must never be printed:\n{stdout}\n{stderr}"
+    );
+    let text = fs::read_to_string(&config_file).unwrap();
+    assert!(text.contains("command = "), "{text}");
+    assert!(
+        text.contains("API_KEY = \"super-secret\""),
+        "the existing env is preserved:\n{text}"
+    );
+}

@@ -442,15 +442,34 @@ fn setup_sandbox() -> (TempDir, PathBuf) {
     (dir, config_file)
 }
 
+fn blocking<F: std::future::Future>(future: F) -> F::Output {
+    tokio::runtime::Builder::new_current_thread()
+        .enable_all()
+        .build()
+        .expect("a test runtime")
+        .block_on(future)
+}
+
 fn setup(config_file: &Path, args: &[&str], console: &mut Scripted) -> Outcome {
+    blocking(setup_unverified(&config(""), config_file, args, console))
+}
+
+async fn setup_unverified<'a>(
+    config: &'a Config,
+    config_file: &'a Path,
+    args: &[&str],
+    console: &'a mut Scripted,
+) -> Outcome {
     let args: Vec<String> = args.iter().map(|arg| arg.to_string()).collect();
     setup_with(
-        &config(""),
+        config,
         config_file,
         &args,
         Some(OsStr::new("/nonexistent-pmp-path")),
+        None,
         console,
     )
+    .await
 }
 
 fn setup_with_config(
@@ -459,14 +478,7 @@ fn setup_with_config(
     args: &[&str],
     console: &mut Scripted,
 ) -> Outcome {
-    let args: Vec<String> = args.iter().map(|arg| arg.to_string()).collect();
-    setup_with(
-        config,
-        config_file,
-        &args,
-        Some(OsStr::new("/nonexistent-pmp-path")),
-        console,
-    )
+    blocking(setup_unverified(config, config_file, args, console))
 }
 
 fn read_or_empty(path: &Path) -> String {
@@ -828,4 +840,173 @@ fn a_catalog_conflict_is_shown_by_a_dry_run_without_writing() {
     );
     assert!(outcome.stdout.contains("Would write"));
     assert_eq!(read_or_empty(&config_file), original);
+}
+
+// --- setup + test integration (C15) ----------------------------------------
+
+fn setup_verified(
+    config: &Config,
+    config_file: &Path,
+    args: &[&str],
+    console: &mut Scripted,
+) -> Outcome {
+    blocking(async {
+        let args: Vec<String> = args.iter().map(|arg| arg.to_string()).collect();
+        setup_with(
+            config,
+            config_file,
+            &args,
+            Some(OsStr::new("/nonexistent-pmp-path")),
+            Some(Duration::from_secs(5)),
+            console,
+        )
+        .await
+    })
+}
+
+#[cfg(unix)]
+#[test]
+fn setup_offers_and_runs_the_handshake_after_writing() {
+    let (dir, config_file) = setup_sandbox();
+    let bin = dir.path().join("bin");
+    std::fs::create_dir_all(&bin).unwrap();
+    let agent = script(&bin, "fake-acp", &fake_handshake(1));
+    let config = config("");
+    // Command, args (default), write confirmation and verify confirmation.
+    let mut console = Scripted::new(true, &[&agent.display().to_string(), "", "y", "y"]);
+
+    let outcome = setup_verified(
+        &config,
+        &config_file,
+        &["--agent", "custom", "--name", "fake"],
+        &mut console,
+    );
+
+    assert_eq!(outcome.code, 0, "{outcome:?}");
+    assert!(
+        console.prompts().contains("Verify it now"),
+        "{}",
+        console.prompts()
+    );
+    assert!(
+        outcome
+            .stdout
+            .contains("ACP check: ok - fake 1.2.3 (ACP v1)"),
+        "{}",
+        outcome.stdout
+    );
+    assert!(outcome.stdout.contains("Summary:"), "{}", outcome.stdout);
+    assert!(
+        outcome.stdout.contains("profile: fake"),
+        "{}",
+        outcome.stdout
+    );
+    assert!(
+        outcome.stdout.contains("press 'i' on a task"),
+        "{}",
+        outcome.stdout
+    );
+}
+
+#[cfg(unix)]
+#[test]
+fn setup_verifies_automatically_with_yes() {
+    let (dir, config_file) = setup_sandbox();
+    let bin = dir.path().join("bin");
+    std::fs::create_dir_all(&bin).unwrap();
+    let agent = script(&bin, "fake-acp", &fake_handshake(1));
+    let config = config("");
+    let mut console = Scripted::new(false, &[]);
+
+    let outcome = setup_verified(
+        &config,
+        &config_file,
+        &[
+            "--agent",
+            "custom",
+            "--name",
+            "fake",
+            "--command",
+            &agent.display().to_string(),
+            "--args",
+            "[]",
+            "--yes",
+        ],
+        &mut console,
+    );
+
+    assert_eq!(outcome.code, 0, "{outcome:?}");
+    assert!(
+        outcome.stdout.contains("ACP check: ok"),
+        "{}",
+        outcome.stdout
+    );
+    assert_eq!(console.prompts(), "");
+}
+
+#[cfg(unix)]
+#[test]
+fn a_failed_handshake_keeps_the_saved_profile() {
+    let (_dir, config_file) = setup_sandbox();
+    let config = config("");
+    let mut console = Scripted::new(false, &[]);
+
+    let outcome = setup_verified(
+        &config,
+        &config_file,
+        &[
+            "--agent",
+            "custom",
+            "--name",
+            "broken",
+            "--command",
+            "/bin/false",
+            "--args",
+            "[]",
+            "--yes",
+        ],
+        &mut console,
+    );
+
+    assert_eq!(outcome.code, 0, "the write succeeds: {outcome:?}");
+    assert!(
+        outcome.stdout.contains("ACP check: failed"),
+        "{}",
+        outcome.stdout
+    );
+    assert!(
+        outcome.stdout.contains("The profile was saved"),
+        "{}",
+        outcome.stdout
+    );
+    let text = read_or_empty(&config_file);
+    assert!(text.contains("[agents.broken]"), "{text}");
+    assert!(text.contains("command = \"/bin/false\""), "{text}");
+}
+
+#[cfg(unix)]
+#[test]
+fn an_interactive_run_can_skip_the_handshake() {
+    let (dir, config_file) = setup_sandbox();
+    let bin = dir.path().join("bin");
+    std::fs::create_dir_all(&bin).unwrap();
+    let agent = script(&bin, "fake-acp", &fake_handshake(1));
+    let config = config("");
+    // Command, args, write and decline the verification.
+    let mut console = Scripted::new(true, &[&agent.display().to_string(), "", "y", "n"]);
+
+    let outcome = setup_verified(
+        &config,
+        &config_file,
+        &["--agent", "custom", "--name", "fake"],
+        &mut console,
+    );
+
+    assert_eq!(outcome.code, 0, "{outcome:?}");
+    assert!(
+        outcome.stdout.contains("ACP check: not run"),
+        "{}",
+        outcome.stdout
+    );
+    assert!(read_or_empty(&config_file).contains("[agents.fake]"));
 }

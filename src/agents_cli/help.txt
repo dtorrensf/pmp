@@ -20,10 +20,16 @@ setup options:
   --dry-run        Show the resulting profile without writing anything
   -h, --help       Print this help
 
+After writing, setup runs the same handshake as `pmp agents test` (interactive
+runs ask first; --dry-run never verifies). A failed check keeps the saved
+profile: it is reported in the summary and the profile can be verified again
+once the agent is installed or authenticated.
+
 Without a terminal, setup requires --agent (and --yes to write). It shows the
 official install instructions for a missing agent but never installs anything,
 never asks for tokens and never prints or edits the values of an env table.
 
 Exit codes:
-  0  the profile was created or updated, or there was nothing to do
+  0  the profile was created or updated, or there was nothing to do (even if
+     the optional handshake check failed: the configuration stays)
   1  an argument, the configuration file or the profile was rejected

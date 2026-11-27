@@ -131,7 +131,8 @@ impl App {
         let agents: Vec<String> = self.agent_profiles.keys().cloned().collect();
         match agents.len() {
             0 => self.push_error(
-                "no agent profiles are configured; add an [agents.<name>] entry to config.toml",
+                "no agent profiles are configured; run 'pmp agents setup' or add an \
+                 [agents.<name>] entry to config.toml",
             ),
             1 => self.queue_run(agents[0].clone(), prepared),
             _ => {

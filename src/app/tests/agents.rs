@@ -236,6 +236,11 @@ fn request_task_run_without_profiles_explains_the_configuration() {
         "{:?}",
         app.error()
     );
+    assert!(
+        app.error().unwrap().contains("pmp agents setup"),
+        "the error should point at the assistant: {:?}",
+        app.error()
+    );
 }
 
 #[test]
