@@ -3,6 +3,7 @@
 //! Tests for the ACP client, split by concern: the wire contract, the framing,
 //! the client dialogue and the process lifecycle.
 
+mod catalog;
 mod client;
 mod process;
 mod profiles;

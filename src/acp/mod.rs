@@ -19,6 +19,7 @@
 //! PMP task to an agent lives in the application layer, so the TUI and a
 //! future headless CLI share it (C3 and C8).
 
+pub mod catalog;
 pub mod client;
 pub mod permissions;
 pub mod profiles;
@@ -26,6 +27,7 @@ pub mod protocol;
 pub mod tasks;
 pub mod transport;
 
+pub use catalog::{CATALOG, CatalogEntry, Detection, Platform, State};
 pub use client::{
     AcpClient, AcpEvent, DEFAULT_PROMPT_TIMEOUT, DEFAULT_REQUEST_TIMEOUT, PermissionHandler,
     SHUTDOWN_GRACE,
