@@ -185,6 +185,18 @@ pub const CATALOG: &[CatalogEntry] = &[
         env: &[],
     },
     CatalogEntry {
+        id: "pi",
+        name: "Pi",
+        description: "ACP adapter for the pi coding agent (needs `pi` in PATH)",
+        executables: &["pi-acp"],
+        args: &[],
+        platform_args: &[],
+        install_command: Some("npm install -g pi-acp"),
+        install_url: "https://github.com/svkozak/pi-acp",
+        auth: "Configure pi's model providers and API keys with pi itself",
+        env: &[],
+    },
+    CatalogEntry {
         id: "qwen",
         name: "Qwen Code",
         description: "Alibaba's Qwen coding assistant",
@@ -343,7 +355,7 @@ mod tests {
     #[test]
     fn ids_are_what_users_ask_for() {
         for id in [
-            "claude", "codex", "gemini", "copilot", "cursor", "goose", "opencode", "qwen",
+            "claude", "codex", "gemini", "copilot", "cursor", "goose", "opencode", "pi", "qwen",
         ] {
             assert!(find(id).is_some(), "{id} should be in the catalog");
         }
@@ -361,6 +373,7 @@ mod tests {
             ("cursor", &["acp"][..]),
             ("goose", &["acp"][..]),
             ("opencode", &["acp"][..]),
+            ("pi", &[][..]),
             ("qwen", &["--acp"][..]),
         ];
         for (id, args) in expected {
