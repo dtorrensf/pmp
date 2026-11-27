@@ -242,6 +242,10 @@ fn binary_help_arg_prints_usage_and_exits_cleanly() {
             stdout.contains("Commands:"),
             "pmp {flag} should print commands"
         );
+        assert!(
+            stdout.contains("agents"),
+            "pmp {flag} should list the agents command"
+        );
     }
 }
 
@@ -360,4 +364,66 @@ fn binary_config_help_lists_the_commands() {
     for command in ["list", "path", "get", "set", "reset"] {
         assert!(stdout.contains(command), "missing {command} in:\n{stdout}");
     }
+}
+
+#[test]
+fn binary_agents_help_lists_the_test_subcommand() {
+    let config_home = tempfile::tempdir().unwrap();
+    let output = config_command(config_home.path())
+        .args(["agents", "--help"])
+        .output()
+        .expect("pmp agents --help should spawn");
+    assert!(output.status.success(), "{output:?}");
+    let stdout = String::from_utf8_lossy(&output.stdout);
+    assert!(stdout.contains("Usage: pmp agents"), "{stdout}");
+    assert!(stdout.contains("test [PROFILE]"), "{stdout}");
+    assert!(stdout.contains("Exit codes:"), "{stdout}");
+}
+
+#[test]
+fn binary_agents_test_without_profiles_explains_the_setup() {
+    let config_home = tempfile::tempdir().unwrap();
+    let output = config_command(config_home.path())
+        .args(["agents", "test"])
+        .output()
+        .expect("pmp agents test should spawn");
+
+    assert!(!output.status.success(), "{output:?}");
+    let stderr = String::from_utf8_lossy(&output.stderr);
+    assert!(
+        stderr.contains("no agent profiles are configured"),
+        "{stderr}"
+    );
+    assert!(stderr.contains("pmp agents setup"), "{stderr}");
+}
+
+#[test]
+fn binary_agents_test_reports_a_missing_executable_without_secrets() {
+    let config_home = tempfile::tempdir().unwrap();
+    let config_dir = config_home.path().join("pmp");
+    fs::create_dir_all(&config_dir).unwrap();
+    fs::write(
+        config_dir.join("config.toml"),
+        "[agents.missing]\ncommand = \"pmp-agent-that-does-not-exist\"\n\
+         env = { API_KEY = \"super-secret\" }\n",
+    )
+    .unwrap();
+
+    let output = config_command(config_home.path())
+        .args(["agents", "test"])
+        .output()
+        .expect("pmp agents test should spawn");
+
+    assert!(!output.status.success(), "{output:?}");
+    let stdout = String::from_utf8_lossy(&output.stdout);
+    let stderr = String::from_utf8_lossy(&output.stderr);
+    assert!(stderr.contains("was not found in PATH"), "{stderr}");
+    assert!(
+        stdout.contains("1 profile(s) tested: 0 ok, 1 failed"),
+        "{stdout}"
+    );
+    assert!(
+        !stdout.contains("super-secret") && !stderr.contains("super-secret"),
+        "credentials must never be printed:\n{stdout}\n{stderr}"
+    );
 }

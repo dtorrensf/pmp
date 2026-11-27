@@ -1,0 +1,17 @@
+pmp agents - configure and verify ACP agents
+
+Usage: pmp agents <COMMAND>
+
+Commands:
+  test [PROFILE]   Launch the agent, run the ACP handshake and report the result.
+                   Without PROFILE it tests every configured profile.
+
+Options:
+  -h, --help       Print this help
+
+Exit codes:
+  0  every tested profile answered the ACP handshake
+  1  at least one profile failed, or the profile does not exist
+
+`pmp agents test` only verifies the handshake. It installs nothing, does not
+prompt models and never prints the values of a profile's env table.

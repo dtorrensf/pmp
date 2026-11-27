@@ -19,6 +19,7 @@ async fn main() -> anyhow::Result<()> {
         Some("-h" | "--help") => println!("{}", HELP),
         Some("doctor") => std::process::exit(pmp::doctor::run(&config)),
         Some("config") => std::process::exit(pmp::config_cli::run(&args[2..])),
+        Some("agents") => std::process::exit(pmp::agents_cli::run(&config, &args[2..]).await),
         Some("snapshot") => std::process::exit(pmp::snapshot_cli::run(&args[2..])),
         Some("mcp") => {
             let paths = Paths::discover()?;
