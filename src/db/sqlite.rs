@@ -5,7 +5,7 @@ use std::path::Path;
 use std::sync::Mutex;
 
 use rusqlite::functions::FunctionFlags;
-use rusqlite::types::{FromSql, FromSqlError, FromSqlResult, Value, ValueRef};
+use rusqlite::types::{FromSql, FromSqlError, FromSqlResult, Type, Value, ValueRef};
 use rusqlite::{
     Connection, OptionalExtension, Row, Transaction, TransactionBehavior, params, params_from_iter,
 };
@@ -14,10 +14,11 @@ use crate::db::busy::{BusyOptions, retry_busy};
 use crate::db::{backup, schema};
 
 use crate::db::repository::{
-    DependencyRepository, LIST_LIMIT, NoteRepository, ProjectRepository, Readiness,
+    DependencyRepository, LIST_LIMIT, NoteRepository, ProjectRepository, Readiness, RunRepository,
     SnapshotRepository, SummaryRepository, TaskFilter, TaskRepository, VersionRepository,
     check_dependency_set, check_done_transition, check_list_size, check_task_move, unique_ids,
 };
+use crate::domain::agent_run::{AgentRun, AgentRunStatus};
 use crate::domain::error::AppError;
 use crate::domain::project::Project;
 use crate::domain::snapshot::{DataSnapshot, SnapshotCounts};
@@ -905,6 +906,115 @@ impl NoteRepository for SqliteRepository {
     }
 }
 
+impl RunRepository for SqliteRepository {
+    fn begin_agent_run(
+        &self,
+        task_id: i64,
+        agent_profile: &str,
+        session_id: &str,
+    ) -> Result<AgentRun, AppError> {
+        self.get_task(task_id)?;
+        validation::validate_name("agent profile", agent_profile)?;
+        if session_id.trim().is_empty() {
+            return Err(AppError::Validation(
+                "agent run session id cannot be empty".to_string(),
+            ));
+        }
+        validation::validate_text("agent run", "session id", session_id)?;
+        self.write_transaction(|tx| {
+            tx.execute(
+                "INSERT INTO agent_runs(task_id, agent_profile, session_id, status)
+                 VALUES(?1, ?2, ?3, 'running')",
+                params![task_id, agent_profile, session_id],
+            )?;
+            let id = tx.last_insert_rowid();
+            agent_run_by_id(tx, id)
+        })
+    }
+
+    fn set_agent_run_transcript(&self, run_id: i64, transcript_path: &str) -> Result<(), AppError> {
+        if transcript_path.trim().is_empty() {
+            return Err(AppError::Validation(
+                "agent run transcript path cannot be empty".to_string(),
+            ));
+        }
+        validation::validate_text("agent run", "transcript path", transcript_path)?;
+        let rows = self.write(|conn| {
+            conn.execute(
+                "UPDATE agent_runs SET transcript_path = ?2 WHERE id = ?1",
+                params![run_id, transcript_path],
+            )
+            .map_err(AppError::from)
+        })?;
+        if rows == 0 {
+            return Err(AppError::NotFound);
+        }
+        Ok(())
+    }
+
+    fn finish_agent_run(
+        &self,
+        run_id: i64,
+        status: AgentRunStatus,
+        stop_reason: Option<&str>,
+        summary: &str,
+        note: &str,
+    ) -> Result<AgentRun, AppError> {
+        if !status.is_terminal() {
+            return Err(AppError::Validation(
+                "an agent run can only finish in a terminal status".to_string(),
+            ));
+        }
+        if summary.trim().is_empty() {
+            return Err(AppError::Validation(
+                "agent run summary cannot be empty".to_string(),
+            ));
+        }
+        validation::validate_text("agent run", "summary", summary)?;
+        if let Some(stop_reason) = stop_reason {
+            validation::validate_text("agent run", "stop reason", stop_reason)?;
+        }
+        self.write_transaction(|tx| {
+            let run = agent_run_by_id(tx, run_id)?;
+            if run.status.is_terminal() {
+                return Ok(run);
+            }
+            let note = TaskNote::new(run.task_id, note)?;
+            tx.execute(
+                "UPDATE agent_runs
+                 SET status = ?2, finished_at = datetime('now'), stop_reason = ?3, summary = ?4
+                 WHERE id = ?1 AND status = 'running'",
+                params![run_id, status.as_str(), stop_reason, summary],
+            )?;
+            tx.execute(
+                "INSERT INTO task_notes(task_id, content) VALUES(?1, ?2)",
+                params![note.task_id, note.content],
+            )?;
+            agent_run_by_id(tx, run_id)
+        })
+    }
+
+    fn list_agent_runs(&self, task_id: i64) -> Result<Vec<AgentRun>, AppError> {
+        let conn = self.conn.lock().unwrap_or_else(|e| e.into_inner());
+        let mut stmt = conn.prepare(&format!(
+            "SELECT id, task_id, agent_profile, session_id, status, started_at,
+                    finished_at, stop_reason, summary, transcript_path
+             FROM agent_runs WHERE task_id = ?1
+             ORDER BY started_at DESC, id DESC
+             LIMIT {LIST_LIMIT}"
+        ))?;
+        let runs = stmt
+            .query_map([task_id], agent_run_from_row)?
+            .collect::<Result<Vec<_>, _>>()?;
+        check_list_size(runs)
+    }
+
+    fn get_agent_run(&self, run_id: i64) -> Result<AgentRun, AppError> {
+        let conn = self.conn.lock().unwrap_or_else(|e| e.into_inner());
+        agent_run_by_id(&conn, run_id)
+    }
+}
+
 impl SummaryRepository for SqliteRepository {
     fn list_version_summaries(&self, version_id: i64) -> Result<Vec<VersionSummary>, AppError> {
         let conn = self.conn.lock().unwrap_or_else(|e| e.into_inner());
@@ -1258,6 +1368,36 @@ fn task_note_from_row(row: &Row) -> Result<TaskNote, rusqlite::Error> {
     })
 }
 
+fn agent_run_from_row(row: &Row) -> Result<AgentRun, rusqlite::Error> {
+    let status: String = row.get(4)?;
+    let status = AgentRunStatus::parse(&status)
+        .ok_or_else(|| rusqlite::Error::InvalidColumnType(4, "status".to_string(), Type::Text))?;
+    Ok(AgentRun {
+        id: Some(row.get(0)?),
+        task_id: row.get(1)?,
+        agent_profile: row.get(2)?,
+        session_id: row.get(3)?,
+        status,
+        started_at: row.get(5)?,
+        finished_at: row.get(6)?,
+        stop_reason: row.get(7)?,
+        summary: row.get(8)?,
+        transcript_path: row.get(9)?,
+    })
+}
+
+fn agent_run_by_id(conn: &Connection, run_id: i64) -> Result<AgentRun, AppError> {
+    conn.query_row(
+        "SELECT id, task_id, agent_profile, session_id, status, started_at,
+                finished_at, stop_reason, summary, transcript_path
+         FROM agent_runs WHERE id = ?1",
+        [run_id],
+        agent_run_from_row,
+    )
+    .optional()?
+    .ok_or(AppError::NotFound)
+}
+
 fn version_summary_from_row(row: &Row) -> Result<VersionSummary, rusqlite::Error> {
     Ok(VersionSummary {
         id: Some(row.get(0)?),
@@ -1297,6 +1437,50 @@ mod tests {
         let path = dir.path().join("test.db");
         let repo = SqliteRepository::open(&path).unwrap();
         (dir, repo)
+    }
+
+    #[test]
+    fn agent_runs_survive_reopening_the_store() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("runs.db");
+        let repo = SqliteRepository::open(&path).unwrap();
+        let pid = repo.create_project("P", "", None).unwrap().id.unwrap();
+        let task = repo
+            .create_task(
+                pid,
+                repo.default_version_id(pid).unwrap(),
+                "T",
+                "",
+                Status::Todo,
+                Priority::Low,
+            )
+            .unwrap()
+            .id
+            .unwrap();
+        let run = repo.begin_agent_run(task, "claude", "sess-1").unwrap();
+        repo.set_agent_run_transcript(run.id.unwrap(), "/tmp/1.jsonl")
+            .unwrap();
+        repo.finish_agent_run(
+            run.id.unwrap(),
+            crate::domain::agent_run::AgentRunStatus::Finished,
+            Some("end_turn"),
+            "summary",
+            "note",
+        )
+        .unwrap();
+        drop(repo);
+
+        let reopened = SqliteRepository::open(&path).unwrap();
+        let runs = reopened.list_agent_runs(task).unwrap();
+        assert_eq!(runs.len(), 1);
+        assert_eq!(runs[0].agent_profile, "claude");
+        assert_eq!(runs[0].session_id, "sess-1");
+        assert_eq!(
+            runs[0].status,
+            crate::domain::agent_run::AgentRunStatus::Finished
+        );
+        assert_eq!(runs[0].transcript_path.as_deref(), Some("/tmp/1.jsonl"));
+        assert_eq!(reopened.list_task_notes(task).unwrap().len(), 1);
     }
 
     #[test]

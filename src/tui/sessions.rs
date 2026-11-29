@@ -14,7 +14,8 @@
 //! oldest ones instead of stalling the agent.
 
 use std::collections::BTreeMap;
-use std::path::Path;
+use std::io::{BufWriter, Write};
+use std::path::{Path, PathBuf};
 use std::sync::Arc;
 
 use tokio::sync::broadcast::error::RecvError;
@@ -54,6 +55,9 @@ struct Session {
 pub struct AgentSessions {
     sender: UnboundedSender<TuiEvent>,
     sessions: BTreeMap<SessionId, Session>,
+    /// Directory for the JSONL transcript of each run. `None` disables
+    /// transcripts, which is what unit tests that do not exercise them use.
+    runs_dir: Option<PathBuf>,
 }
 
 impl AgentSessions {
@@ -62,7 +66,14 @@ impl AgentSessions {
         Self {
             sender,
             sessions: BTreeMap::new(),
+            runs_dir: None,
         }
+    }
+
+    /// Writes each run's streamed updates to `<dir>/<run id>.jsonl`.
+    pub fn with_runs_dir(mut self, dir: impl Into<PathBuf>) -> Self {
+        self.runs_dir = Some(dir.into());
+        self
     }
 
     /// Starts streaming `client`'s events as `session`.
@@ -154,6 +165,12 @@ impl AgentSessions {
         repo: Arc<dyn Repository>,
     ) -> Result<(), AppError> {
         let task = runs::mark_started(repo.as_ref(), task_id)?;
+        let run = runs::begin(repo.as_ref(), task_id, agent, session.as_str())?;
+        let run_id = run.id.ok_or(AppError::Internal)?;
+        let mut transcript_file = self
+            .runs_dir
+            .as_deref()
+            .and_then(|dir| open_transcript(repo.as_ref(), run_id, dir));
         client.on_permission_request(permission_handler(
             self.sender.clone(),
             agent.to_string(),
@@ -173,7 +190,12 @@ impl AgentSessions {
                 tokio::select! {
                     result = &mut turn => break result,
                     event = events.recv() => match event {
-                        Ok(AcpEvent::Update(update)) => push_agent_text(&mut transcript, &update),
+                        Ok(AcpEvent::Update(update)) => {
+                            if let Some(file) = transcript_file.as_mut() {
+                                file.write(&update);
+                            }
+                            push_agent_text(&mut transcript, &update);
+                        }
                         Ok(_) | Err(RecvError::Lagged(_)) => {}
                         // The connection ended; the prompt future already owns
                         // the matching error and resolves right away.
@@ -186,6 +208,9 @@ impl AgentSessions {
             // closing note includes the agent's complete last message.
             while let Ok(event) = events.try_recv() {
                 if let AcpEvent::Update(update) = event {
+                    if let Some(file) = transcript_file.as_mut() {
+                        file.write(&update);
+                    }
                     push_agent_text(&mut transcript, &update);
                 }
             }
@@ -197,6 +222,7 @@ impl AgentSessions {
                 session: finished_session,
                 agent,
                 task_id,
+                run_id,
                 outcome,
                 transcript,
             })));
@@ -278,6 +304,66 @@ fn permission_handler(
     })
 }
 
+/// Creates the JSONL transcript for `run_id` and links it in the store.
+///
+/// A failure here never aborts the turn: the agent is already about to run and
+/// the note still preserves its output, so the transcript is best effort. The
+/// file is opened before the row is updated so the stored path always exists.
+fn open_transcript(repo: &dyn Repository, run_id: i64, dir: &Path) -> Option<Transcript> {
+    let path = dir.join(format!("{run_id}.jsonl"));
+    let writer = match Transcript::create(&path) {
+        Ok(writer) => writer,
+        Err(error) => {
+            tracing::warn!(%error, path = %path.display(), "cannot create the agent run transcript");
+            return None;
+        }
+    };
+    if let Err(error) = runs::attach_transcript(repo, run_id, &path.to_string_lossy()) {
+        tracing::warn!(%error, path = %path.display(), "cannot link the agent run transcript");
+        let _ = std::fs::remove_file(&path);
+        return None;
+    }
+    Some(writer)
+}
+
+/// The JSONL file that receives one `session/update` per line.
+struct Transcript {
+    file: BufWriter<std::fs::File>,
+}
+
+impl Transcript {
+    fn create(path: &Path) -> std::io::Result<Self> {
+        if let Some(parent) = path.parent() {
+            std::fs::create_dir_all(parent)?;
+            #[cfg(unix)]
+            {
+                use std::os::unix::fs::PermissionsExt;
+                let _ = std::fs::set_permissions(parent, std::fs::Permissions::from_mode(0o700));
+            }
+        }
+        let mut options = std::fs::OpenOptions::new();
+        options.create(true).truncate(true).write(true);
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::OpenOptionsExt;
+            options.mode(0o600);
+        }
+        Ok(Self {
+            file: BufWriter::new(options.open(path)?),
+        })
+    }
+
+    /// Writes one update and flushes it, so a crash keeps everything the agent
+    /// already streamed. Serialization cannot fail for the modelled updates;
+    /// if it ever does, the turn continues without that line.
+    fn write(&mut self, update: &SessionUpdateNotification) {
+        if serde_json::to_writer(&mut self.file, update).is_ok() {
+            let _ = self.file.write_all(b"\n");
+            let _ = self.file.flush();
+        }
+    }
+}
+
 /// Appends one agent message chunk to the turn transcript, keeping the most
 /// recent bytes. The tail matters: the closing summary is the last thing a
 /// well-behaved agent writes.
@@ -355,8 +441,11 @@ mod tests {
     use serde_json::json;
 
     use crate::acp::sim::{self, SimOptions};
-    use crate::db::repository::{ProjectRepository, RepositoryPolicy, TaskRepository};
+    use crate::db::repository::{
+        ProjectRepository, RepositoryPolicy, RunRepository, TaskRepository,
+    };
     use crate::db::stub::StubRepository;
+    use crate::domain::agent_run::AgentRunStatus;
     use crate::domain::task::{Priority, Status};
     use crate::tui::events::{EventSource, TuiEvent, TuiEvents};
 
@@ -569,8 +658,9 @@ mod tests {
         .await;
         client.initialize().await.unwrap();
         let session = client.new_session(workspace.path()).await.unwrap();
+        let runs_dir = tempfile::tempdir().expect("a runs directory");
         let mut events = TuiEvents::detached(None, deadline());
-        let mut sessions = AgentSessions::new(events.sender());
+        let mut sessions = AgentSessions::new(events.sender()).with_runs_dir(runs_dir.path());
 
         sessions
             .start_prompt(
@@ -587,6 +677,26 @@ mod tests {
         assert_eq!(finished.session, session);
         assert_eq!(finished.task_id, task_id);
         assert_eq!(finished.transcript, "Implemented and tested.");
+
+        let history = repo.list_agent_runs(task_id).unwrap();
+        assert_eq!(history.len(), 1);
+        assert_eq!(history[0].id, Some(finished.run_id));
+        assert_eq!(history[0].status, AgentRunStatus::Running);
+        assert_eq!(history[0].session_id, session.as_str());
+        let transcript_path = history[0]
+            .transcript_path
+            .as_deref()
+            .expect("the transcript is linked");
+        assert_eq!(
+            std::path::Path::new(transcript_path),
+            runs_dir.path().join(format!("{}.jsonl", finished.run_id))
+        );
+        let transcript = std::fs::read_to_string(transcript_path).unwrap();
+        let lines: Vec<&str> = transcript.lines().collect();
+        assert_eq!(lines.len(), 2, "{transcript}");
+        assert!(lines[0].contains("agent_message_chunk"), "{transcript}");
+        assert!(lines[0].contains("Implemented"), "{transcript}");
+        assert!(lines[1].contains("and tested."), "{transcript}");
         assert_eq!(
             finished.outcome,
             crate::tui::events::AgentRunOutcome::Finished(crate::acp::StopReason::from("end_turn"))

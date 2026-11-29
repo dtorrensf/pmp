@@ -19,6 +19,7 @@ use crate::app::App;
 use crate::application::notes;
 use crate::application::runs::{self, PreparedRun};
 use crate::config::AgentProfile;
+use crate::domain::agent_run::AgentRunStatus;
 use crate::screens::components::agent::{
     AgentRunState, AgentStatus, PERMISSION_CHOICES, PermissionDialog,
 };
@@ -403,13 +404,22 @@ impl App {
         let Some(run) = self.active_run.take() else {
             return;
         };
+        let summary = closing_summary(&run.agent, &finished.outcome, run.cancel_requested);
         let note = closing_note(
             &run.agent,
             &finished.outcome,
             &finished.transcript,
             run.cancel_requested,
         );
-        match runs::record_result(self.repo.as_ref(), run.task_id, &note) {
+        let (status, stop_reason) = closing_status(&finished.outcome, run.cancel_requested);
+        match runs::finish(
+            self.repo.as_ref(),
+            finished.run_id,
+            status,
+            stop_reason.as_deref(),
+            &summary,
+            &note,
+        ) {
             Ok(_) => self.push_success(format!(
                 "Agent {} finished; note added to task #{}",
                 run.agent, run.task_id
@@ -425,15 +435,9 @@ impl App {
     }
 }
 
-/// The note written when a turn ends. The header names the agent and the stop
-/// reason; the body is whatever the agent streamed, capped at 16 KiB.
-fn closing_note(
-    agent: &str,
-    outcome: &AgentRunOutcome,
-    transcript: &str,
-    cancel_requested: bool,
-) -> String {
-    let header = match outcome {
+/// One-line outcome stored in `agent_runs.summary`.
+fn closing_summary(agent: &str, outcome: &AgentRunOutcome, cancel_requested: bool) -> String {
+    match outcome {
         AgentRunOutcome::Finished(stop_reason)
             if cancel_requested || stop_reason.is_cancelled() =>
         {
@@ -445,7 +449,36 @@ fn closing_note(
         AgentRunOutcome::Failed(message) => {
             format!("Agent run failed with {agent}: {message}")
         }
-    };
+    }
+}
+
+/// Final status and stop reason stored for a turn.
+fn closing_status(
+    outcome: &AgentRunOutcome,
+    cancel_requested: bool,
+) -> (AgentRunStatus, Option<String>) {
+    match outcome {
+        AgentRunOutcome::Finished(stop_reason)
+            if cancel_requested || stop_reason.is_cancelled() =>
+        {
+            (AgentRunStatus::Cancelled, Some(stop_reason.to_string()))
+        }
+        AgentRunOutcome::Finished(stop_reason) => {
+            (AgentRunStatus::Finished, Some(stop_reason.to_string()))
+        }
+        AgentRunOutcome::Failed(_) => (AgentRunStatus::Failed, None),
+    }
+}
+
+/// The note written when a turn ends. The header names the agent and the stop
+/// reason; the body is whatever the agent streamed, capped at 16 KiB.
+fn closing_note(
+    agent: &str,
+    outcome: &AgentRunOutcome,
+    transcript: &str,
+    cancel_requested: bool,
+) -> String {
+    let header = closing_summary(agent, outcome, cancel_requested);
     let body = transcript.trim();
     if body.is_empty() {
         format!("{header}\n\nThe agent produced no output.")

@@ -10,6 +10,7 @@
 use std::path::PathBuf;
 
 use crate::db::repository::Repository;
+use crate::domain::agent_run::{AgentRun, AgentRunStatus};
 use crate::domain::error::AppError;
 use crate::domain::task::{Status, Task, TaskNote};
 
@@ -110,6 +111,47 @@ pub fn mark_started(repo: &dyn Repository, task_id: i64) -> Result<Task, AppErro
     }
 }
 
+/// Starts the persisted history entry for a run that is about to send its
+/// prompt. The task must exist; the repository stores it as `running`.
+pub fn begin(
+    repo: &dyn Repository,
+    task_id: i64,
+    agent_profile: &str,
+    session_id: &str,
+) -> Result<AgentRun, AppError> {
+    repo.begin_agent_run(task_id, agent_profile, session_id)
+}
+
+/// Links a run to the JSONL file that holds its streamed updates.
+pub fn attach_transcript(
+    repo: &dyn Repository,
+    run_id: i64,
+    transcript_path: &str,
+) -> Result<(), AppError> {
+    repo.set_agent_run_transcript(run_id, transcript_path)
+}
+
+/// Closes a run with its final status and records the closing note on the task
+/// in the same repository transaction. A run that already ended is returned
+/// unchanged, so retrying is safe and never duplicates the note.
+pub fn finish(
+    repo: &dyn Repository,
+    run_id: i64,
+    status: AgentRunStatus,
+    stop_reason: Option<&str>,
+    summary: &str,
+    note: &str,
+) -> Result<AgentRun, AppError> {
+    repo.finish_agent_run(run_id, status, stop_reason, summary, note)
+}
+
+/// Every run of a task, newest first. The task must exist, so a typo returns
+/// `not_found` instead of an empty history.
+pub fn history(repo: &dyn Repository, task_id: i64) -> Result<Vec<AgentRun>, AppError> {
+    repo.get_task(task_id)?;
+    repo.list_agent_runs(task_id)
+}
+
 /// Records the outcome of a run as a task note.
 ///
 /// The final verification stays with the user, so this never changes the task
@@ -134,6 +176,7 @@ mod tests {
         DependencyRepository, NoteRepository, ProjectRepository, RepositoryPolicy, TaskRepository,
     };
     use crate::db::stub::StubRepository;
+    use crate::domain::agent_run::AgentRunStatus;
     use crate::domain::error::AppError;
     use crate::domain::task::{Priority, Status};
 
@@ -162,6 +205,39 @@ mod tests {
         .unwrap()
         .id
         .unwrap()
+    }
+
+    #[test]
+    fn begin_and_history_expose_the_runs_of_a_task() {
+        let (repo, _workspace, project_id, version_id) = project_with_working_dir();
+        let task_id = task(&repo, project_id, version_id);
+
+        let run = super::begin(&repo, task_id, "claude", "sess-1").unwrap();
+        super::attach_transcript(&repo, run.id.unwrap(), "/tmp/1.jsonl").unwrap();
+        super::finish(
+            &repo,
+            run.id.unwrap(),
+            AgentRunStatus::Finished,
+            Some("end_turn"),
+            "summary",
+            "closing note",
+        )
+        .unwrap();
+
+        let history = super::history(&repo, task_id).unwrap();
+        assert_eq!(history.len(), 1);
+        assert_eq!(history[0].status, AgentRunStatus::Finished);
+        assert_eq!(history[0].transcript_path.as_deref(), Some("/tmp/1.jsonl"));
+        assert_eq!(repo.list_task_notes(task_id).unwrap().len(), 1);
+    }
+
+    #[test]
+    fn history_refuses_an_unknown_task() {
+        let repo = StubRepository::default();
+        assert!(matches!(
+            super::history(&repo, 999),
+            Err(AppError::NotFound)
+        ));
     }
 
     #[test]

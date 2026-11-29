@@ -111,6 +111,14 @@ profiles come from `[agents.<name>]`; with more than one configured, a picker
 asks which one to use. `pmp agents setup` creates a profile and `pmp agents
 test` verifies it; see [Configuring ACP agents](#configuring-acp-agents).
 
+Every turn is also recorded in the `agent_runs` table: profile, ACP session,
+status (`running`, `finished`, `failed`, `cancelled`), start and end times, stop
+reason and a one-line summary. The detailed stream of `session/update`
+notifications is written as JSONL to `<data dir>/runs/<run id>.jsonl` (the
+directory is created with restrictive permissions), so SQLite stays small. The
+closing note is added to the task in the same transaction that closes the run,
+and the history is available through the MCP tool `list_agent_runs`.
+
 ### Configuration
 
 All settings live in one optional file, `~/.config/pmp/config.toml` (under
@@ -314,7 +322,7 @@ configuration
 database
   ok    pmp.db: /home/you/.local/share/pmp/pmp.db (48.0 KiB)
   ok    journal mode: wal (expected wal)
-  ok    schema version: 6
+  ok    schema version: 8
   ok    busy timeout: 2000 ms (configured), 5 attempts, 10–250 ms backoff
 
 permissions

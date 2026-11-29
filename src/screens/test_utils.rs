@@ -367,6 +367,36 @@ impl crate::db::repository::NoteRepository for FaultyRepository {
     }
 }
 
+impl crate::db::repository::RunRepository for FaultyRepository {
+    fn begin_agent_run(
+        &self,
+        _: i64,
+        _: &str,
+        _: &str,
+    ) -> Result<crate::domain::agent_run::AgentRun, AppError> {
+        unexpected!("begin_agent_run")
+    }
+    fn set_agent_run_transcript(&self, _: i64, _: &str) -> Result<(), AppError> {
+        unexpected!("set_agent_run_transcript")
+    }
+    fn finish_agent_run(
+        &self,
+        _: i64,
+        _: crate::domain::agent_run::AgentRunStatus,
+        _: Option<&str>,
+        _: &str,
+        _: &str,
+    ) -> Result<crate::domain::agent_run::AgentRun, AppError> {
+        unexpected!("finish_agent_run")
+    }
+    fn list_agent_runs(&self, _: i64) -> Result<Vec<crate::domain::agent_run::AgentRun>, AppError> {
+        unexpected!("list_agent_runs")
+    }
+    fn get_agent_run(&self, _: i64) -> Result<crate::domain::agent_run::AgentRun, AppError> {
+        unexpected!("get_agent_run")
+    }
+}
+
 impl crate::db::repository::SummaryRepository for FaultyRepository {
     fn list_version_summaries(&self, version_id: i64) -> Result<Vec<VersionSummary>, AppError> {
         self.inner.list_version_summaries(version_id)

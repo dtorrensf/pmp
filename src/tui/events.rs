@@ -150,6 +150,8 @@ pub struct AgentFinished {
     pub session: SessionId,
     pub agent: String,
     pub task_id: i64,
+    /// History row started when the prompt was sent.
+    pub run_id: i64,
     pub outcome: AgentRunOutcome,
     /// Agent message text streamed during the turn, capped by the bridge.
     pub transcript: String,

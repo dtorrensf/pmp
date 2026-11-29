@@ -1,6 +1,7 @@
 // Copyright (C) 2026 Diego Torréns Farias
 // SPDX-License-Identifier: AGPL-3.0-or-later
 use std::collections::{BTreeMap, VecDeque};
+use std::path::{Path, PathBuf};
 use std::sync::atomic::AtomicBool;
 use std::sync::{Arc, OnceLock};
 use std::time::Instant;
@@ -81,6 +82,9 @@ pub struct App {
     /// Version compiled into the running binary, used in the update banner.
     /// Defaults to `CARGO_PKG_VERSION` and is overridable from tests.
     current_version: String,
+    /// Directory for agent run transcripts. The composition root sets it to
+    /// `<data dir>/runs`; tests that do not exercise transcripts leave it unset.
+    runs_dir: Option<PathBuf>,
     components: Components,
 }
 
@@ -118,6 +122,7 @@ impl App {
             permission_selected: 0,
             allowlist: Allowlist::default(),
             current_version: env!("CARGO_PKG_VERSION").to_string(),
+            runs_dir: None,
             components: Components {
                 project_list: ProjectListScreen::new(repo.clone()),
                 dashboard: ProjectDashboard::new(repo.clone()),
@@ -146,6 +151,16 @@ impl App {
     /// reading the environment.
     pub fn set_default_working_dir(&mut self, dir: Option<String>) {
         self.components.project_form.set_default_working_dir(dir);
+    }
+
+    /// Sets the directory where agent run transcripts are written.
+    pub fn set_runs_dir(&mut self, dir: PathBuf) {
+        self.runs_dir = Some(dir);
+    }
+
+    /// The transcript directory, when the composition root configured one.
+    pub fn runs_dir(&self) -> Option<&Path> {
+        self.runs_dir.as_deref()
     }
 
     pub(crate) fn update_check_cancel_handle(&self) -> Option<Arc<AtomicBool>> {

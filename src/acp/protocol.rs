@@ -406,7 +406,7 @@ impl fmt::Display for ToolKind {
 }
 
 /// One entry of the agent's execution plan.
-#[derive(Debug, Clone, PartialEq, Eq, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct PlanEntry {
     pub content: String,
@@ -421,7 +421,7 @@ pub struct PlanEntry {
 /// Only the variants the TUI renders are modelled. Anything else — a future
 /// protocol addition or an update from an extension — becomes
 /// [`SessionUpdate::Unknown`], which is logged and otherwise ignored.
-#[derive(Debug, Clone, PartialEq, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 #[serde(tag = "sessionUpdate", rename_all = "snake_case")]
 pub enum SessionUpdate {
     #[serde(rename_all = "camelCase")]
@@ -509,7 +509,7 @@ impl SessionUpdate {
 }
 
 /// `session/update` notification parameters.
-#[derive(Debug, Clone, PartialEq, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct SessionUpdateNotification {
     pub session_id: SessionId,

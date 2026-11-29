@@ -10,6 +10,7 @@
 use crate::db::repository::{Repository, RepositoryPolicy, SnapshotRepository, TaskFilter};
 use crate::db::sqlite::SqliteRepository;
 use crate::db::stub::StubRepository;
+use crate::domain::agent_run::AgentRunStatus;
 use crate::domain::error::AppError;
 use crate::domain::project::Project;
 use crate::domain::task::{Priority, Status, Task};
@@ -1642,5 +1643,115 @@ fn snapshot_import_rejects_a_cycle_between_tasks() {
             matches!(error, AppError::Validation(ref message) if message.contains("cycle")),
             "{name}: {error:?}"
         );
+    });
+}
+
+#[test]
+fn agent_runs_are_listed_newest_first_and_keep_their_metadata() {
+    for_each_repo(|name, repo| {
+        let task_id = create_task(repo);
+        let first = repo
+            .begin_agent_run(task_id, "claude", "sess-1")
+            .unwrap_or_else(|e| panic!("{name}: cannot begin the first run: {e}"));
+        let second = repo.begin_agent_run(task_id, "codex", "sess-2").unwrap();
+        assert_eq!(first.status, AgentRunStatus::Running, "{name}");
+        assert_eq!(first.task_id, task_id, "{name}");
+        assert_eq!(first.agent_profile, "claude", "{name}");
+        assert_eq!(first.session_id, "sess-1", "{name}");
+        assert!(first.finished_at.is_none(), "{name}");
+        assert!(first.transcript_path.is_none(), "{name}");
+
+        repo.set_agent_run_transcript(first.id.unwrap(), "/tmp/1.jsonl")
+            .unwrap();
+        let fetched = repo.get_agent_run(first.id.unwrap()).unwrap();
+        assert_eq!(fetched.transcript_path.as_deref(), Some("/tmp/1.jsonl"));
+
+        let runs = repo.list_agent_runs(task_id).unwrap();
+        assert_eq!(runs.len(), 2, "{name}");
+        assert_eq!(runs[0].id, second.id, "{name}");
+        assert_eq!(runs[1].id, first.id, "{name}");
+        assert!(repo.list_agent_runs(999).unwrap().is_empty(), "{name}");
+    });
+}
+
+#[test]
+fn finishing_an_agent_run_records_the_note_once() {
+    for_each_repo(|name, repo| {
+        let task_id = create_task(repo);
+        let run = repo.begin_agent_run(task_id, "claude", "sess-1").unwrap();
+        let run_id = run.id.unwrap();
+
+        let finished = repo
+            .finish_agent_run(
+                run_id,
+                AgentRunStatus::Finished,
+                Some("end_turn"),
+                "Agent run finished with claude (end_turn).",
+                "Agent run finished with claude (end_turn).\n\nImplemented.",
+            )
+            .unwrap_or_else(|e| panic!("{name}: cannot finish the run: {e}"));
+        assert_eq!(finished.status, AgentRunStatus::Finished, "{name}");
+        assert_eq!(finished.stop_reason.as_deref(), Some("end_turn"));
+        assert!(finished.finished_at.is_some(), "{name}");
+        assert_eq!(
+            finished.summary.as_deref(),
+            Some("Agent run finished with claude (end_turn)."),
+            "{name}"
+        );
+        let notes = repo.list_task_notes(task_id).unwrap();
+        assert_eq!(notes.len(), 1, "{name}");
+        assert!(notes[0].content.contains("Implemented."), "{name}");
+
+        // A retried finish is a no-op: same row, one note.
+        let again = repo
+            .finish_agent_run(
+                run_id,
+                AgentRunStatus::Failed,
+                None,
+                "different",
+                "different note",
+            )
+            .unwrap();
+        assert_eq!(again.status, AgentRunStatus::Finished, "{name}");
+        assert_eq!(again.summary, finished.summary, "{name}");
+        assert_eq!(repo.list_task_notes(task_id).unwrap().len(), 1, "{name}");
+    });
+}
+
+#[test]
+fn an_agent_run_cannot_finish_while_running() {
+    for_each_repo(|name, repo| {
+        let task_id = create_task(repo);
+        let run = repo.begin_agent_run(task_id, "claude", "sess-1").unwrap();
+        let result = repo.finish_agent_run(
+            run.id.unwrap(),
+            AgentRunStatus::Running,
+            None,
+            "summary",
+            "note",
+        );
+        assert!(
+            matches!(result, Err(AppError::Validation(_))),
+            "{name}: expected a validation error, got {result:?}"
+        );
+        assert_eq!(
+            repo.get_agent_run(run.id.unwrap()).unwrap().status,
+            AgentRunStatus::Running,
+            "{name}"
+        );
+    });
+}
+
+#[test]
+fn deleting_a_task_cascades_its_agent_runs() {
+    for_each_repo(|name, repo| {
+        let task_id = create_task(repo);
+        let run = repo.begin_agent_run(task_id, "claude", "sess-1").unwrap();
+        repo.delete_task(task_id).unwrap();
+        assert!(
+            matches!(repo.get_agent_run(run.id.unwrap()), Err(AppError::NotFound)),
+            "{name}: the run must be gone"
+        );
+        assert!(repo.list_agent_runs(task_id).unwrap().is_empty(), "{name}");
     });
 }

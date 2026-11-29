@@ -2,6 +2,7 @@
 // SPDX-License-Identifier: AGPL-3.0-or-later
 use std::collections::{HashMap, HashSet};
 
+use crate::domain::agent_run::{AgentRun, AgentRunStatus};
 use crate::domain::error::AppError;
 use crate::domain::policy::{CompactService, CompactionQueries, VersionPolicy, VersionQueries};
 use crate::domain::project::Project;
@@ -226,6 +227,38 @@ pub trait NoteRepository {
     fn delete_task_note(&self, note_id: i64) -> Result<(), AppError>;
 }
 
+/// Agent runs: the persisted history of task implementations.
+pub trait RunRepository {
+    /// Inserts a `running` run and returns it with its id and start time.
+    fn begin_agent_run(
+        &self,
+        task_id: i64,
+        agent_profile: &str,
+        session_id: &str,
+    ) -> Result<AgentRun, AppError>;
+
+    /// Links the run to the file that holds its streamed updates.
+    fn set_agent_run_transcript(&self, run_id: i64, transcript_path: &str) -> Result<(), AppError>;
+
+    /// Closes a run and, when it was still `running`, records `note` on the
+    /// task in the same transaction. Calling it again for a terminal run is a
+    /// no-op that returns the stored row, so a retried finish never duplicates
+    /// the note.
+    fn finish_agent_run(
+        &self,
+        run_id: i64,
+        status: AgentRunStatus,
+        stop_reason: Option<&str>,
+        summary: &str,
+        note: &str,
+    ) -> Result<AgentRun, AppError>;
+
+    /// Runs of a task, newest first.
+    fn list_agent_runs(&self, task_id: i64) -> Result<Vec<AgentRun>, AppError>;
+
+    fn get_agent_run(&self, run_id: i64) -> Result<AgentRun, AppError>;
+}
+
 /// Frozen version summaries and compaction.
 pub trait SummaryRepository {
     fn list_version_summaries(&self, version_id: i64) -> Result<Vec<VersionSummary>, AppError>;
@@ -278,6 +311,7 @@ pub trait Repository:
     + TaskRepository
     + DependencyRepository
     + NoteRepository
+    + RunRepository
     + SummaryRepository
     + SnapshotRepository
     + Send
@@ -303,6 +337,7 @@ impl<T> Repository for T where
         + TaskRepository
         + DependencyRepository
         + NoteRepository
+        + RunRepository
         + SummaryRepository
         + SnapshotRepository
         + Send

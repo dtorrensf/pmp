@@ -40,6 +40,7 @@ async fn main() -> anyhow::Result<()> {
                     .map(|dir| dir.to_string_lossy().into_owned()),
             );
             app.set_pending_update(pmp::update::spawn_check(env!("CARGO_PKG_VERSION")));
+            app.set_runs_dir(paths.data_dir.join("runs"));
             pmp::tui::run(app, &config).await?
         }
     }

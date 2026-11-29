@@ -11,6 +11,7 @@ mod protocol;
 mod ready;
 mod records;
 mod resources;
+mod runs;
 mod schema;
 mod search;
 mod structured;
@@ -306,6 +307,40 @@ impl NoteRepository for FailingRepository {
     }
 
     fn delete_task_note(&self, _: i64) -> Result<(), AppError> {
+        unimplemented!()
+    }
+}
+
+impl crate::db::repository::RunRepository for FailingRepository {
+    fn begin_agent_run(
+        &self,
+        _: i64,
+        _: &str,
+        _: &str,
+    ) -> Result<crate::domain::agent_run::AgentRun, AppError> {
+        unimplemented!()
+    }
+
+    fn set_agent_run_transcript(&self, _: i64, _: &str) -> Result<(), AppError> {
+        unimplemented!()
+    }
+
+    fn finish_agent_run(
+        &self,
+        _: i64,
+        _: crate::domain::agent_run::AgentRunStatus,
+        _: Option<&str>,
+        _: &str,
+        _: &str,
+    ) -> Result<crate::domain::agent_run::AgentRun, AppError> {
+        unimplemented!()
+    }
+
+    fn list_agent_runs(&self, _: i64) -> Result<Vec<crate::domain::agent_run::AgentRun>, AppError> {
+        unimplemented!()
+    }
+
+    fn get_agent_run(&self, _: i64) -> Result<crate::domain::agent_run::AgentRun, AppError> {
         unimplemented!()
     }
 }

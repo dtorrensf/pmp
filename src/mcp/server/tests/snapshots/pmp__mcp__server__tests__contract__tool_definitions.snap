@@ -1592,6 +1592,136 @@ expression: tools
     }
   },
   {
+    "name": "list_agent_runs",
+    "description": "List the recorded agent runs of a task, newest first. Each run reports the profile, session, status (running, finished, failed or cancelled), start and end times, stop reason, one-line summary and the transcript file path. Use to audit how a task was implemented and why a previous attempt ended.",
+    "inputSchema": {
+      "$schema": "https://json-schema.org/draft/2020-12/schema",
+      "properties": {
+        "task_id": {
+          "format": "int64",
+          "type": "integer"
+        }
+      },
+      "required": [
+        "task_id"
+      ],
+      "type": "object"
+    },
+    "outputSchema": {
+      "$defs": {
+        "AgentRun": {
+          "description": "Persisted metadata of one run of an agent over a task.",
+          "properties": {
+            "agent_profile": {
+              "description": "Name of the `[agents.<name>]` profile that was launched.",
+              "type": "string"
+            },
+            "finished_at": {
+              "type": [
+                "string",
+                "null"
+              ]
+            },
+            "id": {
+              "format": "int64",
+              "type": [
+                "integer",
+                "null"
+              ]
+            },
+            "session_id": {
+              "description": "ACP session id reported by the agent.",
+              "type": "string"
+            },
+            "started_at": {
+              "type": "string"
+            },
+            "status": {
+              "$ref": "#/$defs/AgentRunStatus"
+            },
+            "stop_reason": {
+              "description": "ACP stop reason (`end_turn`, `cancelled`, ...), when the agent sent one.",
+              "type": [
+                "string",
+                "null"
+              ]
+            },
+            "summary": {
+              "description": "One-line outcome, safe to show in a list.",
+              "type": [
+                "string",
+                "null"
+              ]
+            },
+            "task_id": {
+              "format": "int64",
+              "type": "integer"
+            },
+            "transcript_path": {
+              "description": "JSONL file with the streamed `session/update` notifications, under\n`<data dir>/runs/`. `None` when the transcript could not be written.",
+              "type": [
+                "string",
+                "null"
+              ]
+            }
+          },
+          "required": [
+            "task_id",
+            "agent_profile",
+            "session_id",
+            "status",
+            "started_at"
+          ],
+          "type": "object"
+        },
+        "AgentRunStatus": {
+          "description": "Lifecycle of one agent run.",
+          "oneOf": [
+            {
+              "const": "running",
+              "description": "The prompt was sent and the turn has not ended yet.",
+              "type": "string"
+            },
+            {
+              "const": "finished",
+              "description": "The agent ended its turn on its own.",
+              "type": "string"
+            },
+            {
+              "const": "failed",
+              "description": "The agent or the transport failed.",
+              "type": "string"
+            },
+            {
+              "const": "cancelled",
+              "description": "The user asked to stop the turn.",
+              "type": "string"
+            }
+          ]
+        }
+      },
+      "$schema": "https://json-schema.org/draft/2020-12/schema",
+      "properties": {
+        "items": {
+          "items": {
+            "$ref": "#/$defs/AgentRun"
+          },
+          "type": "array"
+        }
+      },
+      "required": [
+        "items"
+      ],
+      "type": "object"
+    },
+    "annotations": {
+      "readOnlyHint": true,
+      "destructiveHint": false,
+      "idempotentHint": true,
+      "openWorldHint": false
+    }
+  },
+  {
     "name": "list_projects",
     "description": "List all projects of the user. Use to discover project ids before listing versions or tasks, or when the user asks what projects they have.",
     "inputSchema": {

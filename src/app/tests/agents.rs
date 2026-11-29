@@ -13,9 +13,11 @@ use crate::acp::{
 };
 use crate::config::AgentProfile;
 use crate::db::repository::{
-    DependencyRepository, NoteRepository, ProjectRepository, RepositoryPolicy, TaskRepository,
+    DependencyRepository, NoteRepository, ProjectRepository, RepositoryPolicy, RunRepository,
+    TaskRepository,
 };
 use crate::db::stub::StubRepository;
+use crate::domain::agent_run::AgentRunStatus;
 use crate::domain::task::{Priority, Status};
 use crate::screens::Action;
 use crate::screens::components::agent::AgentRunState;
@@ -153,11 +155,12 @@ fn ready_app(profiles: &[(&str, &str)]) -> (Arc<StubRepository>, App, i64, tempf
     (repo, app, task_id, workspace)
 }
 
-fn finished(task_id: i64, session: &SessionId, text: &str) -> AgentFinished {
+fn finished(task_id: i64, session: &SessionId, run_id: i64, text: &str) -> AgentFinished {
     AgentFinished {
         session: session.clone(),
         agent: "claude".to_string(),
         task_id,
+        run_id,
         outcome: AgentRunOutcome::Finished(StopReason::from("end_turn")),
         transcript: text.to_string(),
     }
@@ -312,7 +315,14 @@ fn finishing_a_run_writes_a_note_and_keeps_the_task_in_progress() {
     repo.update_task_status(task_id, Status::InProgress)
         .unwrap();
 
-    app.finish_agent_run(&finished(task_id, &session, "Implemented and tested."));
+    let run = crate::application::runs::begin(repo.as_ref(), task_id, "claude", session.as_str())
+        .unwrap();
+    app.finish_agent_run(&finished(
+        task_id,
+        &session,
+        run.id.unwrap(),
+        "Implemented and tested.",
+    ));
 
     assert!(app.agent_run().is_none());
     assert_eq!(repo.get_task(task_id).unwrap().status, Status::InProgress);
@@ -320,7 +330,71 @@ fn finishing_a_run_writes_a_note_and_keeps_the_task_in_progress() {
     assert_eq!(notes.len(), 1);
     assert!(notes[0].content.contains("end_turn"));
     assert!(notes[0].content.contains("Implemented and tested."));
+    let runs = repo.list_agent_runs(task_id).unwrap();
+    assert_eq!(runs.len(), 1);
+    assert_eq!(runs[0].status, AgentRunStatus::Finished);
+    assert_eq!(runs[0].stop_reason.as_deref(), Some("end_turn"));
+    assert!(runs[0].summary.as_deref().unwrap().contains("end_turn"));
+    assert_eq!(runs[0].agent_profile, "claude");
     assert!(app.agent_activity().is_empty());
+}
+
+#[test]
+fn a_failed_turn_closes_the_run_as_failed() {
+    let (repo, mut app, task_id, _workspace) = ready_app(&[("claude", "unused")]);
+    app.dispatch(Action::ImplementTask { task_id });
+    let session = SessionId::new("sess-1");
+    app.agent_session_started(session.clone());
+    repo.update_task_status(task_id, Status::InProgress)
+        .unwrap();
+    let run = crate::application::runs::begin(repo.as_ref(), task_id, "claude", session.as_str())
+        .unwrap();
+
+    app.finish_agent_run(&AgentFinished {
+        session: session.clone(),
+        agent: "claude".to_string(),
+        task_id,
+        run_id: run.id.unwrap(),
+        outcome: AgentRunOutcome::Failed("the agent exited".to_string()),
+        transcript: "partial output".to_string(),
+    });
+
+    let runs = repo.list_agent_runs(task_id).unwrap();
+    assert_eq!(runs.len(), 1);
+    assert_eq!(runs[0].status, AgentRunStatus::Failed);
+    assert!(runs[0].stop_reason.is_none());
+    let notes = repo.list_task_notes(task_id).unwrap();
+    assert!(notes[0].content.contains("the agent exited"));
+    assert!(notes[0].content.contains("partial output"));
+}
+
+#[test]
+fn a_cancelled_turn_closes_the_run_as_cancelled() {
+    let (repo, mut app, task_id, _workspace) = ready_app(&[("claude", "unused")]);
+    app.dispatch(Action::ImplementTask { task_id });
+    let session = SessionId::new("sess-1");
+    app.agent_session_started(session.clone());
+    repo.update_task_status(task_id, Status::InProgress)
+        .unwrap();
+    let run = crate::application::runs::begin(repo.as_ref(), task_id, "claude", session.as_str())
+        .unwrap();
+    assert!(app.handle_agent_key(KeyCode::Char('x'), KeyModifiers::CONTROL));
+
+    app.finish_agent_run(&finished(
+        task_id,
+        &session,
+        run.id.unwrap(),
+        "stopped early",
+    ));
+
+    let runs = repo.list_agent_runs(task_id).unwrap();
+    assert_eq!(runs[0].status, AgentRunStatus::Cancelled);
+    assert!(runs[0].summary.as_deref().unwrap().contains("cancelled"));
+    assert!(
+        repo.list_task_notes(task_id).unwrap()[0]
+            .content
+            .contains("cancelled")
+    );
 }
 
 #[test]
@@ -332,11 +406,13 @@ fn a_late_finish_for_another_session_is_ignored() {
     app.finish_agent_run(&finished(
         task_id,
         &SessionId::new("sess-old"),
+        0,
         "stale output",
     ));
 
     assert!(app.agent_run().is_some(), "the live run stays visible");
     assert!(repo.list_task_notes(task_id).unwrap().is_empty());
+    assert!(repo.list_agent_runs(task_id).unwrap().is_empty());
 }
 
 #[test]

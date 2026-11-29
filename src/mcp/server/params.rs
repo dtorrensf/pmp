@@ -167,6 +167,11 @@ pub struct ListTaskNotesParams {
 }
 
 #[derive(Deserialize, schemars::JsonSchema)]
+pub struct ListAgentRunsParams {
+    pub task_id: i64,
+}
+
+#[derive(Deserialize, schemars::JsonSchema)]
 pub struct CreateTaskParams {
     pub project_id: i64,
     /// Version the task is added to; must belong to `project_id`.

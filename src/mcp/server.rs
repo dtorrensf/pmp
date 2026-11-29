@@ -25,6 +25,7 @@ mod params;
 mod projects;
 mod prompts;
 mod resources;
+mod runs;
 mod summaries;
 mod tasks;
 #[cfg(test)]
@@ -66,6 +67,7 @@ impl PmpServer {
             + Self::tool_router_tasks()
             + Self::tool_router_dependencies()
             + Self::tool_router_notes()
+            + Self::tool_router_runs()
             + Self::tool_router_summaries()
     }
 }

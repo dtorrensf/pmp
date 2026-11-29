@@ -3,10 +3,11 @@
 use std::sync::Mutex;
 
 use crate::db::repository::{
-    DependencyRepository, NoteRepository, ProjectRepository, Readiness, Repository,
+    DependencyRepository, NoteRepository, ProjectRepository, Readiness, Repository, RunRepository,
     SnapshotRepository, SummaryRepository, TaskFilter, TaskRepository, VersionRepository,
     check_dependency_set, check_done_transition, check_task_move, unique_ids,
 };
+use crate::domain::agent_run::{AgentRun, AgentRunStatus};
 use crate::domain::error::AppError;
 use crate::domain::project::Project;
 use crate::domain::snapshot::{DataSnapshot, SnapshotCounts};
@@ -26,6 +27,7 @@ enum IdKind {
     Task,
     Note,
     Summary,
+    Run,
 }
 
 struct IdCounters {
@@ -34,6 +36,7 @@ struct IdCounters {
     task: i64,
     note: i64,
     summary: i64,
+    run: i64,
 }
 
 impl Default for IdCounters {
@@ -44,6 +47,7 @@ impl Default for IdCounters {
             task: 1,
             note: 1,
             summary: 1,
+            run: 1,
         }
     }
 }
@@ -56,6 +60,7 @@ impl IdCounters {
             IdKind::Task => &mut self.task,
             IdKind::Note => &mut self.note,
             IdKind::Summary => &mut self.summary,
+            IdKind::Run => &mut self.run,
         };
         let current = *slot;
         *slot += 1;
@@ -71,6 +76,7 @@ pub struct StubRepository {
     pub task_notes: Mutex<Vec<TaskNote>>,
     pub versions: Mutex<Vec<Version>>,
     pub version_summaries: Mutex<Vec<VersionSummary>>,
+    pub agent_runs: Mutex<Vec<AgentRun>>,
 }
 
 impl Default for StubRepository {
@@ -83,6 +89,7 @@ impl Default for StubRepository {
             task_notes: Mutex::new(Vec::new()),
             versions: Mutex::new(Vec::new()),
             version_summaries: Mutex::new(Vec::new()),
+            agent_runs: Mutex::new(Vec::new()),
         }
     }
 }
@@ -309,6 +316,9 @@ impl ProjectRepository for StubRepository {
         let mut notes = self.task_notes.lock().unwrap_or_else(|e| e.into_inner());
         notes.retain(|n| !task_ids.contains(&n.task_id));
         drop(notes);
+        let mut runs = self.agent_runs.lock().unwrap_or_else(|e| e.into_inner());
+        runs.retain(|run| !task_ids.contains(&run.task_id));
+        drop(runs);
         let mut tasks = self.tasks.lock().unwrap_or_else(|e| e.into_inner());
         tasks.retain(|t| t.project_id != id);
         drop(tasks);
@@ -685,6 +695,9 @@ impl TaskRepository for StubRepository {
         drop(deps);
         let mut notes = self.task_notes.lock().unwrap_or_else(|e| e.into_inner());
         notes.retain(|n| n.task_id != id);
+        drop(notes);
+        let mut runs = self.agent_runs.lock().unwrap_or_else(|e| e.into_inner());
+        runs.retain(|run| run.task_id != id);
         Ok(())
     }
 
@@ -875,6 +888,125 @@ impl NoteRepository for StubRepository {
     }
 }
 
+impl RunRepository for StubRepository {
+    fn begin_agent_run(
+        &self,
+        task_id: i64,
+        agent_profile: &str,
+        session_id: &str,
+    ) -> Result<AgentRun, AppError> {
+        self.get_task(task_id)?;
+        validation::validate_name("agent profile", agent_profile)?;
+        if session_id.trim().is_empty() {
+            return Err(AppError::Validation(
+                "agent run session id cannot be empty".to_string(),
+            ));
+        }
+        validation::validate_text("agent run", "session id", session_id)?;
+        let run = AgentRun {
+            id: Some(self.next_id(IdKind::Run)),
+            task_id,
+            agent_profile: agent_profile.to_string(),
+            session_id: session_id.to_string(),
+            status: AgentRunStatus::Running,
+            started_at: now_utc(),
+            finished_at: None,
+            stop_reason: None,
+            summary: None,
+            transcript_path: None,
+        };
+        self.agent_runs
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .push(run.clone());
+        Ok(run)
+    }
+
+    fn set_agent_run_transcript(&self, run_id: i64, transcript_path: &str) -> Result<(), AppError> {
+        if transcript_path.trim().is_empty() {
+            return Err(AppError::Validation(
+                "agent run transcript path cannot be empty".to_string(),
+            ));
+        }
+        validation::validate_text("agent run", "transcript path", transcript_path)?;
+        let mut runs = self.agent_runs.lock().unwrap_or_else(|e| e.into_inner());
+        let run = runs
+            .iter_mut()
+            .find(|run| run.id == Some(run_id))
+            .ok_or(AppError::NotFound)?;
+        run.transcript_path = Some(transcript_path.to_string());
+        Ok(())
+    }
+
+    fn finish_agent_run(
+        &self,
+        run_id: i64,
+        status: AgentRunStatus,
+        stop_reason: Option<&str>,
+        summary: &str,
+        note: &str,
+    ) -> Result<AgentRun, AppError> {
+        if !status.is_terminal() {
+            return Err(AppError::Validation(
+                "an agent run can only finish in a terminal status".to_string(),
+            ));
+        }
+        if summary.trim().is_empty() {
+            return Err(AppError::Validation(
+                "agent run summary cannot be empty".to_string(),
+            ));
+        }
+        validation::validate_text("agent run", "summary", summary)?;
+        if let Some(stop_reason) = stop_reason {
+            validation::validate_text("agent run", "stop reason", stop_reason)?;
+        }
+        let task_id = {
+            let mut runs = self.agent_runs.lock().unwrap_or_else(|e| e.into_inner());
+            let run = runs
+                .iter_mut()
+                .find(|run| run.id == Some(run_id))
+                .ok_or(AppError::NotFound)?;
+            if run.status.is_terminal() {
+                return Ok(run.clone());
+            }
+            run.status = status;
+            run.finished_at = Some(now_utc());
+            run.stop_reason = stop_reason.map(str::to_string);
+            run.summary = Some(summary.to_string());
+            run.task_id
+        };
+        self.add_task_note(task_id, note)?;
+        self.get_agent_run(run_id)
+    }
+
+    fn list_agent_runs(&self, task_id: i64) -> Result<Vec<AgentRun>, AppError> {
+        let mut runs: Vec<AgentRun> = self
+            .agent_runs
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .iter()
+            .filter(|run| run.task_id == task_id)
+            .cloned()
+            .collect();
+        runs.sort_by(|a, b| {
+            b.started_at
+                .cmp(&a.started_at)
+                .then_with(|| b.id.cmp(&a.id))
+        });
+        Ok(runs)
+    }
+
+    fn get_agent_run(&self, run_id: i64) -> Result<AgentRun, AppError> {
+        self.agent_runs
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .iter()
+            .find(|run| run.id == Some(run_id))
+            .cloned()
+            .ok_or(AppError::NotFound)
+    }
+}
+
 impl SummaryRepository for StubRepository {
     fn list_version_summaries(&self, version_id: i64) -> Result<Vec<VersionSummary>, AppError> {
         let mut summaries: Vec<VersionSummary> = self
@@ -1028,6 +1160,7 @@ impl SnapshotRepository for StubRepository {
             .version_summaries
             .lock()
             .unwrap_or_else(|e| e.into_inner());
+        let mut runs = self.agent_runs.lock().unwrap_or_else(|e| e.into_inner());
 
         *projects = snapshot.projects.clone();
         *versions = snapshot.versions.clone();
@@ -1035,6 +1168,7 @@ impl SnapshotRepository for StubRepository {
         *notes = snapshot.notes.clone();
         *dependencies = snapshot.dependencies.clone();
         *summaries = snapshot.summaries.clone();
+        runs.clear();
 
         let mut counters = self.next_ids.lock().unwrap_or_else(|e| e.into_inner());
         *counters = IdCounters {
@@ -1043,6 +1177,7 @@ impl SnapshotRepository for StubRepository {
             task: next_after(tasks.iter().map(|t| t.id.unwrap_or(0))),
             note: next_after(notes.iter().map(|n| n.id.unwrap_or(0))),
             summary: next_after(summaries.iter().map(|s| s.id.unwrap_or(0))),
+            run: 1,
         };
         Ok(snapshot.counts())
     }

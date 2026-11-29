@@ -133,6 +133,9 @@ pub async fn run(mut app: App, config: &Config) -> anyhow::Result<()> {
     let mut events = TuiEvents::start(app.pending_update_slot(), EVENT_TIMEOUT)
         .context("start the event loop")?;
     let mut sessions = AgentSessions::new(events.sender());
+    if let Some(runs_dir) = app.runs_dir() {
+        sessions = sessions.with_runs_dir(runs_dir);
+    }
     // Composition root: the resolved configuration becomes the UI context
     // once, before the first frame.
     let ui = ui_context(appearance);
