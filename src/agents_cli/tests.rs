@@ -712,7 +712,7 @@ fn an_interactive_run_chooses_a_detected_agent_and_confirms() {
     let prompts = console.prompts();
     assert!(prompts.contains("Available agents:"), "{prompts}");
     assert!(
-        prompts.contains("Choose an agent (default: 1): "),
+        prompts.contains("Choose an agent (default -> 1): "),
         "the default is labelled: {prompts}"
     );
     assert!(prompts.contains("Codex"), "{prompts}");
