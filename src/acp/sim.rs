@@ -49,6 +49,10 @@ pub struct SimOptions {
     pub garbage: Option<String>,
     /// Close the connection when `initialize` arrives (an agent that crashes).
     pub die_on_initialize: bool,
+    /// Write this raw text instead of a JSON answer to `session/prompt`.
+    pub garbage_on_prompt: Option<String>,
+    /// Close the connection when `session/prompt` arrives (a crash mid-turn).
+    pub die_on_prompt: bool,
     /// Never answer anything (an agent that hangs).
     pub hang: bool,
 }
@@ -65,6 +69,8 @@ impl Default for SimOptions {
             fail_initialize: None,
             garbage: None,
             die_on_initialize: false,
+            garbage_on_prompt: None,
+            die_on_prompt: false,
             hang: false,
         }
     }
@@ -270,6 +276,13 @@ async fn run<R, W>(
                 store(&prompt_params, &params);
                 if options.hang {
                     std::future::pending::<()>().await;
+                }
+                if options.die_on_prompt {
+                    return;
+                }
+                if let Some(garbage) = &options.garbage_on_prompt {
+                    write_raw(&mut writer, garbage).await;
+                    continue;
                 }
                 for update in &options.updates {
                     notify(

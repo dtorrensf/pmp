@@ -62,6 +62,45 @@ impl AgentRunStatus {
     }
 }
 
+/// How one prompt turn ended, as the shared use case sees it.
+///
+/// The stop reason is kept as text so the application layer does not depend on
+/// the ACP transport types. The TUI and the headless CLI both map it to the
+/// same status, summary and closing note.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum RunOutcome {
+    /// The agent answered with a stop reason (`end_turn`, `cancelled`, ...).
+    Finished(String),
+    /// The request failed: the connection broke, timed out or the agent
+    /// rejected it. The message is already the user-facing one.
+    Failed(String),
+}
+
+impl RunOutcome {
+    /// A turn that ended with `stop_reason`.
+    pub fn finished(stop_reason: impl Into<String>) -> Self {
+        Self::Finished(stop_reason.into())
+    }
+
+    /// A turn that failed with a user-facing message.
+    pub fn failed(message: impl Into<String>) -> Self {
+        Self::Failed(message.into())
+    }
+
+    /// The agent's stop reason, when it ended the turn itself.
+    pub fn stop_reason(&self) -> Option<&str> {
+        match self {
+            Self::Finished(reason) => Some(reason),
+            Self::Failed(_) => None,
+        }
+    }
+
+    /// Whether the turn ended because it was cancelled, by us or by the agent.
+    pub fn is_cancelled(&self) -> bool {
+        self.stop_reason() == Some(AgentRunStatus::Cancelled.as_str())
+    }
+}
+
 /// Persisted metadata of one run of an agent over a task.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, schemars::JsonSchema)]
 pub struct AgentRun {

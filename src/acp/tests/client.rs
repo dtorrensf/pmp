@@ -570,3 +570,55 @@ async fn deny_without_a_reject_option_is_cancelled_not_an_allow() {
     );
     client.shutdown().await;
 }
+
+#[tokio::test]
+async fn a_connection_that_dies_mid_prompt_fails_the_turn() {
+    let (client, _agent) = sim::spawn(SimOptions {
+        die_on_prompt: true,
+        ..SimOptions::default()
+    })
+    .await;
+    client.initialize().await.unwrap();
+    let workspace = workspace();
+    let session = client.new_session(workspace.path()).await.unwrap();
+
+    let error = client
+        .prompt(&session, "implement")
+        .await
+        .expect_err("the agent died");
+
+    assert_eq!(error.code(), ErrorCode::AgentFailed);
+    assert!(
+        error.user_message().contains("connection") || error.user_message().contains("closed"),
+        "{}",
+        error.user_message()
+    );
+    assert!(client.is_closed());
+    client.shutdown().await;
+}
+
+#[tokio::test]
+async fn garbage_mid_prompt_fails_the_turn_and_closes_the_connection() {
+    let (client, _agent) = sim::spawn(SimOptions {
+        garbage_on_prompt: Some("{\"jsonrpc\":".to_string()),
+        ..SimOptions::default()
+    })
+    .await;
+    client.initialize().await.unwrap();
+    let workspace = workspace();
+    let session = client.new_session(workspace.path()).await.unwrap();
+
+    let error = client
+        .prompt(&session, "implement")
+        .await
+        .expect_err("garbage is fatal");
+
+    assert_eq!(error.code(), ErrorCode::AgentFailed);
+    assert!(
+        error.user_message().contains("invalid JSON"),
+        "{}",
+        error.user_message()
+    );
+    assert!(client.is_closed());
+    client.shutdown().await;
+}

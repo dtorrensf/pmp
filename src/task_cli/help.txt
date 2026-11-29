@@ -1,0 +1,30 @@
+pmp task - Run a task with an ACP agent without the TUI
+
+Usage:
+  pmp task run <task_id> --agent <profile> [--json] [--allow-permissions]
+  pmp task --help
+
+The run uses the same validation, prompt and closing note as the TUI. The
+agent receives a project-scoped pmp MCP server, so it can read context, add
+notes and update the task without touching the database directly.
+
+Options:
+  --agent <profile>     [agents.<profile>] entry from config.toml (required)
+  --json                Emit one JSON object per line on stdout
+  --allow-permissions   Answer every agent permission request with "allow
+                        once". Without it, headless runs deny permissions.
+  -h, --help            Print this help
+
+Output:
+  Text mode streams the agent's messages and tool calls. JSON lines use the
+  events start, update, plan, tool, permission, finish and error.
+
+Exit codes:
+  0  the agent finished the turn (including a refusal)
+  1  the session failed or was cancelled
+  2  invalid usage, unknown profile, or a task that cannot be started
+
+Examples:
+  pmp task run 42 --agent claude
+  pmp task run 42 --agent codex --json
+  pmp task run 42 --agent claude --allow-permissions

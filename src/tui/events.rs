@@ -29,7 +29,7 @@ use tokio::sync::mpsc::{self, UnboundedReceiver, UnboundedSender};
 use tokio::sync::oneshot;
 use tokio::time::timeout;
 
-use crate::acp::{AcpEvent, Decision, PermissionRequest, SessionId, StopReason};
+use crate::acp::{AcpEvent, Decision, PermissionRequest, SessionId};
 
 /// How long the input thread blocks inside `crossterm` before checking whether
 /// the TUI is closing. It only bounds how long the thread takes to stop; an
@@ -82,15 +82,9 @@ pub struct AgentEvent {
     pub event: AcpEvent,
 }
 
-/// How a prompt turn ended.
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub enum AgentRunOutcome {
-    /// The agent answered with a stop reason (`end_turn`, `cancelled`, ...).
-    Finished(StopReason),
-    /// The request failed: the connection broke, timed out or the agent
-    /// rejected it. The message is already the user-facing one.
-    Failed(String),
-}
+/// How a prompt turn ended. Re-exported from the shared run use case so the
+/// TUI and `pmp task run` close a run with exactly the same rules.
+pub use crate::domain::agent_run::RunOutcome as AgentRunOutcome;
 
 /// A permission request waiting for an answer.
 #[derive(Debug, Clone, PartialEq)]

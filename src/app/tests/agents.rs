@@ -10,7 +10,7 @@ use crossterm::event::{KeyCode, KeyModifiers};
 
 use crate::acp::{
     AcpEvent, ContentBlock, PlanEntry, SessionId, SessionUpdate, SessionUpdateNotification,
-    StopReason, ToolCallStatus, ToolKind,
+    ToolCallStatus, ToolKind,
 };
 use crate::config::AgentProfile;
 use crate::db::repository::{
@@ -162,7 +162,7 @@ fn finished(task_id: i64, session: &SessionId, run_id: i64, text: &str) -> Agent
         agent: "claude".to_string(),
         task_id,
         run_id,
-        outcome: AgentRunOutcome::Finished(StopReason::from("end_turn")),
+        outcome: AgentRunOutcome::finished("end_turn"),
         transcript: text.to_string(),
     }
 }
@@ -356,7 +356,7 @@ fn a_failed_turn_closes_the_run_as_failed() {
         agent: "claude".to_string(),
         task_id,
         run_id: run.id.unwrap(),
-        outcome: AgentRunOutcome::Failed("the agent exited".to_string()),
+        outcome: AgentRunOutcome::failed("the agent exited"),
         transcript: "partial output".to_string(),
     });
 

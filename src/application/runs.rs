@@ -10,7 +10,7 @@
 use std::path::PathBuf;
 
 use crate::db::repository::Repository;
-use crate::domain::agent_run::{AgentRun, AgentRunStatus};
+use crate::domain::agent_run::{AgentRun, AgentRunStatus, RunOutcome};
 use crate::domain::error::AppError;
 use crate::domain::task::{Status, Task, TaskNote};
 
@@ -152,6 +152,78 @@ pub fn history(repo: &dyn Repository, task_id: i64) -> Result<Vec<AgentRun>, App
     repo.list_agent_runs(task_id)
 }
 
+/// One-line outcome stored in `agent_runs.summary`.
+///
+/// Shared by the TUI and `pmp task run`, so both record the same wording and
+/// neither duplicates the closing rules.
+pub fn closing_summary(agent: &str, outcome: &RunOutcome, cancel_requested: bool) -> String {
+    match outcome {
+        RunOutcome::Finished(_) if cancel_requested || outcome.is_cancelled() => {
+            format!("Agent run cancelled with {agent}.")
+        }
+        RunOutcome::Finished(stop_reason) => {
+            format!("Agent run finished with {agent} ({stop_reason}).")
+        }
+        RunOutcome::Failed(message) => format!("Agent run failed with {agent}: {message}"),
+    }
+}
+
+/// Final status and stop reason stored for a turn.
+pub fn closing_status(
+    outcome: &RunOutcome,
+    cancel_requested: bool,
+) -> (AgentRunStatus, Option<String>) {
+    match outcome {
+        RunOutcome::Finished(stop_reason) if cancel_requested || outcome.is_cancelled() => {
+            (AgentRunStatus::Cancelled, Some(stop_reason.clone()))
+        }
+        RunOutcome::Finished(stop_reason) => (AgentRunStatus::Finished, Some(stop_reason.clone())),
+        RunOutcome::Failed(_) => (AgentRunStatus::Failed, None),
+    }
+}
+
+/// The note written when a turn ends. The header names the agent and the stop
+/// reason; the body is whatever the agent streamed, capped by the caller.
+pub fn closing_note(
+    agent: &str,
+    outcome: &RunOutcome,
+    transcript: &str,
+    cancel_requested: bool,
+) -> String {
+    let header = closing_summary(agent, outcome, cancel_requested);
+    let body = transcript.trim();
+    if body.is_empty() {
+        format!("{header}\n\nThe agent produced no output.")
+    } else {
+        format!("{header}\n\n{body}")
+    }
+}
+
+/// Session id stored when an attempt fails before ACP creates a session.
+pub const UNSTARTED_SESSION: &str = "unstarted";
+
+/// Records an attempt that failed before it could send a prompt.
+///
+/// The history is useful for missing binaries and failed handshakes too: the
+/// row has no ACP session (`session_id` is [`UNSTARTED_SESSION`]), but it keeps
+/// the profile, the time and the actionable reason. The task status is not
+/// touched because the run never started.
+pub fn record_launch_failure(
+    repo: &dyn Repository,
+    task_id: i64,
+    agent: &str,
+    message: &str,
+) -> Result<AgentRun, AppError> {
+    let run = repo.begin_agent_run(task_id, agent, UNSTARTED_SESSION)?;
+    let Some(run_id) = run.id else {
+        return Err(AppError::Internal);
+    };
+    let outcome = RunOutcome::failed(message);
+    let summary = closing_summary(agent, &outcome, false);
+    let note = closing_note(agent, &outcome, "", false);
+    repo.finish_agent_run(run_id, AgentRunStatus::Failed, None, &summary, &note)
+}
+
 /// Records the outcome of a run as a task note.
 ///
 /// The final verification stays with the user, so this never changes the task
@@ -229,6 +301,26 @@ mod tests {
         assert_eq!(history[0].status, AgentRunStatus::Finished);
         assert_eq!(history[0].transcript_path.as_deref(), Some("/tmp/1.jsonl"));
         assert_eq!(repo.list_task_notes(task_id).unwrap().len(), 1);
+    }
+
+    #[test]
+    fn a_failed_launch_is_recorded_without_touching_the_task() {
+        let (repo, _workspace, project_id, version_id) = project_with_working_dir();
+        let task_id = task(&repo, project_id, version_id);
+
+        let run =
+            super::record_launch_failure(&repo, task_id, "claude", "binary not found").unwrap();
+
+        assert_eq!(run.status, AgentRunStatus::Failed);
+        assert_eq!(run.session_id, super::UNSTARTED_SESSION);
+        assert!(run.summary.as_deref().unwrap().contains("binary not found"));
+        assert_eq!(repo.get_task(task_id).unwrap().status, Status::Todo);
+        assert!(
+            repo.list_task_notes(task_id)
+                .unwrap()
+                .iter()
+                .any(|note| note.content.contains("binary not found"))
+        );
     }
 
     #[test]
@@ -379,5 +471,58 @@ mod tests {
             Err(AppError::Validation(_))
         ));
         assert!(repo.list_task_notes(task_id).unwrap().is_empty());
+    }
+}
+
+#[cfg(test)]
+mod closing_tests {
+    use crate::domain::agent_run::{AgentRunStatus, RunOutcome};
+
+    use super::{closing_note, closing_status, closing_summary};
+
+    #[test]
+    fn finished_note_names_the_agent_and_the_stop_reason() {
+        let outcome = RunOutcome::finished("end_turn");
+        let note = closing_note("claude", &outcome, "Implemented the task.", false);
+        assert!(note.contains("Agent run finished with claude (end_turn)"));
+        assert!(note.contains("Implemented the task."));
+        assert_eq!(
+            closing_status(&outcome, false),
+            (AgentRunStatus::Finished, Some("end_turn".to_string()))
+        );
+    }
+
+    #[test]
+    fn cancelled_note_says_so_and_keeps_the_partial_output() {
+        let outcome = RunOutcome::finished("cancelled");
+        let note = closing_note("claude", &outcome, "partial", true);
+        assert!(note.contains("cancelled"));
+        assert!(note.contains("partial"));
+        assert_eq!(
+            closing_summary("claude", &outcome, true),
+            "Agent run cancelled with claude."
+        );
+        assert_eq!(
+            closing_status(&outcome, true),
+            (AgentRunStatus::Cancelled, Some("cancelled".to_string()))
+        );
+    }
+
+    #[test]
+    fn a_cancel_requested_turn_is_noted_as_cancelled_even_if_the_agent_ends_it() {
+        let note = closing_note("claude", &RunOutcome::finished("end_turn"), "", true);
+        assert!(note.contains("cancelled"));
+        assert!(!note.contains("finished"));
+    }
+
+    #[test]
+    fn failed_and_empty_turns_still_produce_a_readable_note() {
+        let failed = closing_note("gemini", &RunOutcome::failed("the agent exited"), "", false);
+        assert!(failed.contains("Agent run failed with gemini: the agent exited"));
+        assert!(failed.contains("no output"));
+        assert_eq!(
+            closing_status(&RunOutcome::failed("x"), false),
+            (AgentRunStatus::Failed, None)
+        );
     }
 }

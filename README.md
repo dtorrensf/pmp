@@ -135,6 +135,33 @@ directory is created with restrictive permissions), so SQLite stays small. The
 closing note is added to the task in the same transaction that closes the run,
 and the history is available through the MCP tool `list_agent_runs`.
 
+### Running a task from the command line
+
+The same implementation flow is available without the TUI:
+
+```bash
+pmp task run 42 --agent claude              # readable progress on stdout
+pmp task run 42 --agent codex --json        # one JSON object per line
+pmp task run 42 --agent claude --allow-permissions
+```
+
+The command validates the task, its dependencies and the project's working
+directory exactly like the TUI, launches the agent with the project-scoped
+`pmp` MCP server and the shared prompt, and records the turn in
+`agent_runs` with its JSONL transcript and closing note. Exit code `0` means the
+agent ended its turn; `1` means the session failed or was cancelled; `2` means
+bad usage, an unknown profile or a task that cannot be started.
+
+A headless run has no one to answer permission dialogs, so it denies them by
+default. `--allow-permissions` answers every request with "allow once"; only use
+it in a workspace where the agent is allowed to act without review.
+
+With `--json`, stdout carries only JSON lines. The events are `start`, `update`
+(streamed text), `plan`, `tool`, `permission`, `finish` and `error`; the
+`finish` object names the persisted `run_id`, status, stop reason and summary.
+Text mode writes the same progress in a readable form and keeps errors on
+stderr.
+
 ### Configuration
 
 All settings live in one optional file, `~/.config/pmp/config.toml` (under
@@ -469,6 +496,7 @@ the code instead of matching message text:
 pmp              # Start the interactive TUI
 pmp mcp          # Start the MCP server (--project <id>, --read-only)
 pmp agents       # Configure and verify ACP agents (setup, test)
+pmp task         # Run a task with an ACP agent without the TUI
 pmp config       # Inspect or edit config.toml without starting the app
 pmp snapshot     # Export or import a portable JSON snapshot of the whole store
 pmp doctor       # Print environment and database diagnostics

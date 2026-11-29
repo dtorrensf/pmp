@@ -17,14 +17,14 @@ use crossterm::event::{KeyCode, KeyModifiers};
 use crate::acp::{AcpEvent, Decision, Rule, SessionId, SessionUpdate};
 use crate::app::App;
 use crate::application::notes;
-use crate::application::runs::{self, PreparedRun};
+use crate::application::runs::{self, PreparedRun, closing_note, closing_status, closing_summary};
 use crate::config::AgentProfile;
-use crate::domain::agent_run::{AgentRun as RunRecord, AgentRunStatus};
+use crate::domain::agent_run::AgentRun as RunRecord;
 use crate::screens::components::agent::{
     ActiveSession, AgentPanelView, AgentRunState, AgentStatus, PERMISSION_CHOICES,
     PermissionDialog, PlanStep, ToolCallView,
 };
-use crate::tui::events::{AgentEvent, AgentFinished, AgentRunOutcome, PermissionAsk};
+use crate::tui::events::{AgentEvent, AgentFinished, PermissionAsk};
 
 /// The decision behind each choice of the permission dialog, in the order of
 /// [`PERMISSION_CHOICES`].
@@ -657,112 +657,5 @@ fn append_output(activity: &mut AgentActivity, text: &str) {
             cut += 1;
         }
         activity.output.drain(..cut);
-    }
-}
-
-/// One-line outcome stored in `agent_runs.summary`.
-fn closing_summary(agent: &str, outcome: &AgentRunOutcome, cancel_requested: bool) -> String {
-    match outcome {
-        AgentRunOutcome::Finished(stop_reason)
-            if cancel_requested || stop_reason.is_cancelled() =>
-        {
-            format!("Agent run cancelled with {agent}.")
-        }
-        AgentRunOutcome::Finished(stop_reason) => {
-            format!("Agent run finished with {agent} ({stop_reason}).")
-        }
-        AgentRunOutcome::Failed(message) => {
-            format!("Agent run failed with {agent}: {message}")
-        }
-    }
-}
-
-/// Final status and stop reason stored for a turn.
-fn closing_status(
-    outcome: &AgentRunOutcome,
-    cancel_requested: bool,
-) -> (AgentRunStatus, Option<String>) {
-    match outcome {
-        AgentRunOutcome::Finished(stop_reason)
-            if cancel_requested || stop_reason.is_cancelled() =>
-        {
-            (AgentRunStatus::Cancelled, Some(stop_reason.to_string()))
-        }
-        AgentRunOutcome::Finished(stop_reason) => {
-            (AgentRunStatus::Finished, Some(stop_reason.to_string()))
-        }
-        AgentRunOutcome::Failed(_) => (AgentRunStatus::Failed, None),
-    }
-}
-
-/// The note written when a turn ends. The header names the agent and the stop
-/// reason; the body is whatever the agent streamed, capped at 16 KiB.
-fn closing_note(
-    agent: &str,
-    outcome: &AgentRunOutcome,
-    transcript: &str,
-    cancel_requested: bool,
-) -> String {
-    let header = closing_summary(agent, outcome, cancel_requested);
-    let body = transcript.trim();
-    if body.is_empty() {
-        format!("{header}\n\nThe agent produced no output.")
-    } else {
-        format!("{header}\n\n{body}")
-    }
-}
-
-#[cfg(test)]
-mod tests {
-    use crate::acp::StopReason;
-
-    use super::closing_note;
-
-    #[test]
-    fn finished_note_names_the_agent_and_the_stop_reason() {
-        let note = closing_note(
-            "claude",
-            &crate::tui::events::AgentRunOutcome::Finished(StopReason::from("end_turn")),
-            "Implemented the task.",
-            false,
-        );
-        assert!(note.contains("Agent run finished with claude (end_turn)"));
-        assert!(note.contains("Implemented the task."));
-    }
-
-    #[test]
-    fn cancelled_note_says_so_and_keeps_the_partial_output() {
-        let note = closing_note(
-            "claude",
-            &crate::tui::events::AgentRunOutcome::Finished(StopReason::from("cancelled")),
-            "partial",
-            true,
-        );
-        assert!(note.contains("cancelled"));
-        assert!(note.contains("partial"));
-    }
-
-    #[test]
-    fn a_cancel_requested_turn_is_noted_as_cancelled_even_if_the_agent_ends_it() {
-        let note = closing_note(
-            "claude",
-            &crate::tui::events::AgentRunOutcome::Finished(StopReason::from("end_turn")),
-            "",
-            true,
-        );
-        assert!(note.contains("cancelled"));
-        assert!(!note.contains("finished"));
-    }
-
-    #[test]
-    fn failed_and_empty_turns_still_produce_a_readable_note() {
-        let failed = closing_note(
-            "gemini",
-            &crate::tui::events::AgentRunOutcome::Failed("the agent exited".to_string()),
-            "",
-            false,
-        );
-        assert!(failed.contains("Agent run failed with gemini: the agent exited"));
-        assert!(failed.contains("no output"));
     }
 }

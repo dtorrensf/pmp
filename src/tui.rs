@@ -465,8 +465,9 @@ mod tests {
 
     use crate::acp::sim::{self, SimOptions};
     use crate::config::AgentProfile;
-    use crate::db::repository::{NoteRepository, ProjectRepository, TaskRepository};
+    use crate::db::repository::{NoteRepository, ProjectRepository, RunRepository, TaskRepository};
     use crate::db::stub::StubRepository;
+    use crate::domain::agent_run::AgentRunStatus;
     use crate::domain::task::{Priority, Status};
     use crate::screens::AUTO_REFRESH_INTERVAL;
     use crate::screens::{Action, Screen};
@@ -1593,6 +1594,146 @@ mod tests {
         assert!(notes[0].content.contains("working"), "{notes:?}");
         assert_eq!(repo.get_task(task_id).unwrap().status, Status::InProgress);
         assert!(agent.was_cancelled());
+        assert!(agent.finished().await);
+        let runs = repo.list_agent_runs(task_id).unwrap();
+        assert_eq!(runs.len(), 1);
+        assert_eq!(runs[0].status, AgentRunStatus::Cancelled);
+        assert!(runs[0].summary.as_deref().unwrap().contains("cancelled"));
+    }
+
+    #[tokio::test]
+    async fn a_missing_binary_records_a_failed_attempt_and_keeps_the_tui_usable() {
+        let (repo, mut app, _workspace, task_id) = agent_app();
+        app.set_agent_profiles(BTreeMap::from([(
+            "missing".to_string(),
+            AgentProfile {
+                command: "pmp-agent-that-does-not-exist".to_string(),
+                args: Vec::new(),
+                env: BTreeMap::new(),
+            },
+        )]));
+        app.dispatch(Action::ImplementTask { task_id });
+        let request = app.take_agent_request().expect("the run is queued");
+        start_agent_run(&mut app, &mut test_sessions(), request).await;
+
+        assert!(app.agent_run().is_none(), "the failed start is cleared");
+        assert!(
+            app.error().unwrap_or_default().contains("not found"),
+            "{:?}",
+            app.error()
+        );
+        assert_eq!(repo.get_task(task_id).unwrap().status, Status::Todo);
+        let runs = repo.list_agent_runs(task_id).unwrap();
+        assert_eq!(runs.len(), 1);
+        assert_eq!(runs[0].status, AgentRunStatus::Failed);
+        assert!(runs[0].summary.as_deref().unwrap().contains("not found"));
+        assert_eq!(repo.list_task_notes(task_id).unwrap().len(), 1);
+    }
+
+    #[tokio::test]
+    async fn a_malformed_prompt_answer_closes_the_run_as_failed() {
+        let (repo, mut app, workspace, task_id) = agent_app();
+        let (sender, receiver, mut sessions) = channel_sessions();
+        let (_session, mut agent, _prompt) = start_simulated_turn(
+            &mut app,
+            &mut sessions,
+            repo.clone(),
+            workspace.path(),
+            task_id,
+            SimOptions {
+                garbage_on_prompt: Some("{\"jsonrpc\":".to_string()),
+                ..SimOptions::default()
+            },
+        )
+        .await;
+        let stop = Arc::new(AtomicBool::new(false));
+        let mut source = ChannelSource {
+            receiver,
+            sender,
+            stop: stop.clone(),
+            cancel_on_first_update: false,
+        };
+        let mut terminal = Terminal::new(TestBackend::new(80, 24)).unwrap();
+
+        drive(
+            &mut app,
+            &mut terminal,
+            &mut source,
+            &stop,
+            &UiContext::default(),
+            &mut sessions,
+        )
+        .await
+        .unwrap();
+
+        let runs = repo.list_agent_runs(task_id).unwrap();
+        assert_eq!(runs.len(), 1);
+        assert_eq!(runs[0].status, AgentRunStatus::Failed);
+        assert!(
+            runs[0].summary.as_deref().unwrap().contains("invalid JSON"),
+            "{runs:?}"
+        );
+        assert_eq!(repo.get_task(task_id).unwrap().status, Status::InProgress);
+        assert!(app.agent_run().is_none(), "the loop recovers");
+        assert!(sessions.is_empty(), "the failed child is gone");
+        assert!(agent.finished().await);
+    }
+
+    #[tokio::test]
+    async fn a_prompt_timeout_closes_the_run_as_failed() {
+        let (repo, mut app, workspace, task_id) = agent_app();
+        let (sender, receiver, mut sessions) = channel_sessions();
+        app.dispatch(Action::ImplementTask { task_id });
+        let request = app.take_agent_request().expect("the run is queued");
+        let (client, mut agent) = sim::spawn(SimOptions {
+            wait_for_cancel: true,
+            ..SimOptions::default()
+        })
+        .await;
+        client.initialize().await.unwrap();
+        let session = client.new_session(workspace.path()).await.unwrap();
+        let client = client.with_prompt_timeout(Duration::from_millis(100));
+        sessions
+            .start_prompt(
+                client,
+                session.clone(),
+                &request.agent,
+                task_id,
+                request.prepared.prompt,
+                repo.clone(),
+            )
+            .unwrap();
+        app.agent_session_started(session);
+        let stop = Arc::new(AtomicBool::new(false));
+        let mut source = ChannelSource {
+            receiver,
+            sender,
+            stop: stop.clone(),
+            cancel_on_first_update: false,
+        };
+        let mut terminal = Terminal::new(TestBackend::new(80, 24)).unwrap();
+
+        drive(
+            &mut app,
+            &mut terminal,
+            &mut source,
+            &stop,
+            &UiContext::default(),
+            &mut sessions,
+        )
+        .await
+        .unwrap();
+
+        let runs = repo.list_agent_runs(task_id).unwrap();
+        assert_eq!(runs.len(), 1);
+        assert_eq!(runs[0].status, AgentRunStatus::Failed);
+        assert!(
+            runs[0].summary.as_deref().unwrap().contains("timed out"),
+            "{runs:?}"
+        );
+        assert_eq!(repo.get_task(task_id).unwrap().status, Status::InProgress);
+        assert!(app.agent_run().is_none(), "the loop recovers");
+        assert!(sessions.is_empty(), "the hung child is shut down");
         assert!(agent.finished().await);
     }
 }

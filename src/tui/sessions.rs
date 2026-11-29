@@ -157,6 +157,39 @@ impl AgentSessions {
         prepared: &PreparedRun,
         repo: Arc<dyn Repository>,
     ) -> Result<SessionId, AppError> {
+        match self
+            .try_start_task(agent, profile, prepared, repo.clone())
+            .await
+        {
+            Ok(session) => Ok(session),
+            Err(error) => {
+                // A missing binary or a failed handshake is still an attempt
+                // worth keeping in history; the task stays untouched because
+                // no prompt was sent.
+                if let Err(record_error) = runs::record_launch_failure(
+                    repo.as_ref(),
+                    prepared.task_id,
+                    agent,
+                    &error.user_message(),
+                ) {
+                    tracing::warn!(
+                        %record_error,
+                        task_id = prepared.task_id,
+                        "cannot record the failed agent launch"
+                    );
+                }
+                Err(error)
+            }
+        }
+    }
+
+    async fn try_start_task(
+        &mut self,
+        agent: &str,
+        profile: &AgentProfile,
+        prepared: &PreparedRun,
+        repo: Arc<dyn Repository>,
+    ) -> Result<SessionId, AppError> {
         let mcp_executable = self.mcp_executable()?;
         let client = AcpClient::launch_in(profile, &prepared.working_dir).await?;
         let mcp_server = pmp_mcp_server(
@@ -252,8 +285,8 @@ impl AgentSessions {
                 }
             }
             let outcome = match result {
-                Ok(stop_reason) => AgentRunOutcome::Finished(stop_reason),
-                Err(error) => AgentRunOutcome::Failed(error.user_message()),
+                Ok(stop_reason) => AgentRunOutcome::finished(stop_reason.as_str()),
+                Err(error) => AgentRunOutcome::failed(error.user_message()),
             };
             let _ = sender.send(TuiEvent::AgentFinished(Box::new(AgentFinished {
                 session: finished_session,
@@ -746,7 +779,7 @@ mod tests {
         assert!(lines[1].contains("and tested."), "{transcript}");
         assert_eq!(
             finished.outcome,
-            crate::tui::events::AgentRunOutcome::Finished(crate::acp::StopReason::from("end_turn"))
+            crate::tui::events::AgentRunOutcome::finished("end_turn")
         );
         assert_eq!(
             repo.get_task(task_id).unwrap().status,
@@ -836,7 +869,7 @@ mod tests {
 
         assert!(matches!(
             finished.outcome,
-            crate::tui::events::AgentRunOutcome::Finished(reason) if reason.is_cancelled()
+            crate::tui::events::AgentRunOutcome::Finished(reason) if reason == "cancelled"
         ));
         assert_eq!(finished.transcript, "working");
         assert!(agent.was_cancelled());

@@ -14,6 +14,7 @@ pub mod logging;
 pub mod paths;
 pub mod screens;
 pub mod snapshot_cli;
+pub mod task_cli;
 pub mod tui;
 pub mod update;
 
@@ -28,7 +29,7 @@ mod tests {
     fn lib_reexports_public_modules() {
         use crate::{
             acp, agents_cli, app, application, config_file, db, doctor, domain, logging, mcp,
-            paths, repository, screens, snapshot_cli, tui,
+            paths, repository, screens, snapshot_cli, task_cli, tui,
         };
     }
 }

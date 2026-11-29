@@ -353,6 +353,10 @@ fn binary_help_arg_prints_usage_and_exits_cleanly() {
             stdout.contains("agents"),
             "pmp {flag} should list the agents command"
         );
+        assert!(
+            stdout.contains("task"),
+            "pmp {flag} should list the task command"
+        );
     }
 }
 
