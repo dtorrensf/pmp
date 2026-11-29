@@ -111,6 +111,12 @@ profiles come from `[agents.<name>]`; with more than one configured, a picker
 asks which one to use. `pmp agents setup` creates a profile and `pmp agents
 test` verifies it; see [Configuring ACP agents](#configuring-acp-agents).
 
+Press **a** on a task to open its agent panel: the live state, the plan steps,
+the tool calls, a scrollable stream of the agent's output and the persisted
+history of previous runs. **↑/↓** (and **PageUp/PageDown**) scroll the output,
+**End** returns to the tail, **Ctrl+x** cancels the live turn and **Esc** closes
+the panel.
+
 Every turn is also recorded in the `agent_runs` table: profile, ACP session,
 status (`running`, `finished`, `failed`, `cancelled`), start and end times, stop
 reason and a one-line summary. The detailed stream of `session/update`

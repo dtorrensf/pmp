@@ -65,6 +65,7 @@ impl VersionDashboard {
         (key(KeyCode::Char('o')), "Sort"),
         (key(KeyCode::Char('m')), "Move"),
         (key(KeyCode::Char('i')), "Implement"),
+        (key(KeyCode::Char('a')), "Agents"),
         (key(KeyCode::Char('s')), "Summary"),
         (key(KeyCode::Char('e')), "Export"),
         (key(KeyCode::Char('c')), "New"),
@@ -233,7 +234,7 @@ impl Component for VersionDashboard {
         help::sections(self.keybindings(), |label| match label {
             "Down" | "Up" => help::NAVIGATION,
             "New" | "Edit" | "Cycle" | "Delete" | "Filter" | "Clear filters" | "Sort" | "Move"
-            | "Implement" => help::TASKS,
+            | "Implement" | "Agents" => help::TASKS,
             "Summary" | "Export" => help::VERSIONS,
             _ => help::APPLICATION,
         })
@@ -269,6 +270,14 @@ impl Component for VersionDashboard {
                             .get(self.view.selected())
                             .and_then(|task| task.id)
                             .map(|task_id| Action::ImplementTask { task_id });
+                    }
+                    KeyCode::Char('a') => {
+                        return self
+                            .view
+                            .tasks()
+                            .get(self.view.selected())
+                            .and_then(|task| task.id)
+                            .map(|task_id| Action::OpenAgentPanel { task_id });
                     }
                     KeyCode::Char('c') => {
                         return Some(Action::Navigate(Screen::TaskForm {
@@ -469,6 +478,7 @@ mod tests {
                 (KeyCode::Char('o'), "Sort"),
                 (KeyCode::Char('m'), "Move"),
                 (KeyCode::Char('i'), "Implement"),
+                (KeyCode::Char('a'), "Agents"),
                 (KeyCode::Char('s'), "Summary"),
                 (KeyCode::Char('e'), "Export"),
                 (KeyCode::Char('c'), "New"),
@@ -753,6 +763,15 @@ mod tests {
         let task_id = screen.tasks()[1].id.unwrap();
         let action = screen.handle_event(&key_event(KeyCode::Char('i')));
         assert_eq!(action, Some(Action::ImplementTask { task_id }));
+    }
+
+    #[test]
+    fn a_key_opens_the_agent_panel_for_the_selected_task() {
+        let (_repo, mut screen, _project_id) = setup_with_tasks();
+        screen.view.set_selected(1);
+        let task_id = screen.tasks()[1].id.unwrap();
+        let action = screen.handle_event(&key_event(KeyCode::Char('a')));
+        assert_eq!(action, Some(Action::OpenAgentPanel { task_id }));
     }
 
     #[test]

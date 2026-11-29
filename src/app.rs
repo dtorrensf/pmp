@@ -68,6 +68,8 @@ pub struct App {
     active_run: Option<AgentRun>,
     /// Profile picker open while choosing the agent for a validated run.
     agent_picker: Option<AgentPicker>,
+    /// Session panel open for one task, with its persisted history.
+    agent_panel: Option<agents::AgentPanel>,
     /// Validated run waiting for the loop to launch it.
     pending_agent_request: Option<AgentRequest>,
     /// Session the loop must ask to stop.
@@ -116,6 +118,7 @@ impl App {
             agent_profiles: BTreeMap::new(),
             active_run: None,
             agent_picker: None,
+            agent_panel: None,
             pending_agent_request: None,
             pending_cancel: None,
             permission_queue: VecDeque::new(),
@@ -498,6 +501,10 @@ impl App {
             }
             Action::ImplementTask { task_id } => {
                 self.request_task_run(task_id);
+                None
+            }
+            Action::OpenAgentPanel { task_id } => {
+                self.open_agent_panel(task_id);
                 None
             }
             Action::ExportVersionSummary { summary_id } => {

@@ -390,6 +390,9 @@ fn render_app_frame(app: &mut App, frame: &mut Frame, ui: &UiContext) {
     if let Some((agents, selected)) = app.agent_picker() {
         agent::render_picker(frame, area, agents, selected, ui);
     }
+    if let Some(panel) = app.agent_panel_view() {
+        agent::render_panel(frame, area, &panel, ui);
+    }
     if let Some(dialog) = app.permission_dialog() {
         agent::render_permission(frame, area, &dialog, ui);
     }

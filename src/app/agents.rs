@@ -3,8 +3,8 @@
 //! Live agent activity and the TUI state of one implementation run.
 //!
 //! The loop is the only place that sees agent events, so it records them here:
-//! this is the state C3 renders (an agent working on a task, the last thing it
-//! said) and C7 will replace with a full panel.
+//! the status strip shows a compact summary and the agent panel adds the plan,
+//! tool calls, scrollable output and persisted history.
 //!
 //! Recording an update never touches the repository: an agent writes to PMP
 //! through the MCP tools, not through the TUI. Only the end of a turn writes
@@ -14,14 +14,15 @@ use std::collections::BTreeMap;
 
 use crossterm::event::{KeyCode, KeyModifiers};
 
-use crate::acp::{AcpEvent, Decision, Rule, SessionId};
+use crate::acp::{AcpEvent, Decision, Rule, SessionId, SessionUpdate};
 use crate::app::App;
 use crate::application::notes;
 use crate::application::runs::{self, PreparedRun};
 use crate::config::AgentProfile;
-use crate::domain::agent_run::AgentRunStatus;
+use crate::domain::agent_run::{AgentRun as RunRecord, AgentRunStatus};
 use crate::screens::components::agent::{
-    AgentRunState, AgentStatus, PERMISSION_CHOICES, PermissionDialog,
+    ActiveSession, AgentPanelView, AgentRunState, AgentStatus, PERMISSION_CHOICES,
+    PermissionDialog, PlanStep, ToolCallView,
 };
 use crate::tui::events::{AgentEvent, AgentFinished, AgentRunOutcome, PermissionAsk};
 
@@ -39,8 +40,25 @@ pub struct AgentActivity {
     pub updates: usize,
     /// Text of the most recent streamed chunk.
     pub last_text: Option<String>,
+    /// Every streamed text chunk, capped so a long turn stays bounded.
+    pub output: String,
+    /// Last plan reported by the agent.
+    pub plan: Vec<PlanStep>,
+    /// Recent tool calls, oldest first.
+    pub tools: Vec<ToolCallView>,
     /// Whether the connection to the agent ended.
     pub closed: bool,
+}
+
+/// The modal session panel: which task it shows, how far the output is
+/// scrolled up and the persisted runs loaded when it opened.
+#[derive(Debug, Clone, PartialEq)]
+pub struct AgentPanel {
+    pub task_id: i64,
+    pub task_name: String,
+    /// Lines scrolled up from the newest output; `0` follows the tail.
+    pub scroll: usize,
+    pub history: Vec<RunRecord>,
 }
 
 /// One task sent to an agent, from validation to the closing note.
@@ -56,6 +74,13 @@ pub struct AgentRun {
     /// The user asked to cancel before the session existed.
     pub cancel_requested: bool,
 }
+
+/// Largest streamed output kept for the panel, in bytes. Older text is
+/// dropped from the front, so the newest output is always available.
+const MAX_OUTPUT_BYTES: usize = 64 * 1024;
+
+/// Upper bound of tool calls kept per session.
+const MAX_TOOLS: usize = 50;
 
 /// A validated run waiting for the loop to launch it.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -103,6 +128,85 @@ impl App {
             updates: activity.map_or(0, |activity| activity.updates),
             last_text: activity.and_then(|activity| activity.last_text.as_deref()),
         })
+    }
+
+    /// Opens the session panel for `task_id`, loading its persisted history.
+    pub(crate) fn open_agent_panel(&mut self, task_id: i64) {
+        let task = match self.repo.get_task(task_id) {
+            Ok(task) => task,
+            Err(error) => {
+                self.push_error(error.user_message());
+                return;
+            }
+        };
+        let history = match runs::history(self.repo.as_ref(), task_id) {
+            Ok(history) => history,
+            Err(error) => {
+                self.push_error(error.user_message());
+                return;
+            }
+        };
+        self.agent_panel = Some(AgentPanel {
+            task_id,
+            task_name: task.name,
+            scroll: 0,
+            history,
+        });
+    }
+
+    /// The panel data for the render pass, including the live session when it
+    /// belongs to the panel's task.
+    pub fn agent_panel_view(&self) -> Option<AgentPanelView<'_>> {
+        let panel = self.agent_panel.as_ref()?;
+        let active = self
+            .active_run
+            .as_ref()
+            .filter(|run| run.task_id == panel.task_id)
+            .map(|run| {
+                let activity = run
+                    .session
+                    .as_ref()
+                    .and_then(|session| self.agents.get(session));
+                ActiveSession {
+                    agent: &run.agent,
+                    state: run.state,
+                    updates: activity.map_or(0, |activity| activity.updates),
+                    closed: activity.is_some_and(|activity| activity.closed),
+                    plan: activity.map_or(&[], |activity| activity.plan.as_slice()),
+                    tools: activity.map_or(&[], |activity| activity.tools.as_slice()),
+                    output: activity.map_or("", |activity| activity.output.as_str()),
+                }
+            });
+        Some(AgentPanelView {
+            task_id: panel.task_id,
+            task_name: &panel.task_name,
+            active,
+            history: &panel.history,
+            scroll: panel.scroll,
+        })
+    }
+
+    pub fn is_agent_panel_open(&self) -> bool {
+        self.agent_panel.is_some()
+    }
+
+    /// Reloads the panel history after a run of the same task finishes.
+    fn refresh_agent_panel(&mut self, task_id: i64) {
+        if !self
+            .agent_panel
+            .as_ref()
+            .is_some_and(|panel| panel.task_id == task_id)
+        {
+            return;
+        }
+        match runs::history(self.repo.as_ref(), task_id) {
+            Ok(history) => {
+                if let Some(panel) = self.agent_panel.as_mut() {
+                    panel.history = history;
+                }
+            }
+            Err(error) => self.push_error(error.user_message()),
+        }
     }
 
     /// The profile picker data, when it is open.
@@ -210,6 +314,41 @@ impl App {
         if self.agent_picker.is_some() {
             self.handle_picker_key(code);
             return true;
+        }
+        if self.agent_panel.is_some() {
+            let cancel_run = code == KeyCode::Char('x') && modifiers == KeyModifiers::CONTROL;
+            if !cancel_run {
+                match code {
+                    KeyCode::Esc | KeyCode::Char('a') => self.agent_panel = None,
+                    KeyCode::Up | KeyCode::Char('k') => {
+                        if let Some(panel) = self.agent_panel.as_mut() {
+                            panel.scroll = panel.scroll.saturating_add(1);
+                        }
+                    }
+                    KeyCode::Down | KeyCode::Char('j') => {
+                        if let Some(panel) = self.agent_panel.as_mut() {
+                            panel.scroll = panel.scroll.saturating_sub(1);
+                        }
+                    }
+                    KeyCode::PageUp => {
+                        if let Some(panel) = self.agent_panel.as_mut() {
+                            panel.scroll = panel.scroll.saturating_add(10);
+                        }
+                    }
+                    KeyCode::PageDown => {
+                        if let Some(panel) = self.agent_panel.as_mut() {
+                            panel.scroll = panel.scroll.saturating_sub(10);
+                        }
+                    }
+                    KeyCode::End => {
+                        if let Some(panel) = self.agent_panel.as_mut() {
+                            panel.scroll = 0;
+                        }
+                    }
+                    _ => {}
+                }
+                return true;
+            }
         }
         let Some(run) = self.active_run.as_mut() else {
             return false;
@@ -379,8 +518,47 @@ impl App {
         match event {
             AcpEvent::Update(notification) => {
                 activity.updates += 1;
+                match &notification.update {
+                    SessionUpdate::Plan { entries } => {
+                        activity.plan = entries
+                            .iter()
+                            .map(|entry| PlanStep {
+                                content: entry.content.clone(),
+                                status: entry.status.clone(),
+                            })
+                            .collect();
+                    }
+                    SessionUpdate::ToolCall {
+                        tool_call_id,
+                        title,
+                        kind,
+                        status,
+                        ..
+                    } => upsert_tool(
+                        activity,
+                        tool_call_id,
+                        title.as_deref(),
+                        kind.as_ref().map(ToString::to_string).as_deref(),
+                        status.as_ref().map(ToString::to_string).as_deref(),
+                    ),
+                    SessionUpdate::ToolCallUpdate {
+                        tool_call_id,
+                        title,
+                        kind,
+                        status,
+                        ..
+                    } => upsert_tool(
+                        activity,
+                        tool_call_id,
+                        title.as_deref(),
+                        kind.as_ref().map(ToString::to_string).as_deref(),
+                        status.as_ref().map(ToString::to_string).as_deref(),
+                    ),
+                    _ => {}
+                }
                 if let Some(text) = notification.text() {
                     activity.last_text = Some(text.to_string());
+                    append_output(activity, text);
                 }
             }
             AcpEvent::Unserved { .. } => activity.updates += 1,
@@ -420,10 +598,13 @@ impl App {
             &summary,
             &note,
         ) {
-            Ok(_) => self.push_success(format!(
-                "Agent {} finished; note added to task #{}",
-                run.agent, run.task_id
-            )),
+            Ok(_) => {
+                self.refresh_agent_panel(finished.task_id);
+                self.push_success(format!(
+                    "Agent {} finished; note added to task #{}",
+                    run.agent, run.task_id
+                ))
+            }
             Err(error) => self.push_error(error.user_message()),
         }
         self.agents.remove(&finished.session);
@@ -432,6 +613,50 @@ impl App {
     /// The live agent activity, keyed by session.
     pub fn agent_activity(&self) -> &BTreeMap<SessionId, AgentActivity> {
         &self.agents
+    }
+}
+
+/// Adds or updates one tool call, keeping the most recent ones bounded.
+fn upsert_tool(
+    activity: &mut AgentActivity,
+    id: &str,
+    title: Option<&str>,
+    kind: Option<&str>,
+    status: Option<&str>,
+) {
+    if let Some(tool) = activity.tools.iter_mut().find(|tool| tool.id == id) {
+        if let Some(title) = title {
+            tool.title = title.to_string();
+        }
+        if let Some(kind) = kind {
+            tool.kind = kind.to_string();
+        }
+        if let Some(status) = status {
+            tool.status = status.to_string();
+        }
+        return;
+    }
+    activity.tools.push(ToolCallView {
+        id: id.to_string(),
+        title: title.unwrap_or("tool call").to_string(),
+        kind: kind.unwrap_or("").to_string(),
+        status: status.unwrap_or("pending").to_string(),
+    });
+    if activity.tools.len() > MAX_TOOLS {
+        activity.tools.remove(0);
+    }
+}
+
+/// Appends streamed text to the panel output, dropping the oldest bytes when
+/// the cap is reached. It never splits a UTF-8 character.
+fn append_output(activity: &mut AgentActivity, text: &str) {
+    activity.output.push_str(text);
+    if activity.output.len() > MAX_OUTPUT_BYTES {
+        let mut cut = activity.output.len() - MAX_OUTPUT_BYTES;
+        while cut < activity.output.len() && !activity.output.is_char_boundary(cut) {
+            cut += 1;
+        }
+        activity.output.drain(..cut);
     }
 }
 

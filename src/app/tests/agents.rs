@@ -9,7 +9,8 @@ use std::sync::Arc;
 use crossterm::event::{KeyCode, KeyModifiers};
 
 use crate::acp::{
-    AcpEvent, ContentBlock, SessionId, SessionUpdate, SessionUpdateNotification, StopReason,
+    AcpEvent, ContentBlock, PlanEntry, SessionId, SessionUpdate, SessionUpdateNotification,
+    StopReason, ToolCallStatus, ToolKind,
 };
 use crate::config::AgentProfile;
 use crate::db::repository::{
@@ -424,6 +425,134 @@ fn a_failed_launch_clears_the_run_and_reports_the_error() {
 
     assert!(app.agent_run().is_none());
     assert_eq!(app.error(), Some("Cannot start 'unused'"));
+}
+
+#[test]
+fn the_agent_panel_lists_persisted_history_and_closes_with_esc() {
+    let (repo, mut app, task_id, _workspace) = ready_app(&[("claude", "unused")]);
+    let run = repo.begin_agent_run(task_id, "claude", "sess-1").unwrap();
+    repo.finish_agent_run(
+        run.id.unwrap(),
+        AgentRunStatus::Finished,
+        Some("end_turn"),
+        "Agent run finished with claude (end_turn).",
+        "Agent run finished with claude (end_turn).\n\nDone.",
+    )
+    .unwrap();
+
+    app.open_agent_panel(task_id);
+    assert!(app.is_agent_panel_open());
+    let view = app.agent_panel_view().unwrap();
+    assert_eq!(view.task_id, task_id);
+    assert_eq!(view.history.len(), 1);
+    assert_eq!(view.history[0].agent_profile, "claude");
+    assert!(view.active.is_none());
+
+    assert!(app.handle_agent_key(KeyCode::Esc, KeyModifiers::NONE));
+    assert!(!app.is_agent_panel_open());
+}
+
+#[test]
+fn the_agent_panel_tracks_plan_tools_output_and_scroll() {
+    let (_repo, mut app, task_id, _workspace) = ready_app(&[("claude", "unused")]);
+    app.dispatch(Action::ImplementTask { task_id });
+    let session = SessionId::new("sess-1");
+    app.agent_session_started(session.clone());
+    app.open_agent_panel(task_id);
+
+    let notification = |update| AgentEvent {
+        session: session.clone(),
+        agent: "claude".to_string(),
+        event: AcpEvent::Update(SessionUpdateNotification {
+            session_id: session.clone(),
+            update,
+        }),
+    };
+    app.record_agent_event(notification(SessionUpdate::Plan {
+        entries: vec![
+            PlanEntry {
+                content: "Read the task".to_string(),
+                priority: "high".to_string(),
+                status: "completed".to_string(),
+            },
+            PlanEntry {
+                content: "Implement it".to_string(),
+                priority: "high".to_string(),
+                status: "in_progress".to_string(),
+            },
+        ],
+    }));
+    app.record_agent_event(notification(SessionUpdate::ToolCall {
+        tool_call_id: "call-1".to_string(),
+        title: Some("Run cargo test".to_string()),
+        kind: Some(ToolKind::from("execute")),
+        status: Some(ToolCallStatus::from("in_progress")),
+        content: Vec::new(),
+        locations: Vec::new(),
+        raw_input: None,
+    }));
+    for line in ["first line\n", "second line\n", "third line\n"] {
+        app.record_agent_event(notification(SessionUpdate::AgentMessageChunk {
+            content: ContentBlock::text(line),
+            message_id: None,
+        }));
+    }
+
+    let view = app.agent_panel_view().unwrap();
+    let active = view.active.expect("the run is live");
+    assert_eq!(active.agent, "claude");
+    assert_eq!(active.plan.len(), 2);
+    assert_eq!(active.plan[1].content, "Implement it");
+    assert_eq!(active.tools.len(), 1);
+    assert_eq!(active.tools[0].title, "Run cargo test");
+    assert_eq!(active.tools[0].kind, "execute");
+    assert!(active.output.contains("second line"), "{}", active.output);
+
+    assert!(app.handle_agent_key(KeyCode::Up, KeyModifiers::NONE));
+    assert_eq!(app.agent_panel_view().unwrap().scroll, 1);
+    assert!(app.handle_agent_key(KeyCode::PageUp, KeyModifiers::NONE));
+    assert_eq!(app.agent_panel_view().unwrap().scroll, 11);
+    assert!(app.handle_agent_key(KeyCode::PageDown, KeyModifiers::NONE));
+    assert_eq!(app.agent_panel_view().unwrap().scroll, 1);
+    assert!(app.handle_agent_key(KeyCode::PageUp, KeyModifiers::NONE));
+    assert_eq!(app.agent_panel_view().unwrap().scroll, 11);
+    assert!(app.handle_agent_key(KeyCode::End, KeyModifiers::NONE));
+    assert_eq!(app.agent_panel_view().unwrap().scroll, 0);
+    // Ctrl+x still reaches the live run while the panel is open.
+    assert!(app.handle_agent_key(KeyCode::Char('x'), KeyModifiers::CONTROL));
+    assert!(app.is_agent_panel_open());
+    assert_eq!(
+        app.agent_run().unwrap().state,
+        AgentRunState::Cancelling,
+        "the panel does not swallow the cancel shortcut"
+    );
+    assert!(app.handle_agent_key(KeyCode::Char('a'), KeyModifiers::NONE));
+    assert!(!app.is_agent_panel_open());
+}
+
+#[test]
+fn finishing_a_run_refreshes_an_open_panel() {
+    let (repo, mut app, task_id, _workspace) = ready_app(&[("claude", "unused")]);
+    app.dispatch(Action::ImplementTask { task_id });
+    let session = SessionId::new("sess-1");
+    app.agent_session_started(session.clone());
+    app.open_agent_panel(task_id);
+    assert!(app.agent_panel_view().unwrap().history.is_empty());
+    let run = repo
+        .begin_agent_run(task_id, "claude", session.as_str())
+        .unwrap();
+
+    app.finish_agent_run(&finished(
+        task_id,
+        &session,
+        run.id.unwrap(),
+        "Implemented.",
+    ));
+
+    let view = app.agent_panel_view().expect("the panel stays open");
+    assert_eq!(view.history.len(), 1);
+    assert_eq!(view.history[0].status, AgentRunStatus::Finished);
+    assert!(view.active.is_none(), "the session closed");
 }
 
 /// A permission request from `session` for `task_id`, and the receiver that

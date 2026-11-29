@@ -171,6 +171,11 @@ pub enum Action {
     ImplementTask {
         task_id: i64,
     },
+    /// Open the session panel of the selected task: live plan, tool calls,
+    /// streamed output and persisted history.
+    OpenAgentPanel {
+        task_id: i64,
+    },
     ExportVersionSummary {
         summary_id: i64,
     },

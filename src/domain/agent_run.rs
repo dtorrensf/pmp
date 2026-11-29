@@ -63,7 +63,7 @@ impl AgentRunStatus {
 }
 
 /// Persisted metadata of one run of an agent over a task.
-#[derive(Debug, Clone, PartialEq, Serialize, Deserialize, schemars::JsonSchema)]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, schemars::JsonSchema)]
 pub struct AgentRun {
     pub id: Option<i64>,
     pub task_id: i64,
