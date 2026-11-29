@@ -160,6 +160,113 @@ fn binary_mcp_arg_responds_to_initialize_then_exits_cleanly() {
 }
 
 #[test]
+fn binary_mcp_help_prints_the_access_flags() {
+    let data = tempfile::tempdir().unwrap();
+    let output = Command::new(env!("CARGO_BIN_EXE_pmp"))
+        .args(["mcp", "--help"])
+        .env("XDG_DATA_HOME", data.path())
+        .output()
+        .expect("pmp mcp --help should spawn");
+    let stdout = String::from_utf8_lossy(&output.stdout);
+    assert!(output.status.success(), "{stdout}");
+    assert!(stdout.contains("pmp mcp"), "{stdout}");
+    assert!(stdout.contains("--project <id>"), "{stdout}");
+    assert!(stdout.contains("--read-only"), "{stdout}");
+}
+
+#[test]
+fn binary_mcp_rejects_an_unknown_project_and_unknown_options() {
+    let data = tempfile::tempdir().unwrap();
+    let missing = Command::new(env!("CARGO_BIN_EXE_pmp"))
+        .args(["mcp", "--project", "999"])
+        .env("XDG_DATA_HOME", data.path())
+        .output()
+        .expect("pmp mcp should spawn");
+    assert_eq!(missing.status.code(), Some(2));
+    let stderr = String::from_utf8_lossy(&missing.stderr);
+    assert!(stderr.contains("project #999 not found"), "{stderr}");
+
+    let bogus = Command::new(env!("CARGO_BIN_EXE_pmp"))
+        .args(["mcp", "--bogus"])
+        .env("XDG_DATA_HOME", data.path())
+        .output()
+        .expect("pmp mcp should spawn");
+    assert_eq!(bogus.status.code(), Some(2));
+    let stderr = String::from_utf8_lossy(&bogus.stderr);
+    assert!(stderr.contains("unknown option '--bogus'"), "{stderr}");
+    assert!(stderr.contains("Usage:"), "{stderr}");
+}
+
+#[test]
+fn binary_mcp_read_only_hides_mutations_and_advertises_subscriptions() {
+    let temp_dir = tempfile::tempdir().unwrap();
+    let mut child = Command::new(env!("CARGO_BIN_EXE_pmp"))
+        .args(["mcp", "--read-only"])
+        .env("XDG_DATA_HOME", temp_dir.path())
+        .stdin(std::process::Stdio::piped())
+        .stdout(std::process::Stdio::piped())
+        .stderr(std::process::Stdio::piped())
+        .spawn()
+        .expect("pmp mcp should spawn");
+
+    let mut writer = child.stdin.take().expect("stdin should be piped");
+    let stdout = child.stdout.take().expect("stdout should be piped");
+    let requests = [
+        serde_json::json!({
+            "jsonrpc": "2.0",
+            "id": 1,
+            "method": "initialize",
+            "params": {
+                "protocolVersion": "2024-11-05",
+                "capabilities": {},
+                "clientInfo": { "name": "test", "version": "1.0" }
+            }
+        }),
+        serde_json::json!({
+            "jsonrpc": "2.0",
+            "method": "notifications/initialized"
+        }),
+        serde_json::json!({
+            "jsonrpc": "2.0",
+            "id": 2,
+            "method": "tools/list"
+        }),
+    ];
+    for request in requests {
+        let mut line = request.to_string();
+        line.push('\n');
+        std::io::Write::write_all(&mut writer, line.as_bytes()).unwrap();
+    }
+    drop(writer);
+
+    let mut reader = std::io::BufReader::new(stdout);
+    let mut line = String::new();
+    std::io::BufRead::read_line(&mut reader, &mut line).unwrap();
+    let init: serde_json::Value = serde_json::from_str(&line).unwrap();
+    let capabilities = &init["result"]["capabilities"];
+    assert_eq!(capabilities["resources"]["listChanged"], true);
+    assert_eq!(capabilities["resources"]["subscribe"], true);
+
+    line.clear();
+    std::io::BufRead::read_line(&mut reader, &mut line).unwrap();
+    let response: serde_json::Value = serde_json::from_str(&line).unwrap();
+    let tools = response["result"]["tools"]
+        .as_array()
+        .expect("tools/list should return an array");
+    assert!(tools.iter().any(|tool| tool["name"] == "list_tasks"));
+    assert!(!tools.iter().any(|tool| tool["name"] == "create_task"));
+    assert!(
+        !tools
+            .iter()
+            .any(|tool| tool["name"] == "update_task_status")
+    );
+    assert!(!tools.iter().any(|tool| tool["name"] == "create_project"));
+
+    let status = child.wait().expect("child should exit");
+    assert!(status.success(), "pmp mcp should exit cleanly");
+}
+
+#[test]
 fn binary_doctor_reports_the_environment() {
     let data = tempfile::tempdir().unwrap();
     let config = tempfile::tempdir().unwrap();

@@ -877,6 +877,16 @@ impl NoteRepository for StubRepository {
         Ok(note)
     }
 
+    fn get_task_note(&self, note_id: i64) -> Result<TaskNote, AppError> {
+        self.task_notes
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .iter()
+            .find(|note| note.id == Some(note_id))
+            .cloned()
+            .ok_or(AppError::NotFound)
+    }
+
     fn delete_task_note(&self, note_id: i64) -> Result<(), AppError> {
         let mut notes = self.task_notes.lock().unwrap_or_else(|e| e.into_inner());
         let pos = notes

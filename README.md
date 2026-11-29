@@ -362,6 +362,27 @@ pmp mcp
 
 The server will start and interact smoothly with your environment.
 
+A server can be restricted before it starts:
+
+```bash
+pmp mcp --project 3            # tools, resources and prompts only see project #3
+pmp mcp --read-only            # hide and reject every mutating tool
+pmp mcp --project 3 --read-only
+```
+
+`--project` narrows `list_projects` and every tool, resource and prompt to that
+project. Records from other projects are reported as `not_found`, exactly like
+missing ones, and `create_project` is not offered. `--read-only` removes the
+mutating tools from `tools/list` and rejects a direct call with the `read_only`
+error code, so the client can explain why nothing changed. `pmp mcp --help`
+prints the accepted flags.
+
+The server advertises `resources.listChanged` and `resources.subscribe`. After
+every successful project, version, task, note, dependency or summary change it
+sends `notifications/resources/list_changed`, plus
+`notifications/resources/updated` for the resource URIs the client subscribed
+to. This keeps a listening client in sync while it works through the tools.
+
 #### Shared database and locking
 
 The TUI, the MCP server and agents launched through ACP share one SQLite file
@@ -419,7 +440,9 @@ the code instead of matching message text:
 
 | Code | Retryable | Meaning |
 |---|---|---|
-| `not_found` | no | The record does not exist or is not visible. |
+| `not_found` | no | The record does not exist or is not visible to this server. |
+| `read_only` | no | The MCP server runs with `--read-only`; the tool was rejected. |
+| `project_scope` | no | A project-scoped server cannot create a new project. |
 | `validation` | no | Input rejected: blank name, oversized text, wrong relationship. |
 | `duplicate_name` | no | Another record already uses that name in the same scope. |
 | `dependency_blocked` | no | The task has incomplete dependencies; `blockers` lists their ids. |
@@ -434,7 +457,7 @@ the code instead of matching message text:
 
 ```bash
 pmp              # Start the interactive TUI
-pmp mcp          # Start the MCP server
+pmp mcp          # Start the MCP server (--project <id>, --read-only)
 pmp agents       # Configure and verify ACP agents (setup, test)
 pmp config       # Inspect or edit config.toml without starting the app
 pmp snapshot     # Export or import a portable JSON snapshot of the whole store

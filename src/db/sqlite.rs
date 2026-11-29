@@ -894,6 +894,19 @@ impl NoteRepository for SqliteRepository {
         })
     }
 
+    fn get_task_note(&self, note_id: i64) -> Result<TaskNote, AppError> {
+        let conn = self.conn.lock().unwrap_or_else(|e| e.into_inner());
+        conn.query_row(
+            "SELECT id, task_id, content, created_at FROM task_notes WHERE id = ?1",
+            [note_id],
+            task_note_from_row,
+        )
+        .map_err(|error| match error {
+            rusqlite::Error::QueryReturnedNoRows => AppError::NotFound,
+            other => AppError::from(other),
+        })
+    }
+
     fn delete_task_note(&self, note_id: i64) -> Result<(), AppError> {
         let rows = self.write(|conn| {
             conn.execute("DELETE FROM task_notes WHERE id = ?1", [note_id])

@@ -1,6 +1,7 @@
 // Copyright (C) 2026 Diego Torréns Farias
 // SPDX-License-Identifier: AGPL-3.0-or-later
 
+mod access;
 mod contract;
 mod dependencies;
 mod errors;
@@ -102,6 +103,28 @@ fn tool_error_info(result: &CallToolResult) -> serde_json::Value {
         .find_map(|content| content.as_text().map(|text| text.text.clone()))
         .expect("tool error should carry a structured block");
     serde_json::from_str(&raw).expect("structured block should be json")
+}
+
+/// Runs one tool through the real `ServerHandler::call_tool` entry point, so
+/// the access guard, read-only rejection and notifications are exercised.
+async fn call_tool(
+    server: PmpServer,
+    name: &str,
+    arguments: serde_json::Value,
+) -> Result<CallToolResult, ErrorData> {
+    let request = rmcp::model::CallToolRequestParams::new(name.to_string())
+        .with_arguments(arguments.as_object().cloned().unwrap_or_default());
+    let (client, server_stream) = tokio::io::duplex(4096);
+    let running =
+        rmcp::service::serve_directly::<rmcp::RoleServer, _, _, _, _>(server, server_stream, None);
+    let context = rmcp::service::RequestContext::new(
+        rmcp::model::NumberOrString::Number(1),
+        running.peer().clone(),
+    );
+    let result = rmcp::ServerHandler::call_tool(running.service(), request, context).await;
+    drop(client);
+    drop(running);
+    result
 }
 
 fn tool_text(result: CallToolResult) -> String {
@@ -303,6 +326,10 @@ impl NoteRepository for FailingRepository {
     }
 
     fn add_task_note(&self, _: i64, _: &str) -> Result<TaskNote, AppError> {
+        unimplemented!()
+    }
+
+    fn get_task_note(&self, _: i64) -> Result<TaskNote, AppError> {
         unimplemented!()
     }
 

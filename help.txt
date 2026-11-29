@@ -7,7 +7,7 @@ Options:
   -v, --version    Print version information
 
 Commands:
-  mcp              Start the MCP server
+  mcp              Start the MCP server (--project <id>, --read-only)
   agents           Configure and verify ACP agents
   config           Inspect or edit config.toml without starting the app
   snapshot         Export or import a portable JSON snapshot of the whole store

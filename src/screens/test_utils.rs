@@ -362,6 +362,9 @@ impl crate::db::repository::NoteRepository for FaultyRepository {
     fn add_task_note(&self, _: i64, _: &str) -> Result<TaskNote, AppError> {
         unexpected!("add_task_note")
     }
+    fn get_task_note(&self, _: i64) -> Result<TaskNote, AppError> {
+        unexpected!("get_task_note")
+    }
     fn delete_task_note(&self, _: i64) -> Result<(), AppError> {
         unexpected!("delete_task_note")
     }

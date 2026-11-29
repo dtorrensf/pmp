@@ -203,6 +203,27 @@ fn list_task_notes_orders_newest_first() {
 }
 
 #[test]
+fn get_task_note_returns_the_stored_note() {
+    for_each_repo(|name, repo| {
+        let task_id = create_task(repo);
+        let note = repo.add_task_note(task_id, "stored note").unwrap();
+        let found = repo.get_task_note(note.id.unwrap()).unwrap();
+        assert_eq!(found, note, "{name}");
+    });
+}
+
+#[test]
+fn get_task_note_unknown_id_returns_not_found() {
+    for_each_repo(|name, repo| {
+        let result = repo.get_task_note(999);
+        assert!(
+            matches!(result, Err(AppError::NotFound)),
+            "{name}: expected NotFound for unknown note id, got {result:?}"
+        );
+    });
+}
+
+#[test]
 fn delete_task_note_unknown_id_returns_not_found() {
     for_each_repo(|name, repo| {
         let result = repo.delete_task_note(999);

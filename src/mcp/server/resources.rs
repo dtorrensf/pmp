@@ -64,8 +64,13 @@ impl PmpServer {
 
         match uri {
             PROJECTS_URI => {
-                read_json_resource(repo, self.timeout, uri, |repo| {
-                    application::projects::list(repo.as_ref())
+                let scope = self.project_id;
+                read_json_resource(repo, self.timeout, uri, move |repo| {
+                    let projects = application::projects::list(repo.as_ref())?;
+                    Ok(projects
+                        .into_iter()
+                        .filter(|project| scope.is_none_or(|scope| project.id == Some(scope)))
+                        .collect::<Vec<_>>())
                 })
                 .await
             }
@@ -75,6 +80,7 @@ impl PmpServer {
                     let id = prefix
                         .parse::<i64>()
                         .map_err(|_| ErrorData::invalid_params("invalid version id", None))?;
+                    self.ensure_resource_version(id).await?;
                     read_json_resource(repo, self.timeout, uri, move |repo| {
                         application::summaries::list(repo.as_ref(), id)
                     })
@@ -85,6 +91,7 @@ impl PmpServer {
                         .ok_or_else(|| ErrorData::invalid_params("unsupported resource uri", None))?
                         .parse::<i64>()
                         .map_err(|_| ErrorData::invalid_params("invalid version id", None))?;
+                    self.ensure_resource_version(id).await?;
                     read_json_resource(repo, self.timeout, uri, move |repo| {
                         application::tasks::list_by_version(repo.as_ref(), id)
                     })
@@ -95,6 +102,7 @@ impl PmpServer {
                 let id = uri[SUMMARIES_PREFIX.len()..]
                     .parse::<i64>()
                     .map_err(|_| ErrorData::invalid_params("invalid summary id", None))?;
+                self.ensure_resource_summary(id).await?;
                 read_json_resource(repo, self.timeout, uri, move |repo| {
                     application::summaries::get(repo.as_ref(), id)
                 })
@@ -106,6 +114,7 @@ impl PmpServer {
                     let id = prefix
                         .parse::<i64>()
                         .map_err(|_| ErrorData::invalid_params("invalid project id", None))?;
+                    self.ensure_resource_project(id)?;
                     read_json_resource(repo, self.timeout, uri, move |repo| {
                         application::versions::list(repo.as_ref(), id)
                     })
@@ -114,6 +123,7 @@ impl PmpServer {
                     let id = prefix
                         .parse::<i64>()
                         .map_err(|_| ErrorData::invalid_params("invalid project id", None))?;
+                    self.ensure_resource_project(id)?;
                     read_json_resource(repo, self.timeout, uri, move |repo| {
                         application::tasks::list_by_project(repo.as_ref(), id)
                     })
@@ -122,6 +132,7 @@ impl PmpServer {
                     let id = tail
                         .parse::<i64>()
                         .map_err(|_| ErrorData::invalid_params("invalid project id", None))?;
+                    self.ensure_resource_project(id)?;
                     read_json_resource(repo, self.timeout, uri, move |repo| {
                         application::projects::get(repo.as_ref(), id)
                     })
@@ -130,5 +141,98 @@ impl PmpServer {
             }
             _ => Err(ErrorData::invalid_params("unsupported resource uri", None)),
         }
+    }
+
+    fn ensure_resource_project(&self, project_id: i64) -> Result<(), ErrorData> {
+        if self.project_id.is_some_and(|scope| scope != project_id) {
+            return Err(resource_not_found());
+        }
+        Ok(())
+    }
+
+    async fn ensure_resource_version(&self, version_id: i64) -> Result<(), ErrorData> {
+        let Some(scope) = self.project_id else {
+            return Ok(());
+        };
+        let project_id = self
+            .project_of_version(version_id)
+            .await
+            .map_err(hide_missing_resource)?;
+        if scope != project_id {
+            return Err(resource_not_found());
+        }
+        Ok(())
+    }
+
+    async fn ensure_resource_summary(&self, summary_id: i64) -> Result<(), ErrorData> {
+        let Some(scope) = self.project_id else {
+            return Ok(());
+        };
+        let (project_id, _) = self
+            .project_of_summary(summary_id)
+            .await
+            .map_err(hide_missing_resource)?;
+        if scope != project_id {
+            return Err(resource_not_found());
+        }
+        Ok(())
+    }
+
+    /// Validates a subscription before storing it: the URI must follow one of
+    /// the templates and, in a scoped server, belong to the scoped project.
+    pub(super) async fn ensure_subscribable(&self, uri: &str) -> Result<(), ErrorData> {
+        match parse_target(uri) {
+            Some(ResourceTarget::Projects) => Ok(()),
+            Some(ResourceTarget::Project(id)) => self.ensure_resource_project(id),
+            Some(ResourceTarget::Version(id)) => self.ensure_resource_version(id).await,
+            Some(ResourceTarget::Summary(id)) => self.ensure_resource_summary(id).await,
+            None => Err(ErrorData::invalid_params("unsupported resource uri", None)),
+        }
+    }
+}
+
+enum ResourceTarget {
+    Projects,
+    Project(i64),
+    Version(i64),
+    Summary(i64),
+}
+
+fn parse_target(uri: &str) -> Option<ResourceTarget> {
+    if uri == PROJECTS_URI {
+        return Some(ResourceTarget::Projects);
+    }
+    if let Some(tail) = uri.strip_prefix(VERSIONS_PREFIX) {
+        let id = tail
+            .strip_suffix("/tasks")
+            .or_else(|| tail.strip_suffix("/summaries"))?;
+        return id.parse().ok().map(ResourceTarget::Version);
+    }
+    if let Some(tail) = uri.strip_prefix(SUMMARIES_PREFIX) {
+        return tail.parse().ok().map(ResourceTarget::Summary);
+    }
+    if let Some(tail) = uri.strip_prefix(PROJECTS_PREFIX) {
+        let id = tail
+            .strip_suffix("/tasks")
+            .or_else(|| tail.strip_suffix("/versions"))
+            .unwrap_or(tail);
+        return id.parse().ok().map(ResourceTarget::Project);
+    }
+    None
+}
+
+fn resource_not_found() -> ErrorData {
+    ErrorData::new(
+        rmcp::model::ErrorCode::RESOURCE_NOT_FOUND,
+        RESOURCE_NOT_FOUND_MESSAGE,
+        Some(serde_json::json!({ "code": "not_found" })),
+    )
+}
+
+fn hide_missing_resource(error: ErrorData) -> ErrorData {
+    if error.code == rmcp::model::ErrorCode::RESOURCE_NOT_FOUND {
+        resource_not_found()
+    } else {
+        error
     }
 }

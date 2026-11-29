@@ -24,7 +24,7 @@ async fn main() -> anyhow::Result<()> {
         Some("mcp") => {
             let paths = Paths::discover()?;
             pmp::logging::init(&config.logging, &paths.logs_dir);
-            pmp::mcp::serve(open_repo(&config, &paths)?, config.mcp.timeout).await?
+            pmp::mcp::serve(&args[2..], open_repo(&config, &paths)?, config.mcp.timeout).await?
         }
         Some(arg) => {
             eprintln!("error: unknown argument '{}'\n\n{}", arg, HELP);

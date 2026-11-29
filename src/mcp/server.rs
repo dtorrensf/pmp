@@ -1,22 +1,26 @@
 // Copyright (C) 2026 Diego Torréns Farias
 // SPDX-License-Identifier: AGPL-3.0-or-later
-use std::sync::Arc;
+use std::collections::HashSet;
+use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
 use anyhow::Result;
 use rmcp::ErrorData;
 use rmcp::handler::server::ServerHandler;
 use rmcp::handler::server::router::tool::ToolRouter;
+use rmcp::handler::server::tool::ToolCallContext;
 use rmcp::model::{
-    ListResourceTemplatesResult, ListResourcesResult, ReadResourceRequestParams,
-    ReadResourceResult, ServerCapabilities, ServerInfo,
+    CallToolRequestParams, CallToolResult, ListResourceTemplatesResult, ListResourcesResult,
+    ReadResourceRequestParams, ReadResourceResult, ResourceUpdatedNotificationParam,
+    ServerCapabilities, ServerInfo, SubscribeRequestParams, UnsubscribeRequestParams,
 };
-use rmcp::service::{RequestContext, RoleServer};
+use rmcp::service::{Peer, RequestContext, RoleServer};
 use rmcp::{prompt_handler, tool_handler};
 
 use crate::config::DEFAULT_MCP_TIMEOUT;
 use crate::db::repository::Repository;
 
+mod access;
 mod common;
 mod dependencies;
 mod notes;
@@ -36,9 +40,17 @@ use common::*;
 pub use params::*;
 
 pub struct PmpServer {
-    repo: Arc<dyn Repository>,
+    pub(super) repo: Arc<dyn Repository>,
     /// Upper bound for one repository operation, from the unified config.
-    timeout: Duration,
+    pub(super) timeout: Duration,
+    /// Every tool, with the disabled set applied from the access policy.
+    pub(super) tool_router: ToolRouter<Self>,
+    /// When set, tools and resources only see this project.
+    pub(super) project_id: Option<i64>,
+    /// When set, mutating tools are hidden and rejected.
+    pub(super) read_only: bool,
+    /// Resource URIs the client subscribed to during this session.
+    subscriptions: Mutex<HashSet<String>>,
 }
 
 impl PmpServer {
@@ -46,6 +58,10 @@ impl PmpServer {
         Self {
             repo,
             timeout: DEFAULT_MCP_TIMEOUT,
+            tool_router: Self::tool_router(),
+            project_id: None,
+            read_only: false,
+            subscriptions: Mutex::new(HashSet::new()),
         }
     }
 
@@ -70,10 +86,35 @@ impl PmpServer {
             + Self::tool_router_runs()
             + Self::tool_router_summaries()
     }
+
+    fn is_subscribed(&self, uri: &str) -> bool {
+        self.subscriptions
+            .lock()
+            .unwrap_or_else(|error| error.into_inner())
+            .contains(uri)
+    }
+
+    /// Tells the client that stored resources changed, then pushes the new
+    /// content of the URIs it subscribed to.
+    async fn notify_change(&self, peer: &Peer<RoleServer>, uris: Vec<String>) {
+        if let Err(error) = peer.notify_resource_list_changed().await {
+            tracing::warn!(%error, "failed to send resources/list_changed");
+        }
+        for uri in uris {
+            if !self.is_subscribed(&uri) {
+                continue;
+            }
+            let notification = ResourceUpdatedNotificationParam::new(uri.clone());
+            if let Err(error) = peer.notify_resource_updated(notification).await {
+                tracing::warn!(%error, %uri, "failed to send resources/updated");
+                break;
+            }
+        }
+    }
 }
 
 #[prompt_handler]
-#[tool_handler]
+#[tool_handler(router = self.tool_router)]
 impl ServerHandler for PmpServer {
     async fn list_resources(
         &self,
@@ -101,18 +142,72 @@ impl ServerHandler for PmpServer {
         self.read_resource(&request.uri).await
     }
 
+    async fn subscribe(
+        &self,
+        request: SubscribeRequestParams,
+        _context: RequestContext<RoleServer>,
+    ) -> Result<(), ErrorData> {
+        self.ensure_subscribable(&request.uri).await?;
+        self.subscriptions
+            .lock()
+            .unwrap_or_else(|error| error.into_inner())
+            .insert(request.uri);
+        Ok(())
+    }
+
+    async fn unsubscribe(
+        &self,
+        request: UnsubscribeRequestParams,
+        _context: RequestContext<RoleServer>,
+    ) -> Result<(), ErrorData> {
+        self.subscriptions
+            .lock()
+            .unwrap_or_else(|error| error.into_inner())
+            .remove(&request.uri);
+        Ok(())
+    }
+
+    async fn call_tool(
+        &self,
+        request: CallToolRequestParams,
+        context: RequestContext<RoleServer>,
+    ) -> Result<CallToolResult, ErrorData> {
+        let tool = request.name.to_string();
+        if self.read_only && access::is_mutating(&tool) {
+            return Self::read_only_error(&tool);
+        }
+
+        let arguments = request.arguments.clone();
+        let ids = self.guard_scope(&tool, arguments.as_ref()).await?;
+        let peer = context.peer.clone();
+        let result = self
+            .tool_router
+            .call(ToolCallContext::new(self, request, context))
+            .await;
+
+        if let Ok(result) = &result
+            && result.is_error != Some(true)
+            && access::changes_data(&tool)
+        {
+            self.notify_change(&peer, self.change_uris(&ids, arguments.as_ref()))
+                .await;
+        }
+        result
+    }
+
     fn get_info(&self) -> ServerInfo {
         let mut capabilities = ServerCapabilities::builder()
             .enable_resources()
             .enable_tools()
             .enable_prompts()
+            .enable_resources_list_changed()
+            .enable_resources_subscribe()
             .build();
-        capabilities.resources.as_mut().unwrap().list_changed = Some(false);
         capabilities.tools.as_mut().unwrap().list_changed = Some(false);
         capabilities.prompts.as_mut().unwrap().list_changed = Some(false);
-        ServerInfo::new(capabilities)
-            .with_instructions(
-                "Personal project manager for the user's projects, tasks and productivity.\n\n\
+
+        let mut instructions = String::from(
+            "Personal project manager for the user's projects, tasks and productivity.\n\n\
 Expected workflow for keeping task state in sync with real work:\n\
 1. Find the task with list_tasks (filter by version_id, status or priority).\n\
 2. Check blockers with get_task_dependencies; a task with incomplete dependencies cannot be marked done.\n\
@@ -120,12 +215,51 @@ Expected workflow for keeping task state in sync with real work:\n\
 4. Record progress, decisions and context as you go with add_task_note.\n\
 5. When the work is finished, call update_task_status with done.\n\n\
 Only change status for tasks you are actually working on. Use create_task only when the user asks for a new task.",
-            )
+        );
+        if let Some(project_id) = self.project_id {
+            instructions.push_str(&format!(
+                "\n\nThis server is restricted to project #{project_id}: every other \
+                 project, version, task, note and summary is out of scope."
+            ));
+        }
+        if self.read_only {
+            instructions.push_str(
+                "\n\nThis server is read-only: mutating tools are hidden and rejected. \
+                 Use the read tools to inspect the project.",
+            );
+        }
+
+        ServerInfo::new(capabilities).with_instructions(instructions)
     }
 }
 
-pub async fn serve(repo: Arc<dyn Repository>, timeout: Duration) -> Result<()> {
-    let server = PmpServer::new(repo).with_timeout(timeout);
+pub async fn serve(args: &[String], repo: Arc<dyn Repository>, timeout: Duration) -> Result<()> {
+    let options = match crate::mcp::cli::parse_args(args) {
+        Ok(crate::mcp::cli::Command::Help) => {
+            println!("{}", crate::mcp::cli::HELP);
+            return Ok(());
+        }
+        Ok(crate::mcp::cli::Command::Serve(options)) => options,
+        Err(error) => {
+            eprintln!("error: {error}\n\n{}", crate::mcp::cli::HELP);
+            std::process::exit(2);
+        }
+    };
+
+    if let Some(project_id) = options.project_id {
+        match repo.get_project(project_id) {
+            Ok(_) => {}
+            Err(crate::domain::error::AppError::NotFound) => {
+                eprintln!("error: project #{project_id} not found");
+                std::process::exit(2);
+            }
+            Err(error) => return Err(anyhow::anyhow!("{error}")),
+        }
+    }
+
+    let server = PmpServer::new(repo)
+        .with_timeout(timeout)
+        .with_options(options);
     let service = rmcp::service::serve_server(server, rmcp::transport::io::stdio()).await?;
     eprintln!("[pmp] MCP server listening on stdio");
     service.waiting().await?;

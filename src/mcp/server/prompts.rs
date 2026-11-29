@@ -40,6 +40,7 @@ impl PmpServer {
         Parameters(params): Parameters<TaskPromptParams>,
     ) -> Result<Vec<PromptMessage>, ErrorData> {
         let task_id = parse_id(&params.task_id, "task_id")?;
+        self.ensure_prompt_task(task_id).await?;
         let detail = execute_repository(self.repo.clone(), self.timeout, move |repo| {
             application::records::task_detail(repo.as_ref(), task_id)
         })
@@ -65,6 +66,7 @@ impl PmpServer {
         Parameters(params): Parameters<VersionPromptParams>,
     ) -> Result<Vec<PromptMessage>, ErrorData> {
         let version_id = parse_id(&params.version_id, "version_id")?;
+        self.ensure_prompt_version(version_id).await?;
         Ok(vec![PromptMessage::new_text(
             Role::User,
             application::prompts::plan_version(version_id),
@@ -80,6 +82,7 @@ impl PmpServer {
         Parameters(params): Parameters<VersionPromptParams>,
     ) -> Result<Vec<PromptMessage>, ErrorData> {
         let version_id = parse_id(&params.version_id, "version_id")?;
+        self.ensure_prompt_version(version_id).await?;
         Ok(vec![PromptMessage::new_text(
             Role::User,
             application::prompts::review_version(version_id),
@@ -95,10 +98,53 @@ impl PmpServer {
         Parameters(params): Parameters<VersionPromptParams>,
     ) -> Result<Vec<PromptMessage>, ErrorData> {
         let version_id = parse_id(&params.version_id, "version_id")?;
+        self.ensure_prompt_version(version_id).await?;
         Ok(vec![PromptMessage::new_text(
             Role::User,
             application::prompts::release_notes(version_id),
         )])
+    }
+}
+
+impl PmpServer {
+    async fn ensure_prompt_task(&self, task_id: i64) -> Result<(), ErrorData> {
+        let Some(scope) = self.project_id else {
+            return Ok(());
+        };
+        let (project_id, _) = self
+            .project_of_task(task_id)
+            .await
+            .map_err(|error| hide_prompt_not_found(error, "task"))?;
+        if project_id != scope {
+            return Err(prompt_not_found("task"));
+        }
+        Ok(())
+    }
+
+    async fn ensure_prompt_version(&self, version_id: i64) -> Result<(), ErrorData> {
+        let Some(scope) = self.project_id else {
+            return Ok(());
+        };
+        let project_id = self
+            .project_of_version(version_id)
+            .await
+            .map_err(|error| hide_prompt_not_found(error, "version"))?;
+        if project_id != scope {
+            return Err(prompt_not_found("version"));
+        }
+        Ok(())
+    }
+}
+
+fn prompt_not_found(resource: &str) -> ErrorData {
+    ErrorData::invalid_params(format!("{resource} not found"), None)
+}
+
+fn hide_prompt_not_found(error: ErrorData, resource: &str) -> ErrorData {
+    if error.code == rmcp::model::ErrorCode::RESOURCE_NOT_FOUND {
+        prompt_not_found(resource)
+    } else {
+        error
     }
 }
 

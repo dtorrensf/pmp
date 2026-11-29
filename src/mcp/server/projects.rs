@@ -29,10 +29,16 @@ impl PmpServer {
         output_schema = output_schema::<Items<Project>>()
     )]
     pub(super) async fn list_projects(&self) -> Result<CallToolResult, ErrorData> {
-        run_tool(self.repo.clone(), self.timeout, PROJECT_NOT_FOUND, |repo| {
-            application::projects::list(repo.as_ref())
+        let scope = self.project_id;
+        let result = execute_repository(self.repo.clone(), self.timeout, move |repo| {
+            let projects = application::projects::list(repo.as_ref())?;
+            Ok(projects
+                .into_iter()
+                .filter(|project| scope.is_none_or(|scope| project.id == Some(scope)))
+                .collect::<Vec<_>>())
         })
-        .await
+        .await?;
+        tool_result(result, PROJECT_NOT_FOUND)
     }
 
     #[tool(

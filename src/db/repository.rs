@@ -224,6 +224,9 @@ pub trait NoteRepository {
 
     fn add_task_note(&self, task_id: i64, content: &str) -> Result<TaskNote, AppError>;
 
+    /// One note by id. Used to resolve its task before scoped operations.
+    fn get_task_note(&self, note_id: i64) -> Result<TaskNote, AppError>;
+
     fn delete_task_note(&self, note_id: i64) -> Result<(), AppError>;
 }
 

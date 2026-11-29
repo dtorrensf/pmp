@@ -30,6 +30,62 @@ async fn call_tool_dispatches_list_tasks_with_json_params() {
 }
 
 #[tokio::test]
+async fn subscribed_resource_gets_an_updated_notification_after_a_mutation() {
+    use rmcp::ServerHandler;
+    use rmcp::model::SubscribeRequestParams;
+
+    let (server, repo, pid) = seeded_server();
+    let version_id = repo.default_version_id(pid).unwrap();
+    let task = repo
+        .create_task(
+            pid,
+            version_id,
+            "Notify me",
+            "",
+            Status::Todo,
+            Priority::Low,
+        )
+        .unwrap();
+    let uri = format!("pmp://projects/{pid}/tasks");
+
+    let (client, server_stream) = tokio::io::duplex(4096);
+    let running =
+        rmcp::service::serve_directly::<rmcp::RoleServer, _, _, _, _>(server, server_stream, None);
+    let context = rmcp::service::RequestContext::new(
+        rmcp::model::NumberOrString::Number(1),
+        running.peer().clone(),
+    );
+    ServerHandler::subscribe(
+        running.service(),
+        SubscribeRequestParams::new(uri.clone()),
+        context.clone(),
+    )
+    .await
+    .unwrap();
+
+    let request = rmcp::model::CallToolRequestParams::new("update_task_status").with_arguments(
+        serde_json::json!({ "task_id": task.id.unwrap(), "status": "done" })
+            .as_object()
+            .cloned()
+            .unwrap(),
+    );
+    let result = ServerHandler::call_tool(running.service(), request, context)
+        .await
+        .unwrap();
+    assert_ne!(result.is_error, Some(true));
+
+    let mut reader = tokio::io::BufReader::new(client);
+    let listed = read_json_line(&mut reader).await;
+    assert_eq!(listed["method"], "notifications/resources/list_changed");
+    let updated = read_json_line(&mut reader).await;
+    assert_eq!(updated["method"], "notifications/resources/updated");
+    assert_eq!(updated["params"]["uri"], uri);
+
+    drop(reader);
+    drop(running);
+}
+
+#[tokio::test]
 async fn mcp_server_e2e_lifecycle_and_list_tasks() {
     let repo = Arc::new(StubRepository::default());
     let project = repo.create_project("Alpha", "", None).unwrap();
@@ -84,7 +140,8 @@ async fn mcp_server_e2e_lifecycle_and_list_tasks() {
     assert!(capabilities["resources"].is_object());
     assert!(capabilities["prompts"].is_object());
     assert_eq!(capabilities["tools"]["listChanged"], false);
-    assert_eq!(capabilities["resources"]["listChanged"], false);
+    assert_eq!(capabilities["resources"]["listChanged"], true);
+    assert_eq!(capabilities["resources"]["subscribe"], true);
     assert_eq!(capabilities["prompts"]["listChanged"], false);
 
     let initialized = serde_json::json!({
@@ -191,7 +248,21 @@ async fn mcp_server_e2e_lifecycle_and_list_tasks() {
         }
     });
     write_json_line(&mut writer, &create_request).await;
-    let create_response = read_json_line(&mut reader).await;
+    let mut create_notifications = Vec::new();
+    let create_response = loop {
+        let line = read_json_line(&mut reader).await;
+        if let Some(method) = line["method"].as_str() {
+            create_notifications.push(method.to_string());
+            continue;
+        }
+        break line;
+    };
+    assert!(
+        create_notifications
+            .iter()
+            .any(|method| method == "notifications/resources/list_changed"),
+        "a successful mutation notifies the client: {create_notifications:?}"
+    );
     let created_text = create_response["result"]["content"][0]["text"]
         .as_str()
         .expect("tool result should have text content");

@@ -177,6 +177,53 @@ fn every_tool_has_annotations_and_an_output_schema() {
 }
 
 #[test]
+fn read_only_mode_hides_exactly_the_mutating_tools() {
+    let mut annotated: Vec<String> = PmpServer::tool_router()
+        .list_all()
+        .into_iter()
+        .filter(|tool| {
+            tool.annotations
+                .as_ref()
+                .and_then(|annotations| annotations.read_only_hint)
+                == Some(false)
+        })
+        .map(|tool| tool.name.to_string())
+        .collect();
+    annotated.sort();
+    let mut expected: Vec<String> = super::super::access::MUTATING_TOOLS
+        .iter()
+        .map(|name| name.to_string())
+        .collect();
+    expected.sort();
+    assert_eq!(annotated, expected);
+}
+
+#[test]
+fn every_scoped_tool_names_an_id_the_guard_checks() {
+    const SCOPE_ARGS: &[&str] = &[
+        "project_id",
+        "version_id",
+        "task_id",
+        "note_id",
+        "summary_id",
+        "depends_on_id",
+    ];
+    for tool in PmpServer::tool_router().list_all() {
+        let name = tool.name.as_ref();
+        if matches!(name, "list_projects" | "create_project") {
+            continue;
+        }
+        let properties = tool.input_schema.get("properties");
+        assert!(
+            SCOPE_ARGS.iter().any(|argument| properties
+                .and_then(|properties| properties.get(argument))
+                .is_some()),
+            "{name} has no id the project-scope guard can check"
+        );
+    }
+}
+
+#[test]
 fn prompt_definitions_match_snapshot() {
     let mut prompts = PmpServer::prompt_router().list_all();
     prompts.sort_by(|a, b| a.name.cmp(&b.name));
