@@ -1,5 +1,6 @@
 // Copyright (C) 2026 Diego Torréns Farias
 // SPDX-License-Identifier: AGPL-3.0-or-later
+use std::collections::HashSet;
 use std::sync::Mutex;
 
 use crate::db::repository::{
@@ -12,6 +13,7 @@ use crate::domain::error::AppError;
 use crate::domain::project::Project;
 use crate::domain::snapshot::{DataSnapshot, SnapshotCounts};
 use crate::domain::task::{Priority, Status, Task, TaskDependency, TaskNote};
+use crate::domain::task_batch::{self, PlannedDependency, TaskBatchItem};
 use crate::domain::timestamp::now_utc;
 use crate::domain::validation;
 use crate::domain::version::{self, Version, VersionStatus};
@@ -597,6 +599,70 @@ impl TaskRepository for StubRepository {
             .unwrap_or_else(|e| e.into_inner())
             .push(task.clone());
         Ok(task)
+    }
+
+    fn create_tasks_batch(
+        &self,
+        project_id: i64,
+        version_id: i64,
+        items: &[TaskBatchItem],
+    ) -> Result<Vec<Task>, AppError> {
+        // Every store the batch reads or writes stays locked from the checks to
+        // the last insert, so no other call can interleave. Ids are allocated
+        // only after the plan is valid, so a rejected batch burns none.
+        let versions = self.versions.lock().unwrap_or_else(|e| e.into_inner());
+        let mut tasks = self.tasks.lock().unwrap_or_else(|e| e.into_inner());
+        let mut dependencies = self.dependencies.lock().unwrap_or_else(|e| e.into_inner());
+        let mut counters = self.next_ids.lock().unwrap_or_else(|e| e.into_inner());
+
+        let belongs = versions
+            .iter()
+            .any(|v| v.id == Some(version_id) && v.project_id == project_id);
+        if !belongs {
+            return Err(AppError::Validation(
+                "version does not belong to the project".to_string(),
+            ));
+        }
+        let version_task_ids: HashSet<i64> = tasks
+            .iter()
+            .filter(|t| t.version_id == version_id)
+            .filter_map(|t| t.id)
+            .collect();
+        let planned = task_batch::plan(items, &version_task_ids)?;
+
+        let now = now_utc();
+        let ids: Vec<i64> = planned
+            .iter()
+            .map(|_| counters.next(IdKind::Task))
+            .collect();
+        let mut created = Vec::with_capacity(planned.len());
+        for (task, &id) in planned.iter().zip(&ids) {
+            created.push(Task {
+                id: Some(id),
+                project_id,
+                version_id,
+                name: task.name.clone(),
+                description: task.description.clone(),
+                status: Status::Todo,
+                priority: task.priority,
+                created_at: now.clone(),
+                completed_at: None,
+            });
+        }
+        for (task, &task_id) in planned.iter().zip(&ids) {
+            for dependency in &task.depends_on {
+                let depends_on_id = match *dependency {
+                    PlannedDependency::Batch(position) => ids[position],
+                    PlannedDependency::Existing(id) => id,
+                };
+                dependencies.push(TaskDependency {
+                    task_id,
+                    depends_on_id,
+                });
+            }
+        }
+        tasks.extend(created.iter().cloned());
+        Ok(created)
     }
 
     fn get_task(&self, id: i64) -> Result<Task, AppError> {

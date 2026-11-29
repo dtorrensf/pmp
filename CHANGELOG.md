@@ -25,6 +25,7 @@
 
 ### Features
 
+* Add the `create_tasks_batch` MCP tool: plan a whole version (new tasks with keys and dependencies on each other or on existing tasks of the version) in one atomic transaction. Any invalid element, including a dependency cycle, rolls back the whole batch and the error reports its `index` and code.
 * Add version compaction: freeze a released version into a summary snapshot, review it from the TUI and export it as Markdown with Mermaid charts.
 * Add a semantic visual theme: a single source of truth for colors with `NO_COLOR` and `PMP_THEME` support.
 * Add shared visual primitives (glyph set, badges, progress bars and empty states) with an ASCII fallback via `PMP_ASCII`.

@@ -6,6 +6,7 @@ pub mod policy;
 pub mod project;
 pub mod snapshot;
 pub mod task;
+pub mod task_batch;
 pub mod task_description;
 pub mod timestamp;
 pub mod validation;

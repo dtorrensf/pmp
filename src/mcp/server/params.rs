@@ -4,6 +4,7 @@
 use serde::Deserialize;
 
 use crate::domain::task::{Priority, Status};
+use crate::domain::task_batch::BatchDependency;
 use crate::domain::version::VersionStatus;
 
 /// Priority as accepted by MCP tools. Serialized as a plain string enum
@@ -169,6 +170,34 @@ pub struct ListTaskNotesParams {
 #[derive(Deserialize, schemars::JsonSchema)]
 pub struct ListAgentRunsParams {
     pub task_id: i64,
+}
+
+/// One task of a `create_tasks_batch` call.
+#[derive(Deserialize, schemars::JsonSchema)]
+pub struct BatchTaskParams {
+    /// Your temporary name for the task. Unique within the call; other tasks of
+    /// the call refer to it in `depends_on`.
+    pub key: String,
+    pub name: String,
+    pub context: String,
+    pub requirements: String,
+    pub benefits: String,
+    /// Task priority: `Low`, `Medium` or `High`. Defaults to `Medium`.
+    #[serde(default)]
+    pub priority: PriorityParam,
+    /// Dependencies. A string is the key of another task of this call; a number
+    /// is the id of an existing task of the same version.
+    #[serde(default)]
+    pub depends_on: Vec<BatchDependency>,
+}
+
+#[derive(Deserialize, schemars::JsonSchema)]
+pub struct CreateTasksBatchParams {
+    pub project_id: i64,
+    /// Version every task is added to; must belong to `project_id`.
+    pub version_id: i64,
+    /// New tasks, at most 500. Either all of them are created or none is.
+    pub tasks: Vec<BatchTaskParams>,
 }
 
 #[derive(Deserialize, schemars::JsonSchema)]

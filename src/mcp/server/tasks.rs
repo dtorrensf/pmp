@@ -12,10 +12,11 @@ use crate::application::records::{Deleted, TaskDetail};
 use crate::application::tasks::TaskPage;
 use crate::db::repository::TaskFilter;
 use crate::domain::task::{Priority, Status, Task};
+use crate::domain::task_batch::TaskBatchItem;
 use crate::domain::task_description::compose_description;
 use crate::domain::validation::validate_text;
 use application::pagination::clamp_limit;
-use application::tasks::{NewTask, TaskEdit};
+use application::tasks::{CreatedTasks, NewTask, TaskEdit};
 
 use super::*;
 
@@ -265,6 +266,43 @@ impl PmpServer {
             },
         )
         .await
+    }
+
+    #[tool(
+        name = "create_tasks_batch",
+        description = "Create a whole plan of new tasks in one version in a single atomic call. Prefer it over repeated create_task and add_task_dependency calls when planning a release. Each task has a key (your temporary name, unique within the call), name, context, requirements, benefits and an optional priority (Low, Medium, High). depends_on lists dependencies: a string is the key of another task in this call (forward references are fine), a number is the id of an existing task of the same version. All tasks start as todo. Either everything is created or nothing is: on failure the error includes index (the 0-based position of the offending task in the tasks array) and code (for example validation or dependency_cycle), and no task is stored. Returns the created tasks with their keys.",
+        annotations(
+            read_only_hint = false,
+            destructive_hint = false,
+            idempotent_hint = false,
+            open_world_hint = false
+        ),
+        output_schema = output_schema::<CreatedTasks>()
+    )]
+    pub(super) async fn create_tasks_batch(
+        &self,
+        Parameters(params): Parameters<CreateTasksBatchParams>,
+    ) -> Result<CallToolResult, ErrorData> {
+        let project_id = params.project_id;
+        let version_id = params.version_id;
+        let items: Vec<TaskBatchItem> = params
+            .tasks
+            .into_iter()
+            .map(|task| TaskBatchItem {
+                key: task.key,
+                name: task.name,
+                context: task.context,
+                requirements: task.requirements,
+                benefits: task.benefits,
+                priority: task.priority.into(),
+                depends_on: task.depends_on,
+            })
+            .collect();
+        let result = execute_repository(self.repo.clone(), self.timeout, move |repo| {
+            application::tasks::create_batch(repo.as_ref(), project_id, version_id, &items)
+        })
+        .await?;
+        tool_result(result, PROJECT_NOT_FOUND)
     }
 
     #[tool(

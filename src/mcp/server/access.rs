@@ -31,6 +31,7 @@ pub(super) const MUTATING_TOOLS: &[&str] = &[
     "update_version",
     "delete_version",
     "create_task",
+    "create_tasks_batch",
     "update_task",
     "update_task_status",
     "update_task_priority",

@@ -8,6 +8,7 @@ use crate::domain::policy::{CompactService, CompactionQueries, VersionPolicy, Ve
 use crate::domain::project::Project;
 use crate::domain::snapshot::{DataSnapshot, SnapshotCounts};
 use crate::domain::task::{Priority, Status, Task, TaskNote};
+use crate::domain::task_batch::TaskBatchItem;
 use crate::domain::version::{Version, VersionStatus};
 use crate::domain::version_summary::VersionSummary;
 
@@ -171,6 +172,18 @@ pub trait TaskRepository {
     ) -> Result<Task, AppError>;
 
     fn get_task(&self, id: i64) -> Result<Task, AppError>;
+
+    /// Creates every task of `items` in `version_id` (all start as `Todo`) and
+    /// their dependencies, in one write transaction. The batch is planned with
+    /// [`crate::domain::task_batch::plan`] against the tasks already in the
+    /// version. Any failure leaves the store unchanged; element failures carry
+    /// their index in [`AppError::BatchItem`]. Returns the tasks in batch order.
+    fn create_tasks_batch(
+        &self,
+        project_id: i64,
+        version_id: i64,
+        items: &[TaskBatchItem],
+    ) -> Result<Vec<Task>, AppError>;
 
     fn update_task(
         &self,

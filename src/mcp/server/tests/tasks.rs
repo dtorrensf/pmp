@@ -2,6 +2,7 @@
 // SPDX-License-Identifier: AGPL-3.0-or-later
 
 use super::*;
+use crate::domain::task_batch::BatchDependency;
 
 #[tokio::test]
 async fn list_tasks_returns_all_tasks_for_project() {
@@ -746,4 +747,130 @@ async fn list_tasks_pages_beyond_the_default_size_are_consistent() {
     unique.sort_unstable();
     unique.dedup();
     assert_eq!(unique.len(), 7, "pages must not overlap");
+}
+
+fn batch_task(key: &str, depends_on: serde_json::Value) -> BatchTaskParams {
+    serde_json::from_value(serde_json::json!({
+        "key": key,
+        "name": format!("Task {key}"),
+        "context": "ctx",
+        "requirements": "req",
+        "benefits": "ben",
+        "depends_on": depends_on,
+    }))
+    .unwrap()
+}
+
+#[test]
+fn batch_dependencies_accept_keys_and_ids_on_the_wire() {
+    let params: CreateTasksBatchParams = serde_json::from_value(serde_json::json!({
+        "project_id": 1,
+        "version_id": 1,
+        "tasks": [{
+            "key": "api",
+            "name": "API",
+            "context": "c",
+            "requirements": "r",
+            "benefits": "b",
+            "priority": "High",
+            "depends_on": ["db", 7]
+        }]
+    }))
+    .unwrap();
+    let task = &params.tasks[0];
+    assert_eq!(
+        task.depends_on,
+        vec![
+            BatchDependency::Key("db".to_string()),
+            BatchDependency::Id(7)
+        ]
+    );
+    assert!(matches!(task.priority, PriorityParam::High));
+}
+
+#[tokio::test]
+async fn create_tasks_batch_creates_the_whole_plan_in_one_call() {
+    let (server, repo, pid) = seeded_server();
+    let version = repo.default_version_id(pid).unwrap();
+    let existing = repo
+        .create_task(pid, version, "Existing", "", Status::Todo, Priority::Low)
+        .unwrap()
+        .id
+        .unwrap();
+
+    let result = server
+        .create_tasks_batch(Parameters(CreateTasksBatchParams {
+            project_id: pid,
+            version_id: version,
+            tasks: vec![
+                batch_task("api", serde_json::json!(["db", existing])),
+                batch_task("db", serde_json::json!([])),
+            ],
+        }))
+        .await
+        .unwrap();
+
+    assert_ne!(result.is_error, Some(true));
+    let body: serde_json::Value = serde_json::from_str(&tool_text(result)).unwrap();
+    let created = body["tasks"].as_array().unwrap();
+    assert_eq!(created.len(), 2);
+    assert_eq!(created[0]["key"], "api");
+    assert_eq!(created[1]["key"], "db");
+    let api = created[0]["task"]["id"].as_i64().unwrap();
+    let db = created[1]["task"]["id"].as_i64().unwrap();
+    let mut blockers = repo.get_dependencies(api).unwrap();
+    blockers.sort_unstable();
+    let mut expected = vec![db, existing];
+    expected.sort_unstable();
+    assert_eq!(blockers, expected);
+}
+
+#[tokio::test]
+async fn create_tasks_batch_failure_names_the_index_and_stores_nothing() {
+    let (server, repo, pid) = seeded_server();
+    let version = repo.default_version_id(pid).unwrap();
+    let before = repo.list_tasks_by_project(pid).unwrap().len();
+
+    let result = server
+        .create_tasks_batch(Parameters(CreateTasksBatchParams {
+            project_id: pid,
+            version_id: version,
+            tasks: vec![
+                batch_task("a", serde_json::json!([])),
+                batch_task("b", serde_json::json!(["c"])),
+                batch_task("c", serde_json::json!(["b"])),
+            ],
+        }))
+        .await
+        .unwrap();
+
+    assert_eq!(result.is_error, Some(true));
+    assert!(tool_text(result.clone()).contains("dependency cycle"));
+    let info = tool_error_info(&result);
+    assert_eq!(info["code"], "dependency_cycle");
+    assert_eq!(info["index"], 1);
+    assert_eq!(repo.list_tasks_by_project(pid).unwrap().len(), before);
+}
+
+#[tokio::test]
+async fn create_tasks_batch_reports_a_bad_name_with_its_index() {
+    let (server, repo, pid) = seeded_server();
+    let version = repo.default_version_id(pid).unwrap();
+    let mut blank = batch_task("b", serde_json::json!([]));
+    blank.name = " ".to_string();
+
+    let result = server
+        .create_tasks_batch(Parameters(CreateTasksBatchParams {
+            project_id: pid,
+            version_id: version,
+            tasks: vec![batch_task("a", serde_json::json!([])), blank],
+        }))
+        .await
+        .unwrap();
+
+    assert_eq!(result.is_error, Some(true));
+    let info = tool_error_info(&result);
+    assert_eq!(info["code"], "validation");
+    assert_eq!(info["index"], 1);
+    assert!(tool_text(result).contains("item 1"));
 }

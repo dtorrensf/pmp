@@ -250,6 +250,15 @@ impl TaskRepository for FailingRepository {
         unimplemented!()
     }
 
+    fn create_tasks_batch(
+        &self,
+        _: i64,
+        _: i64,
+        _: &[crate::domain::task_batch::TaskBatchItem],
+    ) -> Result<Vec<Task>, AppError> {
+        unimplemented!()
+    }
+
     fn list_tasks_by_version(&self, _: i64) -> Result<Vec<Task>, AppError> {
         Err(AppError::DbError(rusqlite::Error::InvalidQuery))
     }

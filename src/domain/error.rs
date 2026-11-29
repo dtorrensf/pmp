@@ -24,7 +24,10 @@
 //!
 //! [`AppError::user_message`] is the text meant for the user: it never includes
 //! SQLite or filesystem details. Use [`AppError::info`] to carry the code, the
-//! message, `retryable` and `blockers` over a wire.
+//! message, `retryable`, `blockers` and, for batches, `index` over a wire.
+//!
+//! A failure of one element of a batch is wrapped in [`AppError::BatchItem`],
+//! which keeps the code of the element's own error and adds its position.
 
 use serde::{Deserialize, Serialize};
 use thiserror::Error;
@@ -98,6 +101,10 @@ pub enum AppError {
     AgentFailed(String),
     #[error("db error: {0}")]
     DbError(#[source] rusqlite::Error),
+    /// A failure of one element of a batch request, identified by its 0-based
+    /// position. The code, `retryable` and `blockers` are those of `source`.
+    #[error("item {index}: {source}")]
+    BatchItem { index: usize, source: Box<AppError> },
     #[error("internal error")]
     Internal,
 }
@@ -111,11 +118,15 @@ pub struct ErrorInfo {
     pub retryable: bool,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub blockers: Vec<i64>,
+    /// Position of the failing element when the failure came from a batch.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub index: Option<usize>,
 }
 
 impl AppError {
     pub fn code(&self) -> ErrorCode {
         match self {
+            Self::BatchItem { source, .. } => source.code(),
             Self::NotFound => ErrorCode::NotFound,
             Self::Validation(_) => ErrorCode::Validation,
             Self::DuplicateName(_) => ErrorCode::DuplicateName,
@@ -139,6 +150,7 @@ impl AppError {
     /// Ids of the tasks that block this one. Empty for every other error.
     pub fn blockers(&self) -> &[i64] {
         match self {
+            Self::BatchItem { source, .. } => source.blockers(),
             Self::DependencyBlocked { blockers, .. }
             | Self::ConfirmationRequired { blockers, .. } => blockers,
             _ => &[],
@@ -157,7 +169,16 @@ impl AppError {
                 tracing::error!("internal error");
                 "internal error".to_string()
             }
+            Self::BatchItem { index, source } => format!("item {index}: {}", source.user_message()),
             other => other.to_string(),
+        }
+    }
+
+    /// Position of the failing element when the failure came from a batch.
+    pub fn batch_index(&self) -> Option<usize> {
+        match self {
+            Self::BatchItem { index, .. } => Some(*index),
+            _ => None,
         }
     }
 
@@ -181,6 +202,7 @@ impl AppError {
             message: self.user_message(),
             retryable: self.is_retryable(),
             blockers: self.blockers().to_vec(),
+            index: self.batch_index(),
         }
     }
 }
@@ -308,6 +330,36 @@ mod tests {
     }
 
     #[test]
+    fn batch_item_keeps_the_code_of_its_element_and_adds_the_index() {
+        let error = AppError::BatchItem {
+            index: 3,
+            source: Box::new(AppError::DependencyCycle),
+        };
+        assert_eq!(error.code(), ErrorCode::DependencyCycle);
+        assert!(!error.is_retryable());
+        assert_eq!(error.batch_index(), Some(3));
+        assert_eq!(error.user_message(), "item 3: dependency cycle");
+
+        let info = serde_json::to_value(error.info()).unwrap();
+        assert_eq!(info["code"], "dependency_cycle");
+        assert_eq!(info["index"], 3);
+
+        let blocked_item = AppError::BatchItem {
+            index: 0,
+            source: Box::new(blocked()),
+        };
+        assert_eq!(blocked_item.blockers(), [4, 7]);
+        assert_eq!(AppError::NotFound.batch_index(), None);
+        assert!(
+            serde_json::to_value(AppError::NotFound.info())
+                .unwrap()
+                .get("index")
+                .is_none(),
+            "index is omitted outside batches"
+        );
+    }
+
+    #[test]
     fn info_serializes_code_retryable_and_blockers() {
         let info = blocked().info();
         assert_eq!(
@@ -317,6 +369,7 @@ mod tests {
                 message: "cannot mark task as done: it has incomplete dependencies".to_string(),
                 retryable: false,
                 blockers: vec![4, 7],
+                index: None,
             }
         );
         let json = serde_json::to_value(&info).unwrap();

@@ -11,9 +11,10 @@ use crate::db::repository::{Repository, RepositoryPolicy, SnapshotRepository, Ta
 use crate::db::sqlite::SqliteRepository;
 use crate::db::stub::StubRepository;
 use crate::domain::agent_run::AgentRunStatus;
-use crate::domain::error::AppError;
+use crate::domain::error::{AppError, ErrorCode};
 use crate::domain::project::Project;
 use crate::domain::task::{Priority, Status, Task};
+use crate::domain::task_batch::{BatchDependency, TaskBatchItem};
 use crate::domain::validation::{MAX_NAME_LEN, MAX_TEXT_LEN};
 use crate::domain::version::VersionStatus;
 
@@ -1775,4 +1776,225 @@ fn deleting_a_task_cascades_its_agent_runs() {
         );
         assert!(repo.list_agent_runs(task_id).unwrap().is_empty(), "{name}");
     });
+}
+
+// ---- create_tasks_batch (M5): atomic planning of a whole version ----
+
+fn batch_item(key: &str, depends_on: Vec<BatchDependency>) -> TaskBatchItem {
+    TaskBatchItem {
+        key: key.to_string(),
+        name: format!("Task {key}"),
+        context: "ctx".to_string(),
+        requirements: "req".to_string(),
+        benefits: "ben".to_string(),
+        priority: Priority::Medium,
+        depends_on,
+    }
+}
+
+fn batch_key(key: &str) -> BatchDependency {
+    BatchDependency::Key(key.to_string())
+}
+
+/// A project with its default version, returned as `(project_id, version_id)`.
+fn batch_project(repo: &dyn Repository) -> (i64, i64) {
+    let pid = repo.create_project("P", "", None).unwrap().id.unwrap();
+    (pid, repo.default_version_id(pid).unwrap())
+}
+
+fn assert_batch_error(name: &str, error: &AppError, index: Option<usize>, code: ErrorCode) {
+    let info = error.info();
+    assert_eq!(
+        (info.index, info.code),
+        (index, code),
+        "{name}: unexpected error {error:?}"
+    );
+}
+
+#[test]
+fn create_tasks_batch_stores_the_plan_with_forward_and_existing_dependencies() {
+    for_each_repo(|name, repo| {
+        let (pid, v) = batch_project(repo);
+        let existing = create_task_in(repo, pid, v, "Existing");
+        let items = vec![
+            batch_item("api", vec![batch_key("db"), BatchDependency::Id(existing)]),
+            batch_item("db", vec![]),
+        ];
+
+        let created = repo.create_tasks_batch(pid, v, &items).unwrap();
+
+        assert_eq!(created.len(), 2, "{name}");
+        assert_eq!(created[0].name, "Task api", "{name}");
+        assert_eq!(created[1].name, "Task db", "{name}");
+        assert!(
+            created.iter().all(|t| t.status == Status::Todo),
+            "{name}: batch tasks start as todo"
+        );
+        let (api, db) = (created[0].id.unwrap(), created[1].id.unwrap());
+        assert_eq!(repo.get_task(api).unwrap().name, "Task api", "{name}");
+        let mut blockers = repo.get_dependencies(api).unwrap();
+        blockers.sort_unstable();
+        let mut expected = vec![db, existing];
+        expected.sort_unstable();
+        assert_eq!(blockers, expected, "{name}");
+        assert_eq!(repo.get_dependents(existing).unwrap(), vec![api], "{name}");
+    });
+}
+
+#[test]
+fn create_tasks_batch_with_an_invalid_element_stores_nothing() {
+    for_each_repo(|name, repo| {
+        let (pid, v) = batch_project(repo);
+        let kept = create_task_in(repo, pid, v, "Kept");
+        let mut bad = batch_item("c", vec![]);
+        bad.name = "   ".to_string();
+        let items = vec![
+            batch_item("a", vec![batch_key("b")]),
+            batch_item("b", vec![BatchDependency::Id(kept)]),
+            bad,
+        ];
+
+        let error = repo.create_tasks_batch(pid, v, &items).unwrap_err();
+
+        assert_batch_error(name, &error, Some(2), ErrorCode::Validation);
+        let names: Vec<String> = repo
+            .list_tasks_by_project(pid)
+            .unwrap()
+            .into_iter()
+            .map(|t| t.name)
+            .collect();
+        assert_eq!(names, vec!["Kept".to_string()], "{name}: no partial batch");
+        assert!(repo.get_dependents(kept).unwrap().is_empty(), "{name}");
+    });
+}
+
+#[test]
+fn create_tasks_batch_detects_cycles_between_new_tasks() {
+    for_each_repo(|name, repo| {
+        let (pid, v) = batch_project(repo);
+        // 0 -> 1 -> 2 -> 1: the cycle is 1 <-> 2; item 0 only leads into it.
+        let items = vec![
+            batch_item("top", vec![batch_key("a")]),
+            batch_item("a", vec![batch_key("b")]),
+            batch_item("b", vec![batch_key("a")]),
+        ];
+
+        let error = repo.create_tasks_batch(pid, v, &items).unwrap_err();
+
+        assert_batch_error(name, &error, Some(1), ErrorCode::DependencyCycle);
+        assert!(
+            repo.list_tasks_by_project(pid).unwrap().is_empty(),
+            "{name}"
+        );
+    });
+}
+
+#[test]
+fn create_tasks_batch_rejects_a_task_that_depends_on_itself() {
+    for_each_repo(|name, repo| {
+        let (pid, v) = batch_project(repo);
+        let items = vec![
+            batch_item("a", vec![]),
+            batch_item("b", vec![batch_key("b")]),
+        ];
+
+        let error = repo.create_tasks_batch(pid, v, &items).unwrap_err();
+
+        assert_batch_error(name, &error, Some(1), ErrorCode::DependencyCycle);
+        assert!(
+            repo.list_tasks_by_project(pid).unwrap().is_empty(),
+            "{name}"
+        );
+    });
+}
+
+#[test]
+fn create_tasks_batch_rejects_dependencies_outside_the_version() {
+    for_each_repo(|name, repo| {
+        let (pid, v) = batch_project(repo);
+        let other_version = repo.create_version(pid, "v2.0.0", "").unwrap().id.unwrap();
+        let foreign = create_task_in(repo, pid, other_version, "Foreign");
+        let items = vec![
+            batch_item("a", vec![]),
+            batch_item("b", vec![BatchDependency::Id(foreign)]),
+        ];
+
+        let error = repo.create_tasks_batch(pid, v, &items).unwrap_err();
+
+        assert_batch_error(name, &error, Some(1), ErrorCode::Validation);
+        assert_eq!(repo.list_tasks_by_version(v).unwrap().len(), 0, "{name}");
+    });
+}
+
+#[test]
+fn create_tasks_batch_rejects_unknown_and_duplicate_keys() {
+    for_each_repo(|name, repo| {
+        let (pid, v) = batch_project(repo);
+
+        let unknown = vec![batch_item("a", vec![batch_key("ghost")])];
+        let error = repo.create_tasks_batch(pid, v, &unknown).unwrap_err();
+        assert_batch_error(name, &error, Some(0), ErrorCode::Validation);
+
+        let duplicate = vec![batch_item("a", vec![]), batch_item("a", vec![])];
+        let error = repo.create_tasks_batch(pid, v, &duplicate).unwrap_err();
+        assert_batch_error(name, &error, Some(1), ErrorCode::Validation);
+
+        assert!(
+            repo.list_tasks_by_project(pid).unwrap().is_empty(),
+            "{name}"
+        );
+    });
+}
+
+#[test]
+fn create_tasks_batch_without_index_for_batch_level_failures() {
+    for_each_repo(|name, repo| {
+        let (pid, v) = batch_project(repo);
+        let other = repo.create_project("Q", "", None).unwrap().id.unwrap();
+        let other_version = repo.default_version_id(other).unwrap();
+
+        let empty = repo.create_tasks_batch(pid, v, &[]).unwrap_err();
+        assert_batch_error(name, &empty, None, ErrorCode::Validation);
+
+        let items = vec![batch_item("a", vec![])];
+        let wrong_project = repo
+            .create_tasks_batch(pid, other_version, &items)
+            .unwrap_err();
+        assert_batch_error(name, &wrong_project, None, ErrorCode::Validation);
+
+        assert!(
+            repo.list_tasks_by_project(pid).unwrap().is_empty(),
+            "{name}"
+        );
+        assert!(
+            repo.list_tasks_by_project(other).unwrap().is_empty(),
+            "{name}"
+        );
+    });
+}
+
+#[test]
+fn create_tasks_batch_keeps_the_tasks_already_in_the_version_intact() {
+    for_each_repo(|name, repo| {
+        let (pid, v) = batch_project(repo);
+        let existing = create_task_in(repo, pid, v, "Existing");
+        // The first element is valid; the second one fails. The first must not survive.
+        let items = vec![
+            batch_item("a", vec![BatchDependency::Id(existing)]),
+            batch_item("b", vec![BatchDependency::Id(existing), batch_key("zz")]),
+        ];
+
+        assert!(repo.create_tasks_batch(pid, v, &items).is_err(), "{name}");
+
+        let tasks = repo.list_tasks_by_version(v).unwrap();
+        assert_eq!(tasks.len(), 1, "{name}");
+        assert!(repo.get_dependents(existing).unwrap().is_empty(), "{name}");
+    });
+}
+
+fn create_task_in(repo: &dyn Repository, pid: i64, version: i64, name: &str) -> i64 {
+    repo.create_task(pid, version, name, "", Status::Todo, Priority::Medium)
+        .unwrap()
+        .id
+        .unwrap()
 }

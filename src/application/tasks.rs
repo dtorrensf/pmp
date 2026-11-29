@@ -12,6 +12,7 @@ use serde::{Deserialize, Serialize};
 use crate::db::repository::{Readiness, Repository, TaskFilter};
 use crate::domain::error::AppError;
 use crate::domain::task::{Priority, Status, Task};
+use crate::domain::task_batch::TaskBatchItem;
 use crate::domain::task_description::{compose_description, split_description};
 use crate::domain::timestamp::normalize_since;
 use crate::domain::validation::{validate_name, validate_text};
@@ -269,6 +270,41 @@ pub fn create(repo: &dyn Repository, new: NewTask) -> Result<Task, AppError> {
         dependencies::sync(repo, task_id, &new.depends_on)?;
     }
     Ok(task)
+}
+
+/// A task created by a batch, with the temporary key the client gave it.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize, schemars::JsonSchema)]
+pub struct CreatedTask {
+    pub key: String,
+    pub task: Task,
+}
+
+/// Tasks created by one batch, in the order the client sent them.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize, schemars::JsonSchema)]
+pub struct CreatedTasks {
+    pub tasks: Vec<CreatedTask>,
+}
+
+/// Creates a whole plan of tasks in `version_id` in one transaction: either
+/// every task and dependency is stored or none is (see
+/// [`crate::db::repository::TaskRepository::create_tasks_batch`]).
+pub fn create_batch(
+    repo: &dyn Repository,
+    project_id: i64,
+    version_id: i64,
+    items: &[TaskBatchItem],
+) -> Result<CreatedTasks, AppError> {
+    ensure_scope(repo, project_id, Some(version_id))?;
+    let created = repo.create_tasks_batch(project_id, version_id, items)?;
+    let tasks = items
+        .iter()
+        .zip(created)
+        .map(|(item, task)| CreatedTask {
+            key: item.key.clone(),
+            task,
+        })
+        .collect();
+    Ok(CreatedTasks { tasks })
 }
 
 pub fn edit(repo: &dyn Repository, task_id: i64, edit: TaskEdit) -> Result<Task, AppError> {

@@ -171,8 +171,9 @@ text message, then a JSON block with `ErrorInfo`:
 ```
 
 `blockers` (task ids) is present only for `dependency_blocked` and
-`confirmation_required`. `ErrorInfo` (`message`, `retryable`, `blockers`) is
-produced for domain `AppError`s; **`read_only` uses its own small shape**
+`confirmation_required`. `index` (0-based position in the request) is present
+only when a `create_tasks_batch` element failed. `ErrorInfo` (`message`,
+`retryable`, `blockers`, `index`) is produced for domain `AppError`s; **`read_only` uses its own small shape**
 `{ "code": "read_only", "tool": "<name>" }` and is a tool-level error.
 Protocol-level failures (`db_busy`, `internal`, `project_scope`, schema
 violations, …) instead return a JSON-RPC `error` — see
@@ -252,7 +253,7 @@ violations, …) instead return a JSON-RPC `error` — see
 
 ## Tools catalog
 
-**35 tools**, `openWorldHint` always `false`. "read-only" = `readOnlyHint`;
+**36 tools**, `openWorldHint` always `false`. "read-only" = `readOnlyHint`;
 "destructive" = `destructiveHint`; "idempotent" = `idempotentHint`.
 Full input/output JSON Schemas: `tools/list`. `?` = optional.
 
@@ -285,6 +286,7 @@ Full input/output JSON Schemas: `tools/list`. `?` = optional.
 | `claim_next_task` | `project_id`, `version_id?`, `note?` | `Task`, now `in_progress`; **atomic**: highest-priority ready task moved + optional `note` added in one step; `no_ready_task` if none, nothing changes | destructive, **not idempotent**; **mutating** |
 | `get_task` | `task_id` | `{ task, sections:{context,requirements,benefits}, recent_notes[≤5], depends_on[], blocks[] }` | read-only, idempotent |
 | `create_task` | `project_id`, `version_id`, `name`, `context`, `requirements`, `benefits`, `priority?` (`Low/Medium/High`, default `Medium`) | `Task`, `todo`; project + version checked; `version_id` must belong to `project_id` | additive; **use only when the user asks** |
+| `create_tasks_batch` | `project_id`, `version_id`, `tasks[]` (each: `key`, `name`, `context`, `requirements`, `benefits`, `priority?`, `depends_on?`: strings = keys of tasks in this call, numbers = ids of existing tasks of the version), at most 500 | `{ tasks:[{ key, task }] }`, all `todo`; **atomic**: one transaction, validated as a whole (names, sections, keys, same-version dependencies, no cycles); any failure stores nothing and returns the code plus `index` of the offending task | additive; **not idempotent**; use to plan a whole version in one call |
 | `update_task` | `task_id`, `name?`, `context?`, `requirements?`, `benefits?` | `Task`; omitted kept; section-merge; status/priority/dependencies **not** changed here | destructive, idempotent |
 | `update_task_status` | `task_id`, `status` | `Task`; `todo→in_progress→done`, any transition allowed **except** `done` with incomplete dependencies → `dependency_blocked` + `blockers`; unknown id → `not_found`; **mark `in_progress` when you start, `done` only after verification** | destructive, idempotent |
 | `update_task_priority` | `task_id`, `priority` | `Task` | destructive, idempotent |
@@ -333,9 +335,9 @@ Full input/output JSON Schemas: `tools/list`. `?` = optional.
 
 ### Mutating tools
 
-These **22** tools are hidden under `--read-only` and rejected if called:
+These **23** tools are hidden under `--read-only` and rejected if called:
 `create_project`, `update_project`, `delete_project`, `create_version`,
-`update_version`, `delete_version`, `create_task`, `update_task`,
+`update_version`, `delete_version`, `create_task`, `create_tasks_batch`, `update_task`,
 `update_task_status`, `update_task_priority`, `move_task`, `delete_task`,
 `claim_next_task`, `add_task_dependency`, `remove_task_dependency`,
 `set_task_dependencies`, `add_task_note`, `delete_task_note`,

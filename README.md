@@ -440,7 +440,7 @@ sends `notifications/resources/list_changed`, plus
 `notifications/resources/updated` for the resource URIs the client subscribed
 to. This keeps a listening client in sync while it works through the tools.
 
-**MCP 1.0 contract.** PMP 1.0.0 freezes its MCP surface: **35 tools** with
+**MCP 1.0 contract.** PMP 1.0.0 freezes its MCP surface: **36 tools** with
 full JSON Schemas, `annotations` (`readOnlyHint`/`destructiveHint`/
 `idempotentHint`/`openWorldHint=false`), `outputSchema` + `structuredContent`,
 **1 resource + 6 templates** (`pmp://…`), **4 prompts**

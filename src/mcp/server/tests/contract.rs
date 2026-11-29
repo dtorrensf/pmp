@@ -22,6 +22,7 @@ const TOOL_CONTRACT: &[&str] = &[
     "update_task_priority",
     "update_task",
     "create_task",
+    "create_tasks_batch",
     "update_task_status",
     "get_task_dependencies",
     "get_task_dependents",
@@ -89,6 +90,7 @@ const ADDITIVE: &[&str] = &[
     "create_project",
     "create_version",
     "create_task",
+    "create_tasks_batch",
     "add_task_note",
     "export_version_summary",
 ];

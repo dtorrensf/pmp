@@ -295,6 +295,14 @@ impl crate::db::repository::TaskRepository for FaultyRepository {
     ) -> Result<Task, AppError> {
         unexpected!("create_task")
     }
+    fn create_tasks_batch(
+        &self,
+        _: i64,
+        _: i64,
+        _: &[crate::domain::task_batch::TaskBatchItem],
+    ) -> Result<Vec<Task>, AppError> {
+        unexpected!("create_tasks_batch")
+    }
     fn get_task(&self, id: i64) -> Result<Task, AppError> {
         self.inner.get_task(id)
     }

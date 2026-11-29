@@ -23,6 +23,7 @@ use crate::domain::error::AppError;
 use crate::domain::project::Project;
 use crate::domain::snapshot::{DataSnapshot, SnapshotCounts};
 use crate::domain::task::{Priority, Status, Task, TaskDependency, TaskNote};
+use crate::domain::task_batch::{self, PlannedDependency, TaskBatchItem};
 use crate::domain::validation;
 use crate::domain::version::{self, Version, VersionStatus};
 use crate::domain::version_summary::VersionSummary;
@@ -191,6 +192,15 @@ fn task_by_id(conn: &Connection, id: i64) -> Result<Task, AppError> {
         rusqlite::Error::QueryReturnedNoRows => AppError::NotFound,
         _ => e.into(),
     })
+}
+
+/// Ids of the tasks that already belong to `version_id`.
+fn version_task_ids(conn: &Connection, version_id: i64) -> Result<HashSet<i64>, AppError> {
+    let mut stmt = conn.prepare("SELECT id FROM tasks WHERE version_id = ?1")?;
+    let ids = stmt
+        .query_map([version_id], |row| row.get(0))?
+        .collect::<Result<HashSet<i64>, _>>()?;
+    Ok(ids)
 }
 
 /// Reads a version from any connection, including one inside a write
@@ -668,6 +678,63 @@ impl TaskRepository for SqliteRepository {
             Ok(tx.last_insert_rowid())
         })?;
         self.get_task(id)
+    }
+
+    fn create_tasks_batch(
+        &self,
+        project_id: i64,
+        version_id: i64,
+        items: &[TaskBatchItem],
+    ) -> Result<Vec<Task>, AppError> {
+        // Validation, every insert and the final read share one IMMEDIATE
+        // transaction. Any `?` drops it uncommitted, so a failing element
+        // leaves no task and no edge behind.
+        self.write_transaction(|tx| {
+            let version_project: Option<i64> = tx
+                .query_row(
+                    "SELECT project_id FROM versions WHERE id = ?1",
+                    [version_id],
+                    |row| row.get(0),
+                )
+                .optional()?;
+            if version_project != Some(project_id) {
+                return Err(AppError::Validation(
+                    "version does not belong to the project".to_string(),
+                ));
+            }
+            let version_task_ids = version_task_ids(tx, version_id)?;
+            let planned = task_batch::plan(items, &version_task_ids)?;
+
+            let mut ids = Vec::with_capacity(planned.len());
+            for task in &planned {
+                tx.execute(
+                    "INSERT INTO tasks (project_id, version_id, name, description, status, priority)
+                     VALUES (?1, ?2, ?3, ?4, ?5, ?6)",
+                    params![
+                        project_id,
+                        version_id,
+                        task.name,
+                        task.description,
+                        Status::Todo.as_str(),
+                        i64::from(task.priority)
+                    ],
+                )?;
+                ids.push(tx.last_insert_rowid());
+            }
+            for (task, &task_id) in planned.iter().zip(&ids) {
+                for dependency in &task.depends_on {
+                    let depends_on_id = match *dependency {
+                        PlannedDependency::Batch(position) => ids[position],
+                        PlannedDependency::Existing(id) => id,
+                    };
+                    tx.execute(
+                        "INSERT INTO task_dependencies (task_id, depends_on_id) VALUES (?1, ?2)",
+                        params![task_id, depends_on_id],
+                    )?;
+                }
+            }
+            ids.iter().map(|&id| task_by_id(tx, id)).collect()
+        })
     }
 
     fn get_task(&self, id: i64) -> Result<Task, AppError> {
@@ -1494,6 +1561,45 @@ mod tests {
         );
         assert_eq!(runs[0].transcript_path.as_deref(), Some("/tmp/1.jsonl"));
         assert_eq!(reopened.list_task_notes(task).unwrap().len(), 1);
+    }
+
+    #[test]
+    fn create_tasks_batch_rolls_back_every_task_when_an_edge_insert_fails() {
+        use crate::domain::task_batch::{BatchDependency, TaskBatchItem};
+
+        let (_dir, repo) = setup();
+        let pid = repo.create_project("P", "", None).unwrap().id.unwrap();
+        let v = repo.default_version_id(pid).unwrap();
+        let item = |key: &str, depends_on: Vec<BatchDependency>| TaskBatchItem {
+            key: key.to_string(),
+            name: format!("Task {key}"),
+            context: String::new(),
+            requirements: String::new(),
+            benefits: String::new(),
+            priority: Priority::Low,
+            depends_on,
+        };
+        // Every task row is written before the edges, so the failure happens
+        // after the tasks are already inserted inside the transaction.
+        repo.conn
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .execute_batch(
+                "CREATE TRIGGER fail_batch_edge BEFORE INSERT ON task_dependencies
+                 BEGIN SELECT RAISE(ABORT, 'injected failure'); END;",
+            )
+            .unwrap();
+        let items = vec![
+            item("a", vec![]),
+            item("b", vec![BatchDependency::Key("a".to_string())]),
+        ];
+
+        assert!(repo.create_tasks_batch(pid, v, &items).is_err());
+
+        assert!(
+            repo.list_tasks_by_project(pid).unwrap().is_empty(),
+            "a failed batch must not leave tasks behind"
+        );
     }
 
     #[test]
