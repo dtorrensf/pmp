@@ -51,15 +51,14 @@ fn detection(config: &Config, path: &Path, id: &str) -> catalog::Detection {
 fn detection_reports_every_state() {
     let (_dir, bin) = sandbox();
     install(&bin, "codex-acp");
-    install(&bin, "goose");
+    install(&bin, "opencode");
     let config = config(
         r#"
 [agents.codex]
 command = "codex-acp"
 
-[agents.qwen]
-command = "qwen"
-args = ["--acp"]
+[agents.pi]
+command = "pi-acp"
 "#,
     );
 
@@ -74,9 +73,9 @@ args = ["--acp"]
     };
     assert_eq!(by_id("codex").state(), State::InstalledAndConfigured);
     assert_eq!(by_id("codex").profiles, ["codex".to_string()]);
-    assert_eq!(by_id("goose").state(), State::InstalledWithoutProfile);
-    assert_eq!(by_id("qwen").state(), State::ConfiguredWithoutExecutable);
-    assert_eq!(by_id("opencode").state(), State::NotInstalled);
+    assert_eq!(by_id("opencode").state(), State::InstalledWithoutProfile);
+    assert_eq!(by_id("pi").state(), State::ConfiguredWithoutExecutable);
+    assert_eq!(by_id("cursor").state(), State::NotInstalled);
 }
 
 #[test]
@@ -94,13 +93,13 @@ fn an_empty_path_means_nothing_is_installed() {
 #[test]
 fn a_profile_is_matched_by_its_command_even_when_renamed() {
     let (_dir, bin) = sandbox();
-    install(&bin, "gemini");
+    install(&bin, "agy");
     install(&bin, "cursor-agent");
     let config = config(
         r#"
-[agents.gemini-work]
-command = "/opt/tools/gemini"
-args = ["--acp"]
+[agents.antigravity-work]
+command = "/opt/tools/agy"
+args = ["acp"]
 
 [agents.cursor]
 command = "/opt/tools/cursor-agent"
@@ -110,10 +109,10 @@ args = ["acp"]
 
     // The command path is explicit, so it does not need PATH, but its file name
     // still ties the profile to the catalog entry.
-    let gemini = detection(&config, bin.as_path(), "gemini");
-    assert_eq!(gemini.state(), State::InstalledAndConfigured);
-    assert_eq!(gemini.profiles, ["gemini-work".to_string()]);
-    assert_eq!(gemini.binary, Some(bin.join("gemini")));
+    let antigravity = detection(&config, bin.as_path(), "antigravity");
+    assert_eq!(antigravity.state(), State::InstalledAndConfigured);
+    assert_eq!(antigravity.profiles, ["antigravity-work".to_string()]);
+    assert_eq!(antigravity.binary, Some(bin.join("agy")));
 
     let cursor = detection(&config, bin.as_path(), "cursor");
     assert_eq!(cursor.state(), State::InstalledAndConfigured);
@@ -146,12 +145,12 @@ command = "codex-acp"
 [agents.my-agent]
 command = "my-agent --acp"
 
-[agents.gemini]
-command = "wrapped-gemini"
+[agents.pi]
+command = "wrapped-pi"
 "#,
     );
 
-    // `codex` matches by name and command, `gemini` by name; only `my-agent`
+    // `codex` matches by name and command, `pi` by name; only `my-agent`
     // is custom.
     assert_eq!(catalog::custom_profiles(&config), ["my-agent"]);
 }

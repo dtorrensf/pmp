@@ -462,7 +462,7 @@ fn binary_agents_setup_is_idempotent_and_dry_run_writes_nothing() {
     let config_home = tempfile::tempdir().unwrap();
     let config_file = config_home.path().join("pmp/config.toml");
 
-    let dry = agents_setup(config_home.path(), &["--agent", "gemini", "--dry-run"])
+    let dry = agents_setup(config_home.path(), &["--agent", "codex", "--dry-run"])
         .output()
         .expect("pmp agents setup should spawn");
     assert!(dry.status.success(), "{dry:?}");
@@ -472,7 +472,7 @@ fn binary_agents_setup_is_idempotent_and_dry_run_writes_nothing() {
         "{dry:?}"
     );
 
-    let first = agents_setup(config_home.path(), &["--agent", "gemini", "--yes"])
+    let first = agents_setup(config_home.path(), &["--agent", "codex", "--yes"])
         .output()
         .expect("pmp agents setup should spawn");
     assert!(first.status.success(), "{first:?}");
@@ -480,7 +480,7 @@ fn binary_agents_setup_is_idempotent_and_dry_run_writes_nothing() {
     let edited = format!("{written}# added by hand\n");
     fs::write(&config_file, &edited).unwrap();
 
-    let second = agents_setup(config_home.path(), &["--agent", "gemini", "--yes"])
+    let second = agents_setup(config_home.path(), &["--agent", "codex", "--yes"])
         .output()
         .expect("pmp agents setup should spawn");
     assert!(second.status.success(), "{second:?}");

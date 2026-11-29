@@ -564,14 +564,15 @@ fn setup_dry_run_shows_the_profile_and_writes_nothing() {
 
     let outcome = setup(
         &config_file,
-        &["--agent", "gemini", "--dry-run"],
+        &["--agent", "antigravity", "--dry-run"],
         &mut console,
     );
 
     assert_eq!(outcome.code, 0, "{outcome:?}");
     assert!(!config_file.exists(), "a dry run must not create the file");
     assert!(
-        outcome.stdout.contains("[agents.gemini]") && outcome.stdout.contains("args = [\"--acp\"]"),
+        outcome.stdout.contains("[agents.antigravity]")
+            && outcome.stdout.contains("args = [\"acp\"]"),
         "{}",
         outcome.stdout
     );

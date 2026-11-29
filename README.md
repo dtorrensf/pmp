@@ -185,7 +185,7 @@ assistant, or pass flags for scripts and dotfiles:
 ```bash
 pmp agents setup                                   # interactive assistant
 pmp agents setup --agent codex                     # skip the agent menu
-pmp agents setup --agent gemini --yes              # write without asking
+pmp agents setup --agent antigravity --yes         # write without asking
 pmp agents setup --agent codex --dry-run           # show the TOML, write nothing
 pmp agents setup --agent custom --name reviewer \
   --command /usr/local/bin/reviewer --args '["--acp"]' --yes
@@ -195,13 +195,16 @@ pmp agents setup --agent custom --name reviewer \
 | --- | --- | --- | --- |
 | Claude Agent | `claude` | `claude-agent-acp` | `npm install -g @agentclientprotocol/claude-agent-acp` |
 | Codex | `codex` | `codex-acp` | `npm install -g @agentclientprotocol/codex-acp` |
-| Gemini CLI | `gemini` | `gemini --acp` | `npm install -g @google/gemini-cli` |
+| Antigravity CLI | `antigravity` | `agy acp` | <https://antigravity.google/docs/cli/overview> |
 | GitHub Copilot | `copilot` | `copilot --acp` | `npm install -g @github/copilot` |
 | Cursor | `cursor` | `cursor-agent acp` | <https://cursor.com/docs/cli/acp> |
-| goose | `goose` | `goose acp` | <https://block.github.io/goose/docs/getting-started/installation> |
 | OpenCode | `opencode` | `opencode acp` | <https://opencode.ai/docs> |
 | Pi | `pi` | `pi-acp` (needs `pi` in `PATH`) | `npm install -g pi-acp` |
-| Qwen Code | `qwen` | `qwen --acp` | `npm install -g @qwen-code/qwen-code` |
+
+Agents outside this built-in list still work with a manual `[agents.<name>]`
+profile: `pmp agents test`, `pmp doctor` and the TUI read profiles from
+`config.toml`, not from the catalog. For example, a hand-written
+`[agents.gemini]` profile keeps working after the catalog change.
 
 The assistant shows which agents are installed, already configured, configured
 without the executable or missing, and prints the official install instructions

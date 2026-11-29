@@ -97,7 +97,7 @@ impl CatalogEntry {
     }
 }
 
-/// The catalog, checked against the ACP Registry on 2026-11-27. Keep it in
+/// The catalog, checked against the ACP Registry on 2026-11-29. Keep it in
 /// this order: it is the order the assistant shows.
 pub const CATALOG: &[CatalogEntry] = &[
     CatalogEntry {
@@ -125,16 +125,16 @@ pub const CATALOG: &[CatalogEntry] = &[
         env: &["CODEX_API_KEY", "OPENAI_API_KEY", "CODEX_PATH"],
     },
     CatalogEntry {
-        id: "gemini",
-        name: "Gemini CLI",
-        description: "Google's official Gemini CLI",
-        executables: &["gemini"],
-        args: &["--acp"],
+        id: "antigravity",
+        name: "Antigravity CLI",
+        description: "Google's Antigravity coding agent",
+        executables: &["agy"],
+        args: &["acp"],
         platform_args: &[],
-        install_command: Some("npm install -g @google/gemini-cli"),
-        install_url: "https://github.com/google-gemini/gemini-cli",
-        auth: "Sign in with Google when prompted, or use an API key",
-        env: &["GEMINI_API_KEY", "GOOGLE_AI_API_KEY"],
+        install_command: None,
+        install_url: "https://antigravity.google/docs/cli/overview",
+        auth: "Sign in with Google when prompted; the session is kept in the system keyring",
+        env: &[],
     },
     CatalogEntry {
         id: "copilot",
@@ -161,18 +161,6 @@ pub const CATALOG: &[CatalogEntry] = &[
         env: &["CURSOR_API_KEY"],
     },
     CatalogEntry {
-        id: "goose",
-        name: "goose",
-        description: "Block's open source local agent",
-        executables: &["goose"],
-        args: &["acp"],
-        platform_args: &[],
-        install_command: None,
-        install_url: "https://block.github.io/goose/docs/getting-started/installation",
-        auth: "Run `goose configure` to pick a provider and model",
-        env: &[],
-    },
-    CatalogEntry {
         id: "opencode",
         name: "OpenCode",
         description: "The open source coding agent",
@@ -195,18 +183,6 @@ pub const CATALOG: &[CatalogEntry] = &[
         install_url: "https://github.com/svkozak/pi-acp",
         auth: "Configure pi's model providers and API keys with pi itself",
         env: &[],
-    },
-    CatalogEntry {
-        id: "qwen",
-        name: "Qwen Code",
-        description: "Alibaba's Qwen coding assistant",
-        executables: &["qwen"],
-        args: &["--acp"],
-        platform_args: &[],
-        install_command: Some("npm install -g @qwen-code/qwen-code"),
-        install_url: "https://github.com/QwenLM/qwen-code",
-        auth: "Run /auth inside the session, or configure an OpenAI-compatible endpoint",
-        env: &["OPENAI_API_KEY", "OPENAI_BASE_URL", "OPENAI_MODEL"],
     },
 ];
 
@@ -355,7 +331,13 @@ mod tests {
     #[test]
     fn ids_are_what_users_ask_for() {
         for id in [
-            "claude", "codex", "gemini", "copilot", "cursor", "goose", "opencode", "pi", "qwen",
+            "claude",
+            "codex",
+            "antigravity",
+            "copilot",
+            "cursor",
+            "opencode",
+            "pi",
         ] {
             assert!(find(id).is_some(), "{id} should be in the catalog");
         }
@@ -368,13 +350,11 @@ mod tests {
         let expected = [
             ("claude", &[][..]),
             ("codex", &[][..]),
-            ("gemini", &["--acp"][..]),
+            ("antigravity", &["acp"][..]),
             ("copilot", &["--acp"][..]),
             ("cursor", &["acp"][..]),
-            ("goose", &["acp"][..]),
             ("opencode", &["acp"][..]),
             ("pi", &[][..]),
-            ("qwen", &["--acp"][..]),
         ];
         for (id, args) in expected {
             assert_eq!(find(id).unwrap().args, args, "{id} invocation");
