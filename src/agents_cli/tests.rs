@@ -711,6 +711,10 @@ fn an_interactive_run_chooses_a_detected_agent_and_confirms() {
     assert_eq!(outcome.code, 0, "{outcome:?}");
     let prompts = console.prompts();
     assert!(prompts.contains("Available agents:"), "{prompts}");
+    assert!(
+        prompts.contains("Choose an agent (default: 1): "),
+        "the default is labelled: {prompts}"
+    );
     assert!(prompts.contains("Codex"), "{prompts}");
     assert!(prompts.contains("Configure it anyway?"), "{prompts}");
     assert!(prompts.contains("Profile name [codex]"), "{prompts}");

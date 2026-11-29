@@ -656,7 +656,7 @@ fn choose_agent(detections: &[Detection], console: &mut dyn Console) -> Result<T
 
     let Some(answer) = ask(
         console,
-        &format!("{menu}Choose an agent [{}]: ", default + 1),
+        &format!("{menu}Choose an agent (default: {}): ", default + 1),
     )?
     else {
         return Err("cancelled: no agent was chosen".to_string());
