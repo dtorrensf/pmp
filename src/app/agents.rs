@@ -11,6 +11,7 @@
 //! one closing note, so the user keeps the final verification.
 
 use std::collections::BTreeMap;
+use std::path::Path;
 
 use crossterm::event::{KeyCode, KeyModifiers};
 
@@ -21,10 +22,11 @@ use crate::application::runs::{self, PreparedRun, closing_note, closing_status, 
 use crate::config::AgentProfile;
 use crate::domain::agent_run::AgentRun as RunRecord;
 use crate::screens::components::agent::{
-    ActiveSession, AgentPanelView, AgentRunState, AgentStatus, PERMISSION_CHOICES,
+    ActiveSession, AgentPanelTab, AgentPanelView, AgentRunState, AgentStatus, PERMISSION_CHOICES,
     PermissionDialog, PlanStep, ToolCallView,
 };
 use crate::tui::events::{AgentEvent, AgentFinished, PermissionAsk};
+use crate::tui::transcript;
 
 /// The decision behind each choice of the permission dialog, in the order of
 /// [`PERMISSION_CHOICES`].
@@ -50,15 +52,22 @@ pub struct AgentActivity {
     pub closed: bool,
 }
 
-/// The modal session panel: which task it shows, how far the output is
-/// scrolled up and the persisted runs loaded when it opened.
+/// The modal session panel: which task it shows, the selected tab and run, how
+/// far the output is scrolled up and the persisted runs loaded when it opened.
 #[derive(Debug, Clone, PartialEq)]
 pub struct AgentPanel {
     pub task_id: i64,
     pub task_name: String,
+    pub tab: AgentPanelTab,
     /// Lines scrolled up from the newest output; `0` follows the tail.
     pub scroll: usize,
     pub history: Vec<RunRecord>,
+    /// Index in `history` of the run whose transcript is loaded.
+    pub selected_run: usize,
+    /// Transcript text of the selected finished run, when available.
+    pub transcript: Option<String>,
+    /// Whether the output tab follows the live session.
+    pub show_live: bool,
 }
 
 /// One task sent to an agent, from validation to the closing note.
@@ -131,6 +140,8 @@ impl App {
     }
 
     /// Opens the session panel for `task_id`, loading its persisted history.
+    /// When the task has a live run, the output starts on that session;
+    /// otherwise it loads the newest saved transcript.
     pub(crate) fn open_agent_panel(&mut self, task_id: i64) {
         let task = match self.repo.get_task(task_id) {
             Ok(task) => task,
@@ -146,12 +157,60 @@ impl App {
                 return;
             }
         };
+        let show_live = self
+            .active_run
+            .as_ref()
+            .is_some_and(|run| run.task_id == task_id);
         self.agent_panel = Some(AgentPanel {
             task_id,
             task_name: task.name,
+            tab: AgentPanelTab::Output,
             scroll: 0,
             history,
+            selected_run: 0,
+            transcript: None,
+            show_live,
         });
+        if !show_live {
+            self.load_selected_transcript();
+        }
+    }
+
+    /// Loads the transcript of the run selected in the panel. A missing file
+    /// becomes an error toast; the panel stays open with its placeholder.
+    fn load_selected_transcript(&mut self) {
+        let Some(run) = self
+            .agent_panel
+            .as_ref()
+            .and_then(|panel| panel.history.get(panel.selected_run).cloned())
+        else {
+            return;
+        };
+        let Some(path) = run.transcript_path.as_deref() else {
+            if let Some(panel) = self.agent_panel.as_mut() {
+                panel.transcript = None;
+            }
+            return;
+        };
+        match transcript::read(Path::new(path)) {
+            Ok(text) => {
+                if let Some(panel) = self.agent_panel.as_mut() {
+                    panel.transcript = Some(text);
+                }
+            }
+            Err(error) => {
+                tracing::warn!(
+                    %error,
+                    path,
+                    run = run.id.unwrap_or_default(),
+                    "cannot read the agent run transcript"
+                );
+                self.push_error(format!(
+                    "The transcript of run #{} is no longer available",
+                    run.id.unwrap_or_default()
+                ));
+            }
+        }
     }
 
     /// The panel data for the render pass, including the live session when it
@@ -182,6 +241,10 @@ impl App {
             task_name: &panel.task_name,
             active,
             history: &panel.history,
+            selected_run: panel.selected_run,
+            transcript: panel.transcript.as_deref(),
+            show_live: panel.show_live,
+            tab: panel.tab,
             scroll: panel.scroll,
         })
     }
@@ -201,8 +264,18 @@ impl App {
         }
         match runs::history(self.repo.as_ref(), task_id) {
             Ok(history) => {
+                let show_live = self
+                    .active_run
+                    .as_ref()
+                    .is_some_and(|run| run.task_id == task_id);
                 if let Some(panel) = self.agent_panel.as_mut() {
                     panel.history = history;
+                    panel.selected_run = 0;
+                    panel.transcript = None;
+                    panel.show_live = show_live;
+                }
+                if !show_live {
+                    self.load_selected_transcript();
                 }
             }
             Err(error) => self.push_error(error.user_message()),
@@ -252,8 +325,9 @@ impl App {
 
     fn queue_run(&mut self, agent: String, prepared: PreparedRun) {
         self.agent_picker = None;
+        let task_id = prepared.task_id;
         self.active_run = Some(AgentRun {
-            task_id: prepared.task_id,
+            task_id,
             task_name: prepared.task_name.clone(),
             version_id: prepared.version_id,
             agent: agent.clone(),
@@ -261,6 +335,9 @@ impl App {
             state: AgentRunState::Starting,
             cancel_requested: false,
         });
+        // Follow the stream from the moment the run is queued. Esc closes the
+        // panel but leaves the run alive; `a` opens it again.
+        self.open_agent_panel(task_id);
         self.pending_agent_request = Some(AgentRequest { agent, prepared });
     }
 
@@ -318,34 +395,88 @@ impl App {
         if self.agent_panel.is_some() {
             let cancel_run = code == KeyCode::Char('x') && modifiers == KeyModifiers::CONTROL;
             if !cancel_run {
-                match code {
-                    KeyCode::Esc | KeyCode::Char('a') => self.agent_panel = None,
-                    KeyCode::Up | KeyCode::Char('k') => {
-                        if let Some(panel) = self.agent_panel.as_mut() {
-                            panel.scroll = panel.scroll.saturating_add(1);
-                        }
-                    }
-                    KeyCode::Down | KeyCode::Char('j') => {
-                        if let Some(panel) = self.agent_panel.as_mut() {
-                            panel.scroll = panel.scroll.saturating_sub(1);
-                        }
-                    }
-                    KeyCode::PageUp => {
-                        if let Some(panel) = self.agent_panel.as_mut() {
-                            panel.scroll = panel.scroll.saturating_add(10);
-                        }
-                    }
-                    KeyCode::PageDown => {
-                        if let Some(panel) = self.agent_panel.as_mut() {
-                            panel.scroll = panel.scroll.saturating_sub(10);
-                        }
-                    }
-                    KeyCode::End => {
-                        if let Some(panel) = self.agent_panel.as_mut() {
+                if matches!(code, KeyCode::Esc | KeyCode::Char('a')) {
+                    self.agent_panel = None;
+                    return true;
+                }
+                let mut open_transcript = false;
+                if let Some(panel) = self.agent_panel.as_mut() {
+                    match code {
+                        KeyCode::Tab | KeyCode::Right => {
+                            panel.tab = panel.tab.next();
                             panel.scroll = 0;
                         }
+                        KeyCode::BackTab | KeyCode::Left => {
+                            panel.tab = panel.tab.previous();
+                            panel.scroll = 0;
+                        }
+                        KeyCode::Char('1') => {
+                            panel.tab = AgentPanelTab::Output;
+                            panel.scroll = 0;
+                        }
+                        KeyCode::Char('2') => {
+                            panel.tab = AgentPanelTab::Plan;
+                            panel.scroll = 0;
+                        }
+                        KeyCode::Char('3') => {
+                            panel.tab = AgentPanelTab::Tools;
+                            panel.scroll = 0;
+                        }
+                        KeyCode::Char('4') => {
+                            panel.tab = AgentPanelTab::History;
+                            panel.scroll = 0;
+                        }
+                        KeyCode::Up | KeyCode::Char('k') if panel.tab == AgentPanelTab::History => {
+                            panel.selected_run = panel.selected_run.saturating_sub(1);
+                        }
+                        KeyCode::Down | KeyCode::Char('j')
+                            if panel.tab == AgentPanelTab::History =>
+                        {
+                            panel.selected_run =
+                                (panel.selected_run + 1).min(panel.history.len().saturating_sub(1));
+                        }
+                        KeyCode::PageUp if panel.tab == AgentPanelTab::History => {
+                            panel.selected_run = panel.selected_run.saturating_sub(10);
+                        }
+                        KeyCode::PageDown if panel.tab == AgentPanelTab::History => {
+                            panel.selected_run = (panel.selected_run + 10)
+                                .min(panel.history.len().saturating_sub(1));
+                        }
+                        KeyCode::Enter if panel.tab == AgentPanelTab::History => {
+                            panel.tab = AgentPanelTab::Output;
+                            panel.scroll = 0;
+                            panel.show_live = false;
+                            panel.transcript = None;
+                            open_transcript = true;
+                        }
+                        KeyCode::Up | KeyCode::Char('k') => {
+                            panel.scroll = panel.scroll.saturating_add(1);
+                        }
+                        KeyCode::Down | KeyCode::Char('j') => {
+                            panel.scroll = panel.scroll.saturating_sub(1);
+                        }
+                        KeyCode::PageUp => {
+                            panel.scroll = panel.scroll.saturating_add(10);
+                        }
+                        KeyCode::PageDown => {
+                            panel.scroll = panel.scroll.saturating_sub(10);
+                        }
+                        KeyCode::End => panel.scroll = 0,
+                        KeyCode::Char('l')
+                            if self
+                                .active_run
+                                .as_ref()
+                                .is_some_and(|run| run.task_id == panel.task_id) =>
+                        {
+                            panel.tab = AgentPanelTab::Output;
+                            panel.show_live = true;
+                            panel.scroll = 0;
+                        }
+                        _ => {}
                     }
-                    _ => {}
+                }
+                if open_transcript {
+                    self.load_selected_transcript();
                 }
                 return true;
             }

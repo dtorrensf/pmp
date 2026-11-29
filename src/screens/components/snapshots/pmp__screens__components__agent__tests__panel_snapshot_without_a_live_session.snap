@@ -4,14 +4,11 @@ expression: "render_panel_text(&panel, 90, 24, &UiContext::default())"
 ---
 
   ┌Agent · task #208───────────────────────────────────────────────────────────────────┐
-  │No live session for this task.                                                      │
-  │Press i on the task to send it to an agent.                                         │
-  │Plan                                                                                │
-  │ No plan reported yet.                                                              │
-  │Tool calls                                                                          │
-  │ No tool calls yet.                                                                 │
-  │Output                                                                              │
-  │Waiting for the agent's output…                                                     │
+  │claude · finished · started 2026-11-29 10:00:00                                     │
+  │Persistir historial de ejecuciones · ended 2026-11-29 10:01:00                      │
+  │ 1 Output    2 Plan    3 Tools    4 History                                         │
+  │Implemented the panel.                                                              │
+  │All tests pass.                                                                     │
   │                                                                                    │
   │                                                                                    │
   │                                                                                    │
@@ -20,8 +17,11 @@ expression: "render_panel_text(&panel, 90, 24, &UiContext::default())"
   │                                                                                    │
   │                                                                                    │
   │                                                                                    │
-  │History                                                                             │
-  │ ✓ claude · finished · 2026-11-29 10:00:00  Agent run finished with claude (end…    │
-  │ ✗ codex · failed · 2026-11-29 10:00:00  Agent run failed with codex: the ag…       │
-  │                                Esc close  ↑↓ scroll                                │
+  │                                                                                    │
+  │                                                                                    │
+  │                                                                                    │
+  │                                                                                    │
+  │                                                                                    │
+  │                                                                                    │
+  │                      Tab switch  1-4 tab  Esc close  ↑↓ scroll                     │
   └────────────────────────────────────────────────────────────────────────────────────┘

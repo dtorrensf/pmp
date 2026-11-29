@@ -11,11 +11,12 @@ use ratatui::{
     layout::{Alignment, Constraint, Direction, Layout, Rect},
     style::{Modifier, Style},
     text::{Line, Span},
-    widgets::Paragraph,
+    widgets::{Paragraph, Wrap},
 };
 
 use crate::screens::UiContext;
 use crate::screens::components::popup::{centered_rect, render_popup_scaffold};
+use crate::screens::components::scroll::wrapped_line_count;
 
 /// Lifecycle of the run as the strip shows it.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -66,6 +67,53 @@ pub struct ToolCallView {
     pub status: String,
 }
 
+/// The section of the agent panel the user is looking at.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub enum AgentPanelTab {
+    /// Streamed messages or the transcript of the selected run.
+    #[default]
+    Output,
+    /// Plan steps reported by the live agent.
+    Plan,
+    /// Tool calls reported by the live agent.
+    Tools,
+    /// Persisted runs of the task, newest first.
+    History,
+}
+
+impl AgentPanelTab {
+    pub const ALL: [Self; 4] = [Self::Output, Self::Plan, Self::Tools, Self::History];
+
+    pub fn label(self) -> &'static str {
+        match self {
+            Self::Output => "Output",
+            Self::Plan => "Plan",
+            Self::Tools => "Tools",
+            Self::History => "History",
+        }
+    }
+
+    /// The next tab, wrapping around.
+    pub fn next(self) -> Self {
+        match self {
+            Self::Output => Self::Plan,
+            Self::Plan => Self::Tools,
+            Self::Tools => Self::History,
+            Self::History => Self::Output,
+        }
+    }
+
+    /// The previous tab, wrapping around.
+    pub fn previous(self) -> Self {
+        match self {
+            Self::Output => Self::History,
+            Self::Plan => Self::Output,
+            Self::Tools => Self::Plan,
+            Self::History => Self::Tools,
+        }
+    }
+}
+
 /// The live session a panel shows, borrowed from the app.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct ActiveSession<'a> {
@@ -87,6 +135,13 @@ pub struct AgentPanelView<'a> {
     pub task_name: &'a str,
     pub active: Option<ActiveSession<'a>>,
     pub history: &'a [crate::domain::agent_run::AgentRun],
+    /// Index in `history` of the run whose transcript can be shown.
+    pub selected_run: usize,
+    /// Transcript text of the selected finished run, when it was loaded.
+    pub transcript: Option<&'a str>,
+    /// Whether the output view follows the live session instead of a transcript.
+    pub show_live: bool,
+    pub tab: AgentPanelTab,
     /// Lines scrolled up from the newest output; `0` follows the tail.
     pub scroll: usize,
 }
@@ -104,9 +159,9 @@ pub fn render_status(frame: &mut Frame, area: Rect, status: &AgentStatus<'_>, ui
         AgentRunState::Starting | AgentRunState::Running => (ui.spinner_glyph(), ui.accent_style()),
     };
     let hint = match status.state {
-        AgentRunState::Starting => "please wait".to_string(),
-        AgentRunState::Running => "Ctrl+x cancel".to_string(),
-        AgentRunState::Cancelling => "stopping…".to_string(),
+        AgentRunState::Starting => "a details · please wait".to_string(),
+        AgentRunState::Running => "a details · Ctrl+x cancel".to_string(),
+        AgentRunState::Cancelling => "a details · stopping…".to_string(),
     };
     let first = Line::from(vec![
         Span::styled(format!("{glyph} "), style),
@@ -122,24 +177,25 @@ pub fn render_status(frame: &mut Frame, area: Rect, status: &AgentStatus<'_>, ui
             ),
             ui.text_style().add_modifier(Modifier::BOLD),
         ),
-        Span::styled(format!("  {hint}"), ui.muted_style()),
     ]);
-    let second = Line::from(Span::styled(
-        status
-            .last_text
-            .filter(|text| !text.is_empty())
-            .unwrap_or("Waiting for the agent…"),
-        ui.muted_style(),
-    ));
+    let last_text = status
+        .last_text
+        .filter(|text| !text.is_empty())
+        .unwrap_or("Waiting for the agent…");
+    let second = Line::from(vec![
+        Span::styled(hint, ui.accent_style()),
+        Span::styled(format!(" · {last_text}"), ui.muted_style()),
+    ]);
     frame.render_widget(Paragraph::new(vec![first, second]), area);
 }
 
-/// Renders the full session panel: state, plan, tool calls, streamed output and
-/// the persisted history of the task. It is a modal overlay, but the global
-/// `Ctrl+x` cancel still works while it is open.
+/// Renders the full session panel: the title/state, one tab per section and
+/// the content of the selected tab. Output gets the whole remaining height.
+/// It is a modal overlay, but the global `Ctrl+x` cancel still works while it
+/// is open.
 pub fn render_panel(frame: &mut Frame, area: Rect, panel: &AgentPanelView<'_>, ui: &UiContext) {
-    let width = area.width.saturating_sub(4).clamp(40, 100).min(area.width);
-    let height = area.height.saturating_sub(2).clamp(10, 30).min(area.height);
+    let width = area.width.saturating_sub(4).clamp(40, 120).min(area.width);
+    let height = area.height.saturating_sub(2).max(10).min(area.height);
     let popup = centered_rect(width, height, area);
     let inner = render_popup_scaffold(
         frame,
@@ -151,104 +207,170 @@ pub fn render_panel(frame: &mut Frame, area: Rect, panel: &AgentPanelView<'_>, u
         return;
     }
 
-    let plan_rows = panel
-        .active
-        .map_or(0, |active| active.plan.len().min(3) as u16);
-    let tool_rows = panel
-        .active
-        .map_or(0, |active| active.tools.len().min(3) as u16);
-    let history_rows = panel.history.len().min(2) as u16;
     let chunks = Layout::default()
         .direction(Direction::Vertical)
         .constraints([
             Constraint::Length(2),
-            Constraint::Length(1 + plan_rows.max(1)),
-            Constraint::Length(1 + tool_rows.max(1)),
+            Constraint::Length(1),
             Constraint::Min(3),
-            Constraint::Length(1 + history_rows.max(1)),
             Constraint::Length(1),
         ])
         .split(inner);
-    let (header_area, plan_area, tools_area, output_area, history_area, footer_area) = (
-        chunks[0], chunks[1], chunks[2], chunks[3], chunks[4], chunks[5],
-    );
+    let (header_area, tabs_area, content_area, footer_area) =
+        (chunks[0], chunks[1], chunks[2], chunks[3]);
 
     render_panel_header(frame, header_area, panel, ui);
-    render_plan(frame, plan_area, panel, ui);
-    render_tools(frame, tools_area, panel, ui);
-    render_output(frame, output_area, panel, ui);
-    render_history(frame, history_area, panel, ui);
-
-    let mut hints = vec!["Esc close", "↑↓ scroll"];
-    if let Some(active) = panel.active
-        && active.state != AgentRunState::Cancelling
-    {
-        hints.push("Ctrl+x cancel");
+    render_tabs(frame, tabs_area, panel, ui);
+    match panel.tab {
+        AgentPanelTab::Output => render_output(frame, content_area, panel, ui),
+        AgentPanelTab::Plan => render_plan(frame, content_area, panel, ui),
+        AgentPanelTab::Tools => render_tools(frame, content_area, panel, ui),
+        AgentPanelTab::History => render_history(frame, content_area, panel, ui),
     }
-    if panel.scroll > 0 {
-        hints.push("End follow");
-    }
-    frame.render_widget(
-        Paragraph::new(hints.join("  "))
-            .style(ui.muted_style())
-            .alignment(Alignment::Center),
-        footer_area,
-    );
+    render_panel_footer(frame, footer_area, panel, ui);
 }
 
 fn render_panel_header(frame: &mut Frame, area: Rect, panel: &AgentPanelView<'_>, ui: &UiContext) {
-    let lines = match panel.active {
-        Some(active) => {
-            let (glyph, style) = match active.state {
-                AgentRunState::Cancelling => (ui.glyphs().warning, ui.warning_style()),
-                AgentRunState::Starting | AgentRunState::Running => {
-                    (ui.spinner_glyph(), ui.accent_style())
-                }
-            };
-            let closed = if active.closed {
-                " · connection closed"
-            } else {
-                ""
-            };
-            vec![
-                Line::from(vec![
-                    Span::styled(format!("{glyph} "), style),
-                    Span::styled(
-                        format!(
-                            "{} · {} · {} update{}{closed}",
-                            active.agent,
-                            active.state.label(),
-                            active.updates,
-                            if active.updates == 1 { "" } else { "s" }
+    let lines = if panel.show_live {
+        match panel.active {
+            Some(active) => {
+                let (glyph, style) = match active.state {
+                    AgentRunState::Cancelling => (ui.glyphs().warning, ui.warning_style()),
+                    AgentRunState::Starting | AgentRunState::Running => {
+                        (ui.spinner_glyph(), ui.accent_style())
+                    }
+                };
+                let closed = if active.closed {
+                    " · connection closed"
+                } else {
+                    ""
+                };
+                vec![
+                    Line::from(vec![
+                        Span::styled(format!("{glyph} "), style),
+                        Span::styled(
+                            format!(
+                                "{} · {} · {} update{}{closed}",
+                                active.agent,
+                                active.state.label(),
+                                active.updates,
+                                if active.updates == 1 { "" } else { "s" }
+                            ),
+                            ui.text_style().add_modifier(Modifier::BOLD),
                         ),
-                        ui.text_style().add_modifier(Modifier::BOLD),
-                    ),
-                ]),
-                Line::styled(panel.task_name.to_string(), ui.muted_style()),
-            ]
+                    ]),
+                    Line::styled(panel.task_name.to_string(), ui.muted_style()),
+                ]
+            }
+            None => vec![
+                Line::styled(
+                    "No live session for this task.",
+                    ui.muted_style().add_modifier(Modifier::BOLD),
+                ),
+                Line::styled(
+                    "Press i on the task to send it to an agent.",
+                    ui.muted_style(),
+                ),
+            ],
         }
-        None => vec![
+    } else if let Some(run) = panel.history.get(panel.selected_run) {
+        let status = run.status.label();
+        let ended = run.finished_at.as_deref().unwrap_or("still running");
+        vec![
+            Line::from(vec![
+                Span::styled(
+                    format!("{} · {status}", run.agent_profile),
+                    ui.text_style().add_modifier(Modifier::BOLD),
+                ),
+                Span::styled(format!(" · started {}", run.started_at), ui.muted_style()),
+            ]),
+            Line::from(vec![
+                Span::styled(panel.task_name.to_string(), ui.muted_style()),
+                Span::styled(format!(" · ended {ended}"), ui.muted_style()),
+            ]),
+        ]
+    } else {
+        vec![
             Line::styled(
-                "No live session for this task.",
+                "No saved runs for this task.",
                 ui.muted_style().add_modifier(Modifier::BOLD),
             ),
             Line::styled(
                 "Press i on the task to send it to an agent.",
                 ui.muted_style(),
             ),
-        ],
+        ]
     };
     frame.render_widget(Paragraph::new(lines), area);
 }
 
+fn render_tabs(frame: &mut Frame, area: Rect, panel: &AgentPanelView<'_>, ui: &UiContext) {
+    let mut spans = Vec::new();
+    for (index, tab) in AgentPanelTab::ALL.into_iter().enumerate() {
+        if index > 0 {
+            spans.push(Span::styled("  ", ui.muted_style()));
+        }
+        let label = format!(" {} {} ", index + 1, tab.label());
+        if tab == panel.tab {
+            spans.push(Span::styled(
+                label,
+                ui.accent_style().add_modifier(Modifier::REVERSED),
+            ));
+        } else {
+            spans.push(Span::styled(label, ui.muted_style()));
+        }
+    }
+    if panel.show_live {
+        spans.push(Span::styled(
+            format!("  {} live", ui.glyphs().status_in_progress),
+            ui.success_style(),
+        ));
+    }
+    frame.render_widget(Paragraph::new(Line::from(spans)), area);
+}
+
+fn render_panel_footer(frame: &mut Frame, area: Rect, panel: &AgentPanelView<'_>, ui: &UiContext) {
+    let mut hints = vec!["Tab switch", "1-4 tab", "Esc close"];
+    match panel.tab {
+        AgentPanelTab::Output => hints.push("↑↓ scroll"),
+        AgentPanelTab::History => hints.push("↑↓ select · Enter open"),
+        AgentPanelTab::Plan | AgentPanelTab::Tools => hints.push("↑↓ scroll"),
+    }
+    if panel.scroll > 0 {
+        hints.push("End follow");
+    }
+    if panel.active.is_some() && !panel.show_live {
+        hints.push("l live");
+    }
+    if let Some(active) = panel.active
+        && active.state != AgentRunState::Cancelling
+    {
+        hints.push("Ctrl+x cancel");
+    }
+    frame.render_widget(
+        Paragraph::new(hints.join("  "))
+            .style(ui.muted_style())
+            .alignment(Alignment::Center),
+        area,
+    );
+}
+
 fn render_plan(frame: &mut Frame, area: Rect, panel: &AgentPanelView<'_>, ui: &UiContext) {
-    let mut lines = vec![Line::styled(
-        "Plan",
-        ui.muted_style().add_modifier(Modifier::BOLD),
-    )];
+    if !panel.show_live {
+        frame.render_widget(
+            Paragraph::new(
+                "The plan is only available in the live session.\n\
+                            Press l to return to it while the agent is running.",
+            )
+            .style(ui.muted_style()),
+            area,
+        );
+        return;
+    }
+    let mut lines = Vec::new();
     match panel.active {
         Some(active) if !active.plan.is_empty() => {
-            for step in active.plan.iter().take(3) {
+            for step in active.plan {
                 let (glyph, style) = plan_style(&step.status, ui);
                 lines.push(Line::from(vec![
                     Span::styled(format!(" {glyph} "), style),
@@ -258,7 +380,7 @@ fn render_plan(frame: &mut Frame, area: Rect, panel: &AgentPanelView<'_>, ui: &U
         }
         _ => lines.push(Line::styled(" No plan reported yet.", ui.muted_style())),
     }
-    frame.render_widget(Paragraph::new(lines), area);
+    render_scrolled_lines(frame, area, lines, panel.scroll);
 }
 
 fn plan_style(status: &str, ui: &UiContext) -> (&'static str, Style) {
@@ -270,13 +392,21 @@ fn plan_style(status: &str, ui: &UiContext) -> (&'static str, Style) {
 }
 
 fn render_tools(frame: &mut Frame, area: Rect, panel: &AgentPanelView<'_>, ui: &UiContext) {
-    let mut lines = vec![Line::styled(
-        "Tool calls",
-        ui.muted_style().add_modifier(Modifier::BOLD),
-    )];
+    if !panel.show_live {
+        frame.render_widget(
+            Paragraph::new(
+                "Tool calls are only available in the live session.\n\
+                            Press l to return to it while the agent is running.",
+            )
+            .style(ui.muted_style()),
+            area,
+        );
+        return;
+    }
+    let mut lines = Vec::new();
     match panel.active {
         Some(active) if !active.tools.is_empty() => {
-            for tool in active.tools.iter().rev().take(3) {
+            for tool in active.tools.iter().rev() {
                 let (glyph, style) = tool_style(&tool.status, ui);
                 let title = if tool.title.is_empty() {
                     "tool call"
@@ -296,7 +426,7 @@ fn render_tools(frame: &mut Frame, area: Rect, panel: &AgentPanelView<'_>, ui: &
         }
         _ => lines.push(Line::styled(" No tool calls yet.", ui.muted_style())),
     }
-    frame.render_widget(Paragraph::new(lines), area);
+    render_scrolled_lines(frame, area, lines, panel.scroll);
 }
 
 fn tool_style(status: &str, ui: &UiContext) -> (&'static str, Style) {
@@ -309,37 +439,48 @@ fn tool_style(status: &str, ui: &UiContext) -> (&'static str, Style) {
 }
 
 fn render_output(frame: &mut Frame, area: Rect, panel: &AgentPanelView<'_>, ui: &UiContext) {
-    let output_area = Rect {
-        y: area.y + 1,
-        height: area.height.saturating_sub(1),
-        ..area
-    };
-    frame.render_widget(
-        Paragraph::new("Output").style(ui.muted_style().add_modifier(Modifier::BOLD)),
-        Rect { height: 1, ..area },
-    );
-    let output = panel
-        .active
-        .map_or("", |active| active.output)
-        .trim_end_matches('\n');
+    let output = if panel.show_live {
+        panel.active.map_or("", |active| active.output)
+    } else {
+        panel.transcript.unwrap_or("")
+    }
+    .trim_end_matches('\n');
     if output.is_empty() {
-        frame.render_widget(
-            Paragraph::new("Waiting for the agent's output…").style(ui.muted_style()),
-            output_area,
-        );
+        let placeholder = if panel.show_live {
+            "Waiting for the agent's output…"
+        } else if panel.history.is_empty() {
+            "No runs recorded for this task yet."
+        } else {
+            "This run has no saved transcript."
+        };
+        frame.render_widget(Paragraph::new(placeholder).style(ui.muted_style()), area);
         return;
     }
-    let lines: Vec<&str> = output.lines().collect();
-    let height = output_area.height as usize;
-    let max_scroll = lines.len().saturating_sub(height);
-    let scroll = panel.scroll.min(max_scroll);
-    let end = lines.len().saturating_sub(scroll);
-    let start = end.saturating_sub(height);
-    let visible: Vec<Line> = lines[start..end]
-        .iter()
-        .map(|line| Line::from(*line))
-        .collect();
-    frame.render_widget(Paragraph::new(visible), output_area);
+
+    let total_lines = wrapped_line_count(output, area.width);
+    frame.render_widget(
+        Paragraph::new(output)
+            .wrap(Wrap { trim: false })
+            .scroll((tail_offset(panel.scroll, total_lines, area.height), 0)),
+        area,
+    );
+}
+
+/// Renders already-built rows, scrolling them as one text block.
+fn render_scrolled_lines(frame: &mut Frame, area: Rect, lines: Vec<Line<'_>>, scroll: usize) {
+    let total = lines.len();
+    frame.render_widget(
+        Paragraph::new(lines).scroll((tail_offset(scroll, total, area.height), 0)),
+        area,
+    );
+}
+
+/// Converts a scroll offset measured up from the newest row into the top row
+/// `Paragraph::scroll` expects. `0` follows the tail.
+fn tail_offset(scroll: usize, total_lines: usize, viewport_height: u16) -> u16 {
+    let max_scroll = total_lines.saturating_sub(viewport_height as usize);
+    let from_bottom = scroll.min(max_scroll);
+    u16::try_from(max_scroll - from_bottom).unwrap_or(u16::MAX)
 }
 
 /// Shortens `text` to at most `max` characters, appending `ellipsis` when it
@@ -355,32 +496,42 @@ fn shorten(text: &str, max: usize, ellipsis: &str) -> String {
 }
 
 fn render_history(frame: &mut Frame, area: Rect, panel: &AgentPanelView<'_>, ui: &UiContext) {
-    let mut lines = vec![Line::styled(
-        "History",
-        ui.muted_style().add_modifier(Modifier::BOLD),
-    )];
     if panel.history.is_empty() {
-        lines.push(Line::styled(" No previous runs.", ui.muted_style()));
-    } else {
-        for run in panel.history.iter().take(2) {
-            let (glyph, style) = match run.status {
-                crate::domain::agent_run::AgentRunStatus::Finished => {
-                    (ui.glyphs().success, ui.success_style())
-                }
-                crate::domain::agent_run::AgentRunStatus::Failed => {
-                    (ui.glyphs().error, ui.danger_style())
-                }
-                crate::domain::agent_run::AgentRunStatus::Cancelled => {
-                    (ui.glyphs().warning, ui.warning_style())
-                }
-                crate::domain::agent_run::AgentRunStatus::Running => {
-                    (ui.spinner_glyph(), ui.accent_style())
-                }
-            };
-            let summary = run.summary.as_deref().unwrap_or("no summary");
-            let ellipsis = if ui.glyphs().is_ascii() { "..." } else { "…" };
-            let summary = shorten(summary, 36, ellipsis);
-            lines.push(Line::from(vec![
+        frame.render_widget(
+            Paragraph::new("No previous runs for this task.").style(ui.muted_style()),
+            area,
+        );
+        return;
+    }
+
+    let height = area.height.max(1) as usize;
+    let offset = panel.selected_run.saturating_sub(height.saturating_sub(1));
+    let mut lines = Vec::new();
+    for (index, run) in panel.history.iter().enumerate().skip(offset).take(height) {
+        let (glyph, style) = match run.status {
+            crate::domain::agent_run::AgentRunStatus::Finished => {
+                (ui.glyphs().success, ui.success_style())
+            }
+            crate::domain::agent_run::AgentRunStatus::Failed => {
+                (ui.glyphs().error, ui.danger_style())
+            }
+            crate::domain::agent_run::AgentRunStatus::Cancelled => {
+                (ui.glyphs().warning, ui.warning_style())
+            }
+            crate::domain::agent_run::AgentRunStatus::Running => {
+                (ui.spinner_glyph(), ui.accent_style())
+            }
+        };
+        let summary = run.summary.as_deref().unwrap_or("no summary");
+        let ellipsis = if ui.glyphs().is_ascii() { "..." } else { "…" };
+        let summary = shorten(summary, 36, ellipsis);
+        let row_style = if index == panel.selected_run {
+            Style::default().add_modifier(Modifier::REVERSED)
+        } else {
+            Style::default()
+        };
+        lines.push(
+            Line::from(vec![
                 Span::styled(format!(" {glyph} "), style),
                 Span::raw(format!(
                     "{} · {} · {}",
@@ -389,8 +540,9 @@ fn render_history(frame: &mut Frame, area: Rect, panel: &AgentPanelView<'_>, ui:
                     run.started_at
                 )),
                 Span::styled(format!("  {summary}"), ui.muted_style()),
-            ]));
-        }
+            ])
+            .style(row_style),
+        );
     }
     frame.render_widget(Paragraph::new(lines), area);
 }
@@ -571,6 +723,7 @@ mod tests {
         assert!(text.contains("#205 Send a task to an agent"), "{text}");
         assert!(text.contains("running"), "{text}");
         assert!(text.contains("3 updates"), "{text}");
+        assert!(text.contains("a details"), "{text}");
         assert!(text.contains("Ctrl+x cancel"), "{text}");
         assert!(text.contains("Reading the repository"), "{text}");
     }
@@ -680,6 +833,10 @@ mod tests {
             task_name: "Persistir historial de ejecuciones",
             active: Some(active),
             history: &history,
+            selected_run: 0,
+            transcript: None,
+            show_live: true,
+            tab: AgentPanelTab::Output,
             scroll: 0,
         };
 
@@ -705,10 +862,107 @@ mod tests {
             task_name: "Persistir historial de ejecuciones",
             active: None,
             history: &history,
+            selected_run: 0,
+            transcript: Some("Implemented the panel.\nAll tests pass."),
+            show_live: false,
+            tab: AgentPanelTab::Output,
             scroll: 0,
         };
 
         insta::assert_snapshot!(render_panel_text(&panel, 90, 24, &UiContext::default()));
+    }
+
+    #[test]
+    fn panel_history_tab_lists_every_run_and_marks_the_selected_one() {
+        let history = vec![
+            history_run(
+                "claude",
+                crate::domain::agent_run::AgentRunStatus::Finished,
+                "Agent run finished with claude (end_turn).",
+            ),
+            history_run(
+                "codex",
+                crate::domain::agent_run::AgentRunStatus::Failed,
+                "Agent run failed with codex: the agent exited.",
+            ),
+        ];
+        let panel = AgentPanelView {
+            task_id: 208,
+            task_name: "Persistir historial de ejecuciones",
+            active: None,
+            history: &history,
+            selected_run: 1,
+            transcript: Some("partial output"),
+            show_live: false,
+            tab: AgentPanelTab::History,
+            scroll: 0,
+        };
+
+        insta::assert_snapshot!(render_panel_text(&panel, 90, 24, &UiContext::default()));
+    }
+
+    #[test]
+    fn output_follows_the_tail_by_default() {
+        let output = (1..=30)
+            .map(|line| format!("line{line:02}"))
+            .collect::<Vec<_>>()
+            .join("\n");
+        let history = Vec::new();
+        let active = ActiveSession {
+            agent: "claude",
+            state: AgentRunState::Running,
+            updates: 1,
+            closed: false,
+            plan: &[],
+            tools: &[],
+            output: &output,
+        };
+        let panel = AgentPanelView {
+            task_id: 208,
+            task_name: "Task",
+            active: Some(active),
+            history: &history,
+            selected_run: 0,
+            transcript: None,
+            show_live: true,
+            tab: AgentPanelTab::Output,
+            scroll: 0,
+        };
+        let text = render_panel_text(&panel, 90, 20, &UiContext::default());
+
+        assert!(!text.contains("line01"), "{text}");
+        assert!(text.contains("line30"), "{text}");
+    }
+
+    #[test]
+    fn output_wraps_long_lines_to_the_panel_width() {
+        let output = "Q".repeat(120);
+        let history = Vec::new();
+        let active = ActiveSession {
+            agent: "claude",
+            state: AgentRunState::Running,
+            updates: 1,
+            closed: false,
+            plan: &[],
+            tools: &[],
+            output: &output,
+        };
+        let panel = AgentPanelView {
+            task_id: 208,
+            task_name: "Task",
+            active: Some(active),
+            history: &history,
+            selected_run: 0,
+            transcript: None,
+            show_live: true,
+            tab: AgentPanelTab::Output,
+            scroll: 0,
+        };
+        let text = render_panel_text(&panel, 60, 20, &UiContext::default());
+
+        assert_eq!(text.matches('Q').count(), 120, "{text}");
+        let rows: Vec<&str> = text.lines().filter(|line| line.contains('Q')).collect();
+        assert!(rows.len() > 1, "the long line must be wrapped: {text}");
     }
 
     #[test]
@@ -746,6 +1000,10 @@ mod tests {
             task_name: "Task",
             active: Some(active),
             history: &history,
+            selected_run: 0,
+            transcript: None,
+            show_live: true,
+            tab: AgentPanelTab::Output,
             scroll: 3,
         };
         let ui = UiContext::default()
@@ -758,8 +1016,9 @@ mod tests {
         assert!(text.contains("* claude"), "spinner is ASCII: {text}");
         assert!(!text.contains('✔'), "{text}");
         assert!(!text.contains('…'), "{text}");
-        // Scrolled three lines up from the tail: the newest lines disappear.
+        // Scrolled three rows up from the tail: the newest lines disappear.
         assert!(!text.contains("line01"), "{text}");
+        assert!(text.contains("line12"), "{text}");
         assert!(text.contains("line20"), "{text}");
         assert!(!text.contains("line30"), "{text}");
     }

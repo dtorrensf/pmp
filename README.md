@@ -35,6 +35,15 @@ With PMP, you get a local, blazing-fast, keyboard-driven project manager powered
 
 ---
 
+## 📚 Documentation
+
+- **[docs/MCP-1.0.md](docs/MCP-1.0.md)** — the public **MCP 1.0 contract**: transport, server capabilities, access policy (`--project` / `--read-only`), result envelope, domain model, the **35-tool catalog**, **resources**, **prompts**, **error codes**, limits and change notifications.
+- **[docs/CONFIGURATION.md](docs/CONFIGURATION.md)** — **`config.toml`** full reference, precedence, environment variables, **ACP agent profiles** (`[agents.<name>]`), `pmp agents setup` / `pmp agents test`, supported agent catalog, permissions, agent runs, **`pmp doctor`**, shared-database locking, legacy `theme.toml`.
+- **[docs/MIGRATION-1.0.md](docs/MIGRATION-1.0.md)** — **safe upgrade from PMP 0.6.x to 1.0.0**: backup, automatic pre-migration backup, schema migrations (V1→V8), `pmp snapshot`, `config.toml`, rollback.
+- **[`help.txt`](help.txt)** — `pmp --help` output; every real subcommand (`mcp`, `agents`, `task`, `config`, `snapshot`, `doctor`, and the no-command TUI) is verified against the binary in tests.
+
+---
+
 ## 🚀 Installation
 
 Install the `pmp` binary with Cargo. You need:
@@ -95,14 +104,16 @@ be absolute and is normalized
 Projects without one keep working normally: only flows that operate on the
 filesystem, such as launching an ACP agent, require it.
 
-### Implementing a task with an agent
+### Sending a task to an agent
 
 From a version's task list, select a task and press **i**. PMP checks that the
 task is not done, that every dependency is finished and that the project's
 working directory exists; if anything is missing it explains why and launches
 nothing. It then starts the configured ACP agent in that directory with the
 same implementation prompt the MCP `implement-task` prompt renders, marks the
-task **in progress** and shows the streamed updates above the footer.
+task **in progress** and opens the agent panel so the streamed output is
+readable while the turn runs. The compact line above the footer stays as a
+status summary and advertises the **a** shortcut to reopen the panel.
 
 The ACP `session/new` request also injects a `pmp` MCP server: the same `pmp`
 executable, the same SQLite database and `--project <id>`, so the agent can
@@ -121,11 +132,15 @@ the final review stays with you. The agent profiles come from
 use. `pmp agents setup` creates a profile and `pmp agents test` verifies it;
 see [Configuring ACP agents](#configuring-acp-agents).
 
-Press **a** on a task to open its agent panel: the live state, the plan steps,
-the tool calls, a scrollable stream of the agent's output and the persisted
-history of previous runs. **↑/↓** (and **PageUp/PageDown**) scroll the output,
-**End** returns to the tail, **Ctrl+x** cancels the live turn and **Esc** closes
-the panel.
+Press **a** on a task to open its agent panel. It has four tabs —**Output**,
+**Plan**, **Tools** and **History**— and opens automatically when a run starts.
+**Tab** (or **←/→**) cycles through them and **1–4** selects one directly.
+Output gets the full panel height, wraps long lines, follows the tail while new
+updates arrive and pauses when you scroll with **↑/↓** or **PageUp/PageDown**;
+**End** resumes following. The **History** tab lists every saved run: **↑/↓**
+selects one, **Enter** loads its complete JSONL transcript into Output and **l**
+returns to the live session. **Ctrl+x** cancels the live turn and **Esc** closes
+the panel without stopping it.
 
 Every turn is also recorded in the `agent_runs` table: profile, ACP session,
 status (`running`, `finished`, `failed`, `cancelled`), start and end times, stop
@@ -157,7 +172,7 @@ default. `--allow-permissions` answers every request with "allow once"; only use
 it in a workspace where the agent is allowed to act without review.
 
 With `--json`, stdout carries only JSON lines. The events are `start`, `update`
-(streamed text), `plan`, `tool`, `permission`, `finish` and `error`; the
+(streamed text), `plan`, `tool`, `permission`, `finish`, `error` and `cancelling` (on Ctrl+C); the
 `finish` object names the persisted `run_id`, status, stop reason and summary.
 Text mode writes the same progress in a readable form and keeps errors on
 stderr.
@@ -165,7 +180,8 @@ stderr.
 ### Configuration
 
 All settings live in one optional file, `~/.config/pmp/config.toml` (under
-`$XDG_CONFIG_HOME` when set):
+`$XDG_CONFIG_HOME` when set). Full reference:
+**[docs/CONFIGURATION.md](docs/CONFIGURATION.md)**.
 
 ```toml
 [appearance]
@@ -228,6 +244,10 @@ credentials: they are hidden as `N variable(s) (hidden)` and cannot be edited
 through this command; edit `config.toml` directly for those.
 
 #### Configuring ACP agents
+
+Full ACP configuration reference (profile schema, secrets, agent catalog,
+permissions, what PMP sends an agent, agent runs):
+**[docs/CONFIGURATION.md](docs/CONFIGURATION.md)**.
 
 `pmp agents setup` creates or updates one `[agents.<name>]` profile from a
 catalog versioned with the binary. Run it with no arguments for an interactive
@@ -349,10 +369,10 @@ previous layer's values are kept.
 
 ```text
 $ pmp doctor
-pmp doctor 0.6.1
+pmp doctor 1.0.0
 
 environment
-  ok    version: 0.6.1
+  ok    version: 1.0.0
   ok    platform: linux x86_64
   ok    executable: /usr/bin/pmp
 
@@ -420,6 +440,16 @@ sends `notifications/resources/list_changed`, plus
 `notifications/resources/updated` for the resource URIs the client subscribed
 to. This keeps a listening client in sync while it works through the tools.
 
+**MCP 1.0 contract.** PMP 1.0.0 freezes its MCP surface: **35 tools** with
+full JSON Schemas, `annotations` (`readOnlyHint`/`destructiveHint`/
+`idempotentHint`/`openWorldHint=false`), `outputSchema` + `structuredContent`,
+**1 resource + 6 templates** (`pmp://…`), **4 prompts**
+(`implement-task`, `plan-version`, `review-version`, `release-notes`), and a
+stable **error-code taxonomy**. `tools/list`, `resources/list`,
+`resources/templates/list` and `prompts/list` always give the live truth.
+The complete catalog is in **[docs/MCP-1.0.md](docs/MCP-1.0.md)**; contract
+tests pin it.
+
 #### Shared database and locking
 
 The TUI, the MCP server and agents launched through ACP share one SQLite file
@@ -469,6 +499,17 @@ checks every reference (tasks to versions and projects, notes to tasks,
 dependencies within one version and without cycles) before writing, and the
 import runs in one transaction: a rejected file changes nothing.
 
+### Upgrading from PMP 0.6.x
+
+PMP 1.0.0 opens 0.6.x databases and migrates them safely: stop PMP; back up
+`~/.local/share/pmp/pmp.db` (and `~/.config/pmp`); `pmp snapshot export`;
+install 1.0.0; first start applies pending **schema migrations** (0.6.0 →
+schema 6, 0.6.1 → schema 7, **1.0.0 → schema 8**) after writing an automatic
+**backup** to `backups/` and restores it if a migration fails; verify with
+`pmp doctor`. Schema 8 can't be read by 0.6.x. Full guide incl. rollback:
+**[docs/MIGRATION-1.0.md](docs/MIGRATION-1.0.md)**. (The automatic backup and
+`pmp snapshot` are complementary: file backup vs portable JSON.)
+
 ### Error codes
 
 Every failure carries a stable code, shared by the TUI (as the error toast) and
@@ -485,10 +526,23 @@ the code instead of matching message text:
 | `dependency_blocked` | no | The task has incomplete dependencies; `blockers` lists their ids. |
 | `dependency_cycle` | no | The dependency edge would close a cycle. |
 | `invalid_transition` | no | The state change is not allowed (for example, moving a task that has edges). |
+| `confirmation_required` | no | A destructive change would remove active work or dependents; `blockers` lists them. Retry with `confirm: true`. |
+| `no_ready_task` | no | `claim_next_task`: no todo task with every dependency done matches; nothing changed. |
 | `db_busy` | yes | The store is locked; retrying later may succeed. |
 | `agent_unavailable` | yes | The configured agent could not be started. |
 | `agent_failed` | no | The agent started but the session failed. |
 | `internal` | no | Unexpected failure. Details are logged, never sent to clients. |
+
+Codes never change meaning; new failures get new codes. The shared `ErrorInfo`
+carries `{ code, message, retryable, blockers? }`. MCP **tool** failures stay
+inside the result (`isError: true`, text + JSON); `db_busy`, `internal`,
+`project_scope` and malformed arguments are protocol-level JSON-RPC errors
+with `data.code`. `read_only` (this MCP server runs `--read-only`) and
+`project_scope` are MCP-layer codes. On a `--project` server, out-of-scope
+records are reported exactly like `not_found`. `agent_unavailable` /
+`agent_failed` come from the ACP client (`pmp task run`, TUI), and
+`pmp task run --json` emits the same `code` strings. Full per-tool detail,
+layering and retry guidance: [docs/MCP-1.0.md → Error codes](docs/MCP-1.0.md#error-codes).
 
 ### Command-line options
 

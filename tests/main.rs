@@ -838,3 +838,121 @@ fn binary_agents_setup_verification_never_prints_secrets() {
         "the existing env is preserved:\n{text}"
     );
 }
+
+/// Real subcommands the binary dispatches on, scanned from `src/main.rs`.
+///
+/// The `pmp` match arms look like `Some("doctor") => …` (and
+/// `Some("-v" | "--version")`); flags (`-…`) are not subcommands, and the
+/// `Some(arg)` catch-all is not a literal.
+fn real_subcommands(main_source: &str) -> std::collections::BTreeSet<String> {
+    let mut out = std::collections::BTreeSet::new();
+    let marker = "Some(\"";
+    let mut rest = main_source;
+    while let Some(index) = rest.find(marker) {
+        let mut parts = &rest[index + marker.len()..];
+        while let Some(end) = parts.find('"') {
+            let literal = &parts[..end];
+            if !literal.starts_with('-') {
+                out.insert(literal.to_string());
+            }
+            let tail = parts[end + 1..].trim_start();
+            if let Some(after_pipe) = tail.strip_prefix('|') {
+                let after_pipe = after_pipe.trim_start();
+                if let Some(stripped) = after_pipe.strip_prefix('"') {
+                    parts = stripped;
+                    continue;
+                }
+            }
+            break;
+        }
+        rest = &rest[index + marker.len()..];
+    }
+    out
+}
+
+/// Subcommands listed in help.txt's `Commands:` section (not `Subcommands:`,
+/// which documents sub-subcommands), first token per line; `(no command)`
+/// is not a subcommand.
+fn documented_commands(help: &str) -> std::collections::BTreeSet<String> {
+    let mut out = std::collections::BTreeSet::new();
+    let mut in_commands = false;
+    for line in help.lines() {
+        let trimmed = line.trim_end();
+        if trimmed.trim() == "Commands:" {
+            in_commands = true;
+            continue;
+        }
+        if !in_commands {
+            continue;
+        }
+        if trimmed.trim().is_empty() {
+            break;
+        }
+        if !line.starts_with(char::is_whitespace) {
+            break;
+        }
+        let first = trimmed.split_whitespace().next().unwrap_or("");
+        if first.is_empty() || first.starts_with('(') {
+            continue;
+        }
+        out.insert(first.to_string());
+    }
+    out
+}
+
+#[test]
+fn help_txt_matches_the_real_subcommands_of_the_binary() {
+    let main_source = fs::read_to_string("src/main.rs").expect("src/main.rs should exist");
+    let help = fs::read_to_string("help.txt").expect("help.txt should exist");
+
+    let real = real_subcommands(&main_source);
+    let documented = documented_commands(&help);
+
+    assert!(
+        real.contains("mcp")
+            && real.contains("agents")
+            && real.contains("task")
+            && real.contains("config")
+            && real.contains("snapshot")
+            && real.contains("doctor"),
+        "scanner failed to find the real subcommands in main.rs: {real:?}"
+    );
+    assert!(
+        help.contains("(no command)"),
+        "help.txt must document that no command starts the TUI"
+    );
+
+    let missing_from_help: Vec<_> = real.difference(&documented).collect();
+    assert!(
+        missing_from_help.is_empty(),
+        "real subcommands missing from help.txt Commands: {missing_from_help:?}\nhelp.txt lists {documented:?}"
+    );
+    let not_real: Vec<_> = documented.difference(&real).collect();
+    assert!(
+        not_real.is_empty(),
+        "help.txt lists subcommands the binary does not dispatch: {not_real:?}\nreal: {real:?}"
+    );
+
+    // `pmp <subcommand>` on a sandboxed home must never be rejected as an
+    // unknown top-level command; `--help`/handshake details are per-subcommand.
+    let sandbox = tempfile::tempdir().unwrap();
+    for command in &documented {
+        let output = Command::new(env!("CARGO_BIN_EXE_pmp"))
+            .arg(command)
+            .arg("--help")
+            .env("XDG_CONFIG_HOME", sandbox.path().join("config"))
+            .env("XDG_DATA_HOME", sandbox.path().join("data"))
+            .env("HOME", sandbox.path())
+            .output()
+            .expect("pmp subcommand should spawn");
+        let combined = format!(
+            "{}{}",
+            String::from_utf8_lossy(&output.stdout),
+            String::from_utf8_lossy(&output.stderr)
+        );
+        assert!(
+            !combined.contains("unknown argument"),
+            "documented subcommand '{command}' is not accepted by the binary:\n{combined}"
+        );
+    }
+}

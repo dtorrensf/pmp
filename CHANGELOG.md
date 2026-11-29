@@ -16,6 +16,13 @@
 
 ## [Unreleased]
 
+### Documentation
+
+* Document the public **MCP 1.0 contract** (tools, resources, prompts, error codes) in `docs/MCP-1.0.md`.
+* Document **`config.toml`** and **ACP agent profiles** in `docs/CONFIGURATION.md`; `pmp agents setup`/`test`, `pmp config`, `pmp doctor`, secrets, permissions.
+* Add **migration guide from PMP 0.6.x** in `docs/MIGRATION-1.0.md`: safe upgrade, automatic pre-migration backup, schema migrations, `pmp snapshot`, rollback.
+* Expand `help.txt` and `README.md`; verify in tests that `help.txt` matches the binary's real subcommands.
+
 ### Features
 
 * Add version compaction: freeze a released version into a summary snapshot, review it from the TUI and export it as Markdown with Mermaid charts.

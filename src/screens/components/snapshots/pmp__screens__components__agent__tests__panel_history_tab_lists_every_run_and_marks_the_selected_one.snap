@@ -1,0 +1,27 @@
+---
+source: src/screens/components/agent.rs
+expression: "render_panel_text(&panel, 90, 24, &UiContext::default())"
+---
+
+  ┌Agent · task #208───────────────────────────────────────────────────────────────────┐
+  │codex · failed · started 2026-11-29 10:00:00                                        │
+  │Persistir historial de ejecuciones · ended 2026-11-29 10:01:00                      │
+  │ 1 Output    2 Plan    3 Tools    4 History                                         │
+  │ ✓ claude · finished · 2026-11-29 10:00:00  Agent run finished with claude (end…    │
+  │ ✗ codex · failed · 2026-11-29 10:00:00  Agent run failed with codex: the ag…       │
+  │                                                                                    │
+  │                                                                                    │
+  │                                                                                    │
+  │                                                                                    │
+  │                                                                                    │
+  │                                                                                    │
+  │                                                                                    │
+  │                                                                                    │
+  │                                                                                    │
+  │                                                                                    │
+  │                                                                                    │
+  │                                                                                    │
+  │                                                                                    │
+  │                                                                                    │
+  │               Tab switch  1-4 tab  Esc close  ↑↓ select · Enter open               │
+  └────────────────────────────────────────────────────────────────────────────────────┘

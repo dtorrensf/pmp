@@ -6,14 +6,7 @@ expression: "render_panel_text(&panel, 90, 28, &UiContext::default())"
   ┌Agent · task #208───────────────────────────────────────────────────────────────────┐
   │⠋ claude · running · 12 updates                                                     │
   │Persistir historial de ejecuciones                                                  │
-  │Plan                                                                                │
-  │ ✔ Read the task and the repository                                                 │
-  │ ◐ Implement the panel                                                              │
-  │ ○ Run the tests                                                                    │
-  │Tool calls                                                                          │
-  │ ⠋ Run cargo test (execute)                                                         │
-  │ ✓ Read src/app/agents.rs (read)                                                    │
-  │Output                                                                              │
+  │ 1 Output    2 Plan    3 Tools    4 History   ◐ live                                │
   │Reading the current agent state.                                                    │
   │Adding the plan and tool sections.                                                  │
   │Running the rendering tests.                                                        │
@@ -25,7 +18,14 @@ expression: "render_panel_text(&panel, 90, 28, &UiContext::default())"
   │                                                                                    │
   │                                                                                    │
   │                                                                                    │
-  │History                                                                             │
-  │ ✓ claude · finished · 2026-11-29 10:00:00  Agent run finished with claude (end…    │
-  │                         Esc close  ↑↓ scroll  Ctrl+x cancel                        │
+  │                                                                                    │
+  │                                                                                    │
+  │                                                                                    │
+  │                                                                                    │
+  │                                                                                    │
+  │                                                                                    │
+  │                                                                                    │
+  │                                                                                    │
+  │                                                                                    │
+  │              Tab switch  1-4 tab  Esc close  ↑↓ scroll  Ctrl+x cancel              │
   └────────────────────────────────────────────────────────────────────────────────────┘

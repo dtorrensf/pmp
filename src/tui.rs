@@ -20,6 +20,7 @@ use signal_hook::flag;
 
 pub mod events;
 pub mod sessions;
+pub mod transcript;
 
 use crate::app::App;
 use crate::app::agents::AgentRequest;
@@ -867,6 +868,9 @@ mod tests {
         let _request = app.take_agent_request().expect("the run is queued");
         let session = crate::acp::SessionId::new("sess-refresh");
         app.agent_session_started(session.clone());
+        // The run opened the panel; close it so `q` reaches the screen and the
+        // scripted channel can stop the loop.
+        assert!(app.handle_agent_key(KeyCode::Esc, KeyModifiers::NONE));
 
         // Another process (the injected MCP server) writes through SQLite.
         repo.create_task(

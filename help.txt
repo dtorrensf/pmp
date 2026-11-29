@@ -8,17 +8,58 @@ Options:
 
 Commands:
   mcp              Start the MCP server (--project <id>, --read-only)
-  agents           Configure and verify ACP agents
-  task             Run a task with an ACP agent (headless)
-  config           Inspect or edit config.toml without starting the app
-  snapshot         Export or import a portable JSON snapshot of the whole store
+  agents           Configure and verify ACP agents (setup, test)
+  task             Run a task with an ACP agent (headless): pmp task run <id> --agent <profile>
+  config           Inspect or edit config.toml without starting the app (list, path, get, set, reset)
+  snapshot         Export or import a portable JSON snapshot of the whole store (export, import)
   doctor           Print environment and database diagnostics
   (no command)     Start the interactive TUI (default)
 
+Subcommands:
+  pmp mcp [--project <id>] [--read-only]   MCP 1.0 server on stdio; `pmp mcp --help`
+  pmp agents setup [...]                   Create/update an [agents.<name>] ACP profile from a
+                                           catalog (claude, codex, antigravity, copilot, cursor,
+                                           opencode, pi) or `custom`; `pmp agents setup --help`
+  pmp agents test [PROFILE]                ACP handshake check; `pmp agents test --help`
+  pmp task run <id> --agent <profile>      Run one task with an ACP agent; [--json] [--allow-permissions]
+  pmp config <list|path|get|set|reset>     `pmp config --help`
+  pmp snapshot export [--output <path>]    `pmp snapshot --help`
+  pmp snapshot import <path> [--replace]
+  pmp doctor                               Read-only diagnostics; exit 1 on any failure
+
+Sending a task to an agent:
+  TUI: open a task and press i to send it to an ACP agent (a picker asks which
+       when several [agents.<name>] profiles are configured); the project needs
+       an absolute working_dir, the task must not be done and its dependencies
+       must be done; PMP marks it in_progress, injects a project-scoped `pmp`
+       MCP server and opens the agent panel (Output/Plan/Tools/History tabs;
+       Tab or 1-4 switch, ↑/↓ scroll wrapped output, End follows, Enter loads a
+       saved transcript, l returns live); Ctrl+x cancels; Esc closes; PMP adds
+       a closing note and does NOT mark the task done.
+  CLI: pmp task run <task_id> --agent <profile> [--json] [--allow-permissions]
+       same validation, prompt, project-scoped pmp MCP, closing note, and an
+       agent_runs record + JSONL transcript; headless runs DENY permission
+       requests unless --allow-permissions; exit 0 finished, 1 failed/cancelled,
+       2 usage/unknown profile/task cannot start.
+  History: MCP list_agent_runs; pmp doctor; ~/.local/share/pmp/runs/*.jsonl.
+
+MCP 1.0 contract (pmp mcp):
+  35 tools; resources pmp://projects + pmp://projects/{id} + /tasks + /versions,
+  pmp://versions/{id}/tasks + /summaries, pmp://summaries/{id}; prompts
+  implement-task, plan-version, review-version, release-notes; stable error
+  codes; --project scoping; --read-only; change notifications.
+  Full catalog: docs/MCP-1.0.md. `pmp mcp --help` lists flags.
+
 Configuration:
-  ~/.config/pmp/config.toml   Theme, timeouts, logging and agent profiles
+  ~/.config/pmp/config.toml   Theme, timeouts, logging, database, MCP and
+                              [agents.<name>] ACP agent profiles
+                              (command, args, env-secrets); `pmp config`, `pmp agents`
   ~/.config/pmp/theme.toml    Legacy palette file (still honored)
   ~/.local/share/pmp/logs     Structured JSON logs (pmp.log, rotates at 4 MiB)
+  ~/.local/share/pmp/pmp.db   Shared SQLite store; backups/ pre-migration; runs/; exports/
+  docs/CONFIGURATION.md       Full config.toml + ACP agent profile reference
+  docs/MCP-1.0.md             MCP 1.0 contract catalog
+  docs/MIGRATION-1.0.md       Safe upgrade from PMP 0.6.x (backup + migrations)
 
 Environment (wins over the files):
   NO_COLOR         Disable colors (set to any non-empty value)
@@ -29,3 +70,11 @@ Environment (wins over the files):
   PMP_MCP_TIMEOUT_SECS  Deadline for one MCP repository operation
   PMP_LOG          Log level: trace, debug, info, warn, error
   PMP_LOG_FILE     Log file name (relative to the logs directory)
+  XDG_CONFIG_HOME  Config directory base
+  XDG_DATA_HOME    Data directory base
+
+Safe upgrade from 0.6.x:
+  Stop PMP; back up ~/.local/share/pmp (and pmp.db); `pmp snapshot export`;
+  install 1.0.0; first start applies migrations (schema 6/7 -> 8) after an
+  automatic backup to ~/.local/share/pmp/backups/ and restores it on failure;
+  verify with `pmp doctor`. See docs/MIGRATION-1.0.md.

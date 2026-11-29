@@ -17,7 +17,7 @@ Options:
 
 Output:
   Text mode streams the agent's messages and tool calls. JSON lines use the
-  events start, update, plan, tool, permission, finish and error.
+  events start, update, plan, tool, permission, finish, error and cancelling.
 
 Exit codes:
   0  the agent finished the turn (including a refusal)

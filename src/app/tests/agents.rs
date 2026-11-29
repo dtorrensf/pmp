@@ -186,6 +186,122 @@ fn request_task_run_validates_and_queues_the_only_profile() {
 }
 
 #[test]
+fn launching_a_run_opens_the_panel_and_follows_live_output() {
+    let (_repo, mut app, task_id, _workspace) = ready_app(&[("claude", "unused")]);
+
+    app.dispatch(Action::ImplementTask { task_id });
+
+    let view = app
+        .agent_panel_view()
+        .expect("the panel opens with the run");
+    assert!(view.show_live);
+    assert_eq!(
+        view.tab,
+        crate::screens::components::agent::AgentPanelTab::Output
+    );
+    assert_eq!(
+        view.active.unwrap().output,
+        "",
+        "the session has not started yet"
+    );
+
+    let session = SessionId::new("sess-1");
+    app.agent_session_started(session.clone());
+    app.record_agent_event(chunk(session.as_str(), "first line\n"));
+    assert_eq!(
+        app.agent_panel_view().unwrap().active.unwrap().output,
+        "first line\n"
+    );
+
+    // Manual scrolling pauses the tail; new output does not drag it back.
+    assert!(app.handle_agent_key(KeyCode::Up, KeyModifiers::NONE));
+    assert_eq!(app.agent_panel_view().unwrap().scroll, 1);
+    app.record_agent_event(chunk(session.as_str(), "second line\n"));
+    assert_eq!(app.agent_panel_view().unwrap().scroll, 1);
+    assert!(app.handle_agent_key(KeyCode::End, KeyModifiers::NONE));
+    assert_eq!(app.agent_panel_view().unwrap().scroll, 0);
+
+    // Tabs keep the run alive, and Esc only closes the panel.
+    assert!(app.handle_agent_key(KeyCode::Tab, KeyModifiers::NONE));
+    assert_eq!(
+        app.agent_panel_view().unwrap().tab,
+        crate::screens::components::agent::AgentPanelTab::Plan
+    );
+    assert!(app.handle_agent_key(KeyCode::Char('4'), KeyModifiers::NONE));
+    assert_eq!(
+        app.agent_panel_view().unwrap().tab,
+        crate::screens::components::agent::AgentPanelTab::History
+    );
+    assert!(app.handle_agent_key(KeyCode::Char('1'), KeyModifiers::NONE));
+    assert!(app.handle_agent_key(KeyCode::Esc, KeyModifiers::NONE));
+    assert!(!app.is_agent_panel_open());
+    assert!(app.agent_run().is_some(), "Esc does not cancel the run");
+}
+
+#[test]
+fn the_panel_loads_saved_transcripts_and_opens_the_selected_run() {
+    let (repo, mut app, task_id, _workspace) = ready_app(&[("claude", "unused")]);
+    let runs = tempfile::tempdir().unwrap();
+    let write = |name: &str, text: &str| {
+        let path = runs.path().join(name);
+        let line = serde_json::json!({
+            "sessionId": "sess-1",
+            "update": {
+                "sessionUpdate": "agent_message_chunk",
+                "content": { "type": "text", "text": text }
+            }
+        });
+        std::fs::write(&path, format!("{line}\n")).unwrap();
+        path
+    };
+
+    let first_path = write("first.jsonl", "First run output.");
+    let first = repo.begin_agent_run(task_id, "claude", "sess-1").unwrap();
+    repo.set_agent_run_transcript(first.id.unwrap(), first_path.to_str().unwrap())
+        .unwrap();
+    repo.finish_agent_run(
+        first.id.unwrap(),
+        AgentRunStatus::Finished,
+        Some("end_turn"),
+        "first",
+        "first note",
+    )
+    .unwrap();
+
+    let second_path = write("second.jsonl", "Second run output.");
+    let second = repo.begin_agent_run(task_id, "codex", "sess-2").unwrap();
+    repo.set_agent_run_transcript(second.id.unwrap(), second_path.to_str().unwrap())
+        .unwrap();
+    repo.finish_agent_run(
+        second.id.unwrap(),
+        AgentRunStatus::Failed,
+        None,
+        "second",
+        "second note",
+    )
+    .unwrap();
+
+    app.open_agent_panel(task_id);
+    let view = app.agent_panel_view().unwrap();
+    assert!(!view.show_live);
+    assert_eq!(view.history.len(), 2);
+    assert_eq!(view.transcript, Some("Second run output."));
+
+    assert!(app.handle_agent_key(KeyCode::Char('4'), KeyModifiers::NONE));
+    assert!(app.handle_agent_key(KeyCode::Down, KeyModifiers::NONE));
+    assert_eq!(app.agent_panel_view().unwrap().selected_run, 1);
+    assert!(app.handle_agent_key(KeyCode::Enter, KeyModifiers::NONE));
+
+    let view = app.agent_panel_view().unwrap();
+    assert_eq!(
+        view.tab,
+        crate::screens::components::agent::AgentPanelTab::Output
+    );
+    assert_eq!(view.transcript, Some("First run output."));
+    assert_eq!(view.selected_run, 1);
+}
+
+#[test]
 fn request_task_run_refuses_incomplete_dependencies() {
     let (repo, mut app, _task_id, _workspace) = ready_app(&[("claude", "unused")]);
     let project_id = repo.list_projects().unwrap()[0].id.unwrap();
