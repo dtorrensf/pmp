@@ -104,12 +104,22 @@ nothing. It then starts the configured ACP agent in that directory with the
 same implementation prompt the MCP `implement-task` prompt renders, marks the
 task **in progress** and shows the streamed updates above the footer.
 
+The ACP `session/new` request also injects a `pmp` MCP server: the same `pmp`
+executable, the same SQLite database and `--project <id>`, so the agent can
+read dependencies, add progress notes and update the task through the official
+tools without touching `pmp.db` directly. The initial prompt names the
+`project_id`, `version_id` and `task_id` and tells the agent to use that server.
+While the turn runs, the TUI re-reads the shared store on agent activity, so
+notes and status changes appear without a second writer; PMP only adds its own
+closing note when the run ends.
+
 While the agent works, **Ctrl+x** asks it to stop. When the turn ends, PMP
-appends a note with the agent's output and leaves the task in progress: the
-final verification and the decision to mark it done stay with you. The agent
-profiles come from `[agents.<name>]`; with more than one configured, a picker
-asks which one to use. `pmp agents setup` creates a profile and `pmp agents
-test` verifies it; see [Configuring ACP agents](#configuring-acp-agents).
+appends a note with the agent's output and does not change the status again: the
+agent may have marked the task done through MCP after its own verification, and
+the final review stays with you. The agent profiles come from
+`[agents.<name>]`; with more than one configured, a picker asks which one to
+use. `pmp agents setup` creates a profile and `pmp agents test` verifies it;
+see [Configuring ACP agents](#configuring-acp-agents).
 
 Press **a** on a task to open its agent panel: the live state, the plan steps,
 the tool calls, a scrollable stream of the agent's output and the persisted

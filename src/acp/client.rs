@@ -322,8 +322,9 @@ impl AcpClient {
     /// additional workspace roots will travel here.
     pub async fn new_session_with(
         &self,
-        request: NewSessionRequest,
+        mut request: NewSessionRequest,
     ) -> Result<SessionId, AppError> {
+        request.cwd = absolute_dir(Path::new(&request.cwd))?;
         let params = to_params("session/new", &request)?;
         let result = self.request("session/new", params).await?;
         let response: NewSessionResponse = serde_json::from_value(result)

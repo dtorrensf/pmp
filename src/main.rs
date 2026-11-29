@@ -41,6 +41,7 @@ async fn main() -> anyhow::Result<()> {
             );
             app.set_pending_update(pmp::update::spawn_check(env!("CARGO_PKG_VERSION")));
             app.set_runs_dir(paths.data_dir.join("runs"));
+            app.set_data_dir(paths.data_dir.clone());
             pmp::tui::run(app, &config).await?
         }
     }

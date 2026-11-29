@@ -15,8 +15,9 @@ use super::protocol::{SessionId, StopReason};
 
 /// Loads `task_id` and sends the shared implementation prompt to `session`.
 ///
-/// The caller owns the client and session lifecycle: this helper does not
-/// launch the agent, choose a profile or inject the PMP MCP server (C3/C5).
+/// The caller owns the client and session lifecycle: session creation injects
+/// the project-scoped PMP MCP server (`AgentSessions`), and this helper only
+/// renders the prompt and sends it.
 pub async fn send_implement_task(
     client: &AcpClient,
     session: &SessionId,

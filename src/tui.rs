@@ -3,7 +3,7 @@
 use std::io::{self, Write};
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use anyhow::Context;
 use crossterm::event::{Event, KeyCode, KeyEventKind, KeyModifiers};
@@ -41,6 +41,10 @@ use self::sessions::AgentSessions;
 /// How long the loop waits for an event before producing an animation tick.
 /// It also paces auto-refresh: see [`auto_refresh_ticks`].
 const EVENT_TIMEOUT: Duration = Duration::from_millis(100);
+/// Minimum time between screen refreshes triggered by agent activity. The agent
+/// writes PMP data through MCP in another process, so the TUI re-reads the
+/// store while the turn runs instead of duplicating those writes.
+const AGENT_REFRESH_INTERVAL: Duration = Duration::from_millis(500);
 /// xterm-style escape codes that save and restore the window title. Terminals
 /// that do not support them ignore the sequences.
 const PUSH_TITLE: &[u8] = b"\x1b[22;0t";
@@ -135,6 +139,9 @@ pub async fn run(mut app: App, config: &Config) -> anyhow::Result<()> {
     let mut sessions = AgentSessions::new(events.sender());
     if let Some(runs_dir) = app.runs_dir() {
         sessions = sessions.with_runs_dir(runs_dir);
+    }
+    if let Some(data_dir) = app.data_dir() {
+        sessions = sessions.with_mcp_data_dir(data_dir.to_path_buf());
     }
     // Composition root: the resolved configuration becomes the UI context
     // once, before the first frame.
@@ -236,6 +243,7 @@ where
     E: EventSource,
 {
     let mut refresh_tick = 0usize;
+    let mut last_agent_refresh = Instant::now();
     let mut shown_title = String::new();
     let frame_clock = FrameClock::start();
 
@@ -268,10 +276,26 @@ where
                 }
             }
             TuiEvent::Update(version) => app.set_update_available(version),
-            TuiEvent::Agent(event) => app.record_agent_event(*event),
+            TuiEvent::Agent(event) => {
+                app.record_agent_event(*event);
+                // The agent writes PMP data through its injected MCP server
+                // from another process. Re-read the store while it works so
+                // notes, statuses and dependencies appear without waiting for
+                // the screen's full auto-refresh interval.
+                if app.agent_run().is_some()
+                    && last_agent_refresh.elapsed() >= AGENT_REFRESH_INTERVAL
+                    && app.active_component().auto_refresh_interval().is_some()
+                {
+                    app.dispatch(Action::Refresh);
+                    last_agent_refresh = Instant::now();
+                }
+            }
             TuiEvent::Permission(ask) => app.record_permission_ask(*ask),
             TuiEvent::AgentFinished(finished) => {
                 app.finish_agent_run(&finished);
+                if app.active_component().auto_refresh_interval().is_some() {
+                    app.dispatch(Action::Refresh);
+                }
                 if let Some(client) = sessions.remove(&finished.session) {
                     // Closing stdin and reaping the child can take a moment;
                     // the turn is over, so it must not stall the interface.
@@ -832,6 +856,69 @@ mod tests {
         assert!(
             text.contains("Auto"),
             "dashboard should auto-refresh and show the new task"
+        );
+    }
+
+    #[tokio::test]
+    async fn agent_activity_refreshes_the_dashboard_from_the_shared_store() {
+        let (repo, mut app, _workspace, task_id) = agent_app();
+        app.dispatch(Action::ImplementTask { task_id });
+        let _request = app.take_agent_request().expect("the run is queued");
+        let session = crate::acp::SessionId::new("sess-refresh");
+        app.agent_session_started(session.clone());
+
+        // Another process (the injected MCP server) writes through SQLite.
+        repo.create_task(
+            1,
+            repo.default_version_id(1).unwrap(),
+            "MCP live task",
+            "",
+            Status::Todo,
+            Priority::Low,
+        )
+        .unwrap();
+
+        let (sender, receiver) = tokio::sync::mpsc::unbounded_channel();
+        let stop = Arc::new(AtomicBool::new(false));
+        let mut source = ChannelSource {
+            receiver,
+            sender: sender.clone(),
+            stop: stop.clone(),
+            cancel_on_first_update: false,
+        };
+        tokio::spawn(async move {
+            tokio::time::sleep(Duration::from_millis(600)).await;
+            let _ = sender.send(TuiEvent::Agent(Box::new(events::AgentEvent {
+                session,
+                agent: "sim".to_string(),
+                event: crate::acp::AcpEvent::Update(crate::acp::SessionUpdateNotification {
+                    session_id: crate::acp::SessionId::new("sess-refresh"),
+                    update: crate::acp::SessionUpdate::AgentMessageChunk {
+                        content: crate::acp::ContentBlock::text("MCP wrote a note"),
+                        message_id: None,
+                    },
+                }),
+            })));
+            let _ = sender.send(TuiEvent::Input(char_event('q')));
+        });
+
+        let backend = TestBackend::new(100, 30);
+        let mut terminal = Terminal::new(backend).unwrap();
+        run_loop(
+            &mut app,
+            &mut terminal,
+            &mut source,
+            &stop,
+            &UiContext::default(),
+            &mut test_sessions(),
+        )
+        .await
+        .unwrap();
+
+        let text = render_app_to_string_at_size(&mut app, 100, 30);
+        assert!(
+            text.contains("MCP live task"),
+            "an agent write through MCP is visible without waiting for the auto-refresh: {text}"
         );
     }
 

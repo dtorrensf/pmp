@@ -21,12 +21,19 @@ pub fn implement_task(detail: &TaskDetail, dependencies: &DependencyView) -> Str
         "Implement PMP task #{id}: {}\n\n\
          Status: {}\n\
          Priority: {}\n\n\
+         ## PMP context\n\n\
+         - `project_id`: {}\n\
+         - `version_id`: {}\n\
+         - `task_id`: {}\n\n\
          ## Context\n\n{}\n\n\
          ## Requirements\n\n{}\n\n\
          ## Benefits\n\n{}\n\n",
         task.name,
         task.status.label(),
         task.priority.label(),
+        task.project_id,
+        task.version_id,
+        id,
         section_or_empty(&detail.sections.context),
         section_or_empty(&detail.sections.requirements),
         section_or_empty(&detail.sections.benefits),
@@ -54,10 +61,20 @@ pub fn implement_task(detail: &TaskDetail, dependencies: &DependencyView) -> Str
         }
     }
 
+    text.push_str(&format!(
+        "\n## PMP MCP server\n\n\
+         This session has a `pmp` MCP server scoped to project #{}. Use it as the only way to read or change PMP data:\n\
+         - `get_task`, `list_tasks`, `list_versions` and `get_task_dependencies` for context.\n\
+         - `add_task_note` for progress, decisions and verification evidence.\n\
+         - `update_task_status` for status changes; `list_agent_runs` for previous attempts.\n\
+         Never edit `pmp.db` or call the SQLite file directly. The TUI watches the same store and refreshes as you write.\n\
+         PMP records the closing summary when this turn ends, so do not duplicate that summary as a note.\n\n",
+        task.project_id
+    ));
     text.push_str(
-        "\n## Workflow\n\n\
+        "## Workflow\n\n\
          1. Work only on this task; do not use claim_next_task for a different task.\n\
-         2. If the task is not already in progress, mark it in_progress through the PMP MCP server.\n\
+         2. PMP marks the task in_progress before sending this prompt; if it is still todo, mark it through the MCP server.\n\
          3. Read the relevant code and tests before changing anything.\n\
          4. Keep the change focused on the Context, Requirements and Benefits above.\n\
          5. Run the relevant tests and checks, including formatting and linting when available.\n\
@@ -172,6 +189,14 @@ mod tests {
         let text = implement_task(&detail(), &dependencies());
         for needle in [
             "task #7",
+            "`project_id`: 1",
+            "`version_id`: 2",
+            "`task_id`: 7",
+            "pmp` MCP server scoped to project #1",
+            "add_task_note",
+            "update_task_status",
+            "Never edit `pmp.db`",
+            "closing summary",
             "The MCP server needs prompts.",
             "Add annotations and output schemas.",
             "Clients can discover the contract.",

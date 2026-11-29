@@ -21,6 +21,7 @@
 
 pub mod catalog;
 pub mod client;
+pub mod mcp;
 pub mod permissions;
 pub mod profiles;
 pub mod protocol;
@@ -32,6 +33,7 @@ pub use client::{
     AcpClient, AcpEvent, DEFAULT_PROMPT_TIMEOUT, DEFAULT_REQUEST_TIMEOUT, PermissionHandler,
     SHUTDOWN_GRACE,
 };
+pub use mcp::{PMP_MCP_NAME, XDG_DATA_HOME_ENV, pmp_mcp_server};
 pub use permissions::{Allowlist, Decision, PermissionRequest, Rule};
 pub use protocol::{
     AgentCapabilities, AuthMethod, CancelNotification, ContentBlock, Implementation,

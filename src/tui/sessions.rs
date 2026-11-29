@@ -23,8 +23,8 @@ use tokio::sync::mpsc::UnboundedSender;
 use tokio::task::JoinHandle;
 
 use crate::acp::{
-    AcpClient, AcpEvent, PermissionHandler, PermissionRequest, SessionId, SessionUpdate,
-    SessionUpdateNotification,
+    AcpClient, AcpEvent, McpServer, NewSessionRequest, PermissionHandler, PermissionRequest,
+    SessionId, SessionUpdate, SessionUpdateNotification, pmp_mcp_server,
 };
 use crate::application::runs::{self, PreparedRun};
 use crate::config::AgentProfile;
@@ -58,6 +58,11 @@ pub struct AgentSessions {
     /// Directory for the JSONL transcript of each run. `None` disables
     /// transcripts, which is what unit tests that do not exercise them use.
     runs_dir: Option<PathBuf>,
+    /// Executable injected as the PMP MCP server. Tests override it with the
+    /// compiled binary; production uses the running executable.
+    mcp_executable: Option<PathBuf>,
+    /// PMP data directory, used to point the injected server at the same DB.
+    mcp_data_dir: Option<PathBuf>,
 }
 
 impl AgentSessions {
@@ -67,6 +72,8 @@ impl AgentSessions {
             sender,
             sessions: BTreeMap::new(),
             runs_dir: None,
+            mcp_executable: None,
+            mcp_data_dir: None,
         }
     }
 
@@ -74,6 +81,30 @@ impl AgentSessions {
     pub fn with_runs_dir(mut self, dir: impl Into<PathBuf>) -> Self {
         self.runs_dir = Some(dir.into());
         self
+    }
+
+    /// Overrides the executable spawned as the PMP MCP server. Production
+    /// leaves it unset so [`std::env::current_exe`] is used.
+    pub fn with_mcp_executable(mut self, executable: impl Into<PathBuf>) -> Self {
+        self.mcp_executable = Some(executable.into());
+        self
+    }
+
+    /// Points the injected MCP server at the data directory of this PMP.
+    pub fn with_mcp_data_dir(mut self, dir: impl Into<PathBuf>) -> Self {
+        self.mcp_data_dir = Some(dir.into());
+        self
+    }
+
+    fn mcp_executable(&self) -> Result<PathBuf, AppError> {
+        if let Some(executable) = &self.mcp_executable {
+            return Ok(executable.clone());
+        }
+        std::env::current_exe().map_err(|error| {
+            AppError::AgentUnavailable(format!(
+                "cannot resolve the pmp executable for the MCP server: {error}"
+            ))
+        })
     }
 
     /// Starts streaming `client`'s events as `session`.
@@ -126,8 +157,14 @@ impl AgentSessions {
         prepared: &PreparedRun,
         repo: Arc<dyn Repository>,
     ) -> Result<SessionId, AppError> {
+        let mcp_executable = self.mcp_executable()?;
         let client = AcpClient::launch_in(profile, &prepared.working_dir).await?;
-        let session = match open_session(&client, &prepared.working_dir).await {
+        let mcp_server = pmp_mcp_server(
+            &mcp_executable,
+            prepared.project_id,
+            self.mcp_data_dir.as_deref(),
+        );
+        let session = match open_session(&client, &prepared.working_dir, vec![mcp_server]).await {
             Ok(session) => session,
             Err(error) => {
                 client.shutdown().await;
@@ -265,11 +302,21 @@ impl AgentSessions {
     }
 }
 
-/// Negociates the protocol and creates a session in `cwd`. Kept apart so the
-/// caller can shut the process down when either step fails.
-async fn open_session(client: &AcpClient, cwd: &Path) -> Result<SessionId, AppError> {
+/// Negociates the protocol and creates a session in `cwd`, injecting the MCP
+/// servers the agent must connect to. Kept apart so the caller can shut the
+/// process down when either step fails.
+async fn open_session(
+    client: &AcpClient,
+    cwd: &Path,
+    mcp_servers: Vec<McpServer>,
+) -> Result<SessionId, AppError> {
     client.initialize().await?;
-    client.new_session(cwd).await
+    client
+        .new_session_with(NewSessionRequest {
+            cwd: cwd.to_string_lossy().into_owned(),
+            mcp_servers,
+        })
+        .await
 }
 
 /// Routes an agent's permission request to the loop and waits for the answer.

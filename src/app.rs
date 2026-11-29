@@ -87,6 +87,9 @@ pub struct App {
     /// Directory for agent run transcripts. The composition root sets it to
     /// `<data dir>/runs`; tests that do not exercise transcripts leave it unset.
     runs_dir: Option<PathBuf>,
+    /// PMP data directory, used to keep the injected MCP server on the same
+    /// database. The composition root sets it; tests may leave it unset.
+    data_dir: Option<PathBuf>,
     components: Components,
 }
 
@@ -126,6 +129,7 @@ impl App {
             allowlist: Allowlist::default(),
             current_version: env!("CARGO_PKG_VERSION").to_string(),
             runs_dir: None,
+            data_dir: None,
             components: Components {
                 project_list: ProjectListScreen::new(repo.clone()),
                 dashboard: ProjectDashboard::new(repo.clone()),
@@ -164,6 +168,16 @@ impl App {
     /// The transcript directory, when the composition root configured one.
     pub fn runs_dir(&self) -> Option<&Path> {
         self.runs_dir.as_deref()
+    }
+
+    /// Sets PMP's data directory, so injected MCP servers open the same store.
+    pub fn set_data_dir(&mut self, dir: PathBuf) {
+        self.data_dir = Some(dir);
+    }
+
+    /// The data directory, when the composition root configured one.
+    pub fn data_dir(&self) -> Option<&Path> {
+        self.data_dir.as_deref()
     }
 
     pub(crate) fn update_check_cancel_handle(&self) -> Option<Arc<AtomicBool>> {
