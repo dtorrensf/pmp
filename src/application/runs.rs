@@ -6,13 +6,18 @@
 //! rules that must hold *before* an agent is launched and the note that is
 //! written *after* the turn ends; the ACP transport itself stays in
 //! [`crate::acp`], so this module never talks to a subprocess.
+//!
+//! Since C22 every run works in its own Git worktree (see [`crate::workspace`]).
+//! The worktree is provisioned here, kept after the run ends for review and
+//! removed only by the explicit [`cleanup`] action.
 
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 
 use crate::db::repository::Repository;
-use crate::domain::agent_run::{AgentRun, AgentRunStatus, RunOutcome};
+use crate::domain::agent_run::{AgentRun, AgentRunStatus, CleanupState, RunOutcome};
 use crate::domain::error::AppError;
 use crate::domain::task::{Status, Task, TaskNote};
+use crate::workspace::{self, Workspace};
 
 use super::dependencies;
 use super::notes;
@@ -30,8 +35,11 @@ pub struct PreparedRun {
     pub task_name: String,
     pub project_id: i64,
     pub version_id: i64,
-    /// Existing absolute directory the agent is launched in.
+    /// Existing absolute directory of the project, as configured.
     pub working_dir: PathBuf,
+    /// Top level of the Git checkout the run branches from. Verified clean
+    /// and committed by [`prepare`].
+    pub checkout: PathBuf,
     /// The shared M7 implementation prompt.
     pub prompt: String,
 }
@@ -39,7 +47,8 @@ pub struct PreparedRun {
 /// Validates and prepares a run for `task_id`.
 ///
 /// The task must not be done, every dependency must be done and the project
-/// must have an existing `working_dir`. The prompt comes from
+/// must have an existing `working_dir` inside a Git repository whose checkout
+/// is clean and has at least one commit. The prompt comes from
 /// [`prompts::implement_task`], the same template the MCP `implement-task`
 /// prompt renders, so both transports send identical instructions.
 pub fn prepare(repo: &dyn Repository, task_id: i64) -> Result<PreparedRun, AppError> {
@@ -84,14 +93,157 @@ pub fn prepare(repo: &dyn Repository, task_id: i64) -> Result<PreparedRun, AppEr
         )));
     }
 
+    let checkout = workspace::check_ready(&working_dir)?;
+
     Ok(PreparedRun {
         task_id,
         task_name: detail.task.name.clone(),
         project_id: detail.task.project_id,
         version_id: detail.task.version_id,
         working_dir,
+        checkout,
         prompt: prompts::implement_task(&detail, &dependencies),
     })
+}
+
+/// Creates the isolated worktree of run `run_id` and stores its metadata.
+///
+/// The caller has already begun the run row, so the id is unique. When the
+/// metadata cannot be stored the new worktree is removed again.
+pub fn provision(
+    repo: &dyn Repository,
+    run_id: i64,
+    prepared: &PreparedRun,
+    worktrees_dir: &Path,
+) -> Result<Workspace, AppError> {
+    let workspace = workspace::create(&prepared.checkout, worktrees_dir, prepared.task_id, run_id)?;
+    if let Err(error) = repo.attach_agent_run_workspace(run_id, &workspace.record()) {
+        let _ = workspace::release_if_pristine(
+            &workspace.repository_path,
+            &workspace.path,
+            &workspace.branch,
+            &workspace.base_commit,
+        );
+        return Err(error);
+    }
+    Ok(workspace)
+}
+
+/// Records that the agent session of `run_id` exists.
+pub fn attach_session(repo: &dyn Repository, run_id: i64, session: &str) -> Result<(), AppError> {
+    repo.set_agent_run_session(run_id, session)
+}
+
+/// Closes a run that could not start, with the actionable reason. Its
+/// workspace is released when nothing was done in it, and kept otherwise.
+pub fn fail_run(
+    repo: &dyn Repository,
+    run_id: i64,
+    agent: &str,
+    message: &str,
+) -> Result<AgentRun, AppError> {
+    let outcome = RunOutcome::failed(message);
+    let summary = closing_summary(agent, &outcome, false);
+    let note = closing_note(agent, &outcome, "", false);
+    let run = repo.finish_agent_run(run_id, AgentRunStatus::Failed, None, &summary, &note)?;
+    release_workspace(repo, &run)
+}
+
+/// Removes the worktree and branch of a finished run when they hold no work.
+/// Used for launch failures only: a run that did any work keeps its branch.
+fn release_workspace(repo: &dyn Repository, run: &AgentRun) -> Result<AgentRun, AppError> {
+    let Some(workspace) = run.workspace.as_ref() else {
+        return Ok(run.clone());
+    };
+    if workspace.state != CleanupState::Retained {
+        return Ok(run.clone());
+    }
+    let released = workspace::release_if_pristine(
+        Path::new(&workspace.repository_path),
+        Path::new(&workspace.path),
+        &workspace.branch,
+        &workspace.base_commit,
+    );
+    match released {
+        Ok(true) => {
+            repo.set_agent_run_cleanup_state(
+                run.id.unwrap_or_default(),
+                CleanupState::BranchRemoved,
+            )?;
+            repo.get_agent_run(run.id.unwrap_or_default())
+        }
+        Ok(false) => Ok(run.clone()),
+        Err(error) => {
+            tracing::warn!(%error, run = run.id.unwrap_or_default(), "cannot release an unused agent worktree");
+            Ok(run.clone())
+        }
+    }
+}
+
+/// What the explicit cleanup of a run may remove. Every flag is a confirmation
+/// the user gave; without it the cleanup stops before changing anything.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub struct CleanupOptions {
+    /// Also delete the branch, not only the worktree.
+    pub delete_branch: bool,
+    /// Drop uncommitted changes in the worktree.
+    pub discard_changes: bool,
+    /// Delete the branch even with commits the checkout does not contain.
+    pub discard_commits: bool,
+}
+
+/// Removes the worktree of a finished run and, when asked, its branch.
+///
+/// Nothing is merged. Uncommitted changes need `discard_changes`, and a branch
+/// with commits outside the checkout needs `discard_commits`; otherwise the
+/// call returns `confirmation_required` and the run is left as it was. A run
+/// still in progress cannot be cleaned up.
+pub fn cleanup(
+    repo: &dyn Repository,
+    run_id: i64,
+    options: CleanupOptions,
+) -> Result<AgentRun, AppError> {
+    let run = repo.get_agent_run(run_id)?;
+    let Some(workspace) = run.workspace.clone() else {
+        return Err(AppError::Validation(format!(
+            "run #{run_id} has no isolated worktree to clean up"
+        )));
+    };
+    if run.status == AgentRunStatus::Running {
+        return Err(AppError::Validation(format!(
+            "run #{run_id} is still running; cancel it before cleaning up its worktree"
+        )));
+    }
+    let worktree_left = workspace.state.has_worktree();
+    if workspace.state == CleanupState::BranchRemoved
+        || (workspace.state == CleanupState::Removed && !options.delete_branch)
+    {
+        return Ok(run);
+    }
+    let root = PathBuf::from(&workspace.repository_path);
+    let path = PathBuf::from(&workspace.path);
+
+    if worktree_left
+        && path.exists()
+        && !options.discard_changes
+        && workspace::has_uncommitted_changes(&path)?
+    {
+        return Err(AppError::ConfirmationRequired {
+            message: format!(
+                "the worktree of run #{run_id} has uncommitted changes that would be lost. Confirm to discard them and remove it."
+            ),
+            blockers: Vec::new(),
+        });
+    }
+    if worktree_left {
+        workspace::remove_worktree(&root, &path, options.discard_changes)?;
+        repo.set_agent_run_cleanup_state(run_id, CleanupState::Removed)?;
+    }
+    if options.delete_branch {
+        workspace::delete_branch(&root, &workspace.branch, options.discard_commits)?;
+        repo.set_agent_run_cleanup_state(run_id, CleanupState::BranchRemoved)?;
+    }
+    repo.get_agent_run(run_id)
 }
 
 /// Moves the task to `InProgress` right before the prompt is sent.
@@ -218,10 +370,7 @@ pub fn record_launch_failure(
     let Some(run_id) = run.id else {
         return Err(AppError::Internal);
     };
-    let outcome = RunOutcome::failed(message);
-    let summary = closing_summary(agent, &outcome, false);
-    let note = closing_note(agent, &outcome, "", false);
-    repo.finish_agent_run(run_id, AgentRunStatus::Failed, None, &summary, &note)
+    fail_run(repo, run_id, agent, message)
 }
 
 /// Records the outcome of a run as a task note.
@@ -257,6 +406,7 @@ mod tests {
     fn project_with_working_dir() -> (StubRepository, tempfile::TempDir, i64, i64) {
         let repo = StubRepository::default();
         let workspace = tempfile::tempdir().unwrap();
+        crate::workspace::test_support::repo_with_commit(workspace.path());
         let project = repo
             .create_project("Alpha", "", Some(workspace.path().to_str().unwrap()))
             .unwrap();
@@ -523,6 +673,362 @@ mod closing_tests {
         assert_eq!(
             closing_status(&RunOutcome::failed("x"), false),
             (AgentRunStatus::Failed, None)
+        );
+    }
+}
+
+#[cfg(test)]
+mod workspace_tests {
+    use std::path::PathBuf;
+
+    use crate::db::repository::{
+        ProjectRepository, RepositoryPolicy, RunRepository, TaskRepository,
+    };
+    use crate::db::stub::StubRepository;
+    use crate::domain::agent_run::{AgentRunStatus, CleanupState};
+    use crate::domain::error::AppError;
+    use crate::domain::task::{Priority, Status};
+    use crate::workspace::test_support::{git_in, repo_with_commit};
+
+    use super::{CleanupOptions, cleanup, fail_run, prepare, provision};
+
+    /// A project bound to a clean repository with one commit, one task, and a
+    /// separate directory where worktrees are created.
+    struct Fixture {
+        repo: StubRepository,
+        checkout: tempfile::TempDir,
+        worktrees: tempfile::TempDir,
+        task_id: i64,
+    }
+
+    fn fixture() -> Fixture {
+        let repo = StubRepository::default();
+        let checkout = tempfile::tempdir().unwrap();
+        repo_with_commit(checkout.path());
+        let project_id = repo
+            .create_project("Alpha", "", Some(checkout.path().to_str().unwrap()))
+            .unwrap()
+            .id
+            .unwrap();
+        let version_id = repo.default_version_id(project_id).unwrap();
+        let task_id = repo
+            .create_task(
+                project_id,
+                version_id,
+                "Implement C22",
+                "",
+                Status::Todo,
+                Priority::High,
+            )
+            .unwrap()
+            .id
+            .unwrap();
+        Fixture {
+            repo,
+            checkout,
+            worktrees: tempfile::tempdir().unwrap(),
+            task_id,
+        }
+    }
+
+    /// Begins a run and gives it its worktree, as the launch does.
+    fn start(fixture: &Fixture) -> (i64, crate::workspace::Workspace) {
+        let prepared = prepare(&fixture.repo, fixture.task_id).unwrap();
+        let run = super::begin(&fixture.repo, fixture.task_id, "claude", "unstarted").unwrap();
+        let run_id = run.id.unwrap();
+        let workspace = provision(&fixture.repo, run_id, &prepared, fixture.worktrees.path())
+            .expect("the worktree is created");
+        (run_id, workspace)
+    }
+
+    fn commit_agent_work(workspace: &crate::workspace::Workspace) {
+        std::fs::write(workspace.path.join("feature.txt"), "work\n").unwrap();
+        git_in(&workspace.path, &["add", "feature.txt"]);
+        git_in(&workspace.path, &["commit", "-q", "-m", "agent work"]);
+    }
+
+    #[test]
+    fn prepare_refuses_a_checkout_with_uncommitted_changes() {
+        let fixture = fixture();
+        std::fs::write(fixture.checkout.path().join("README.md"), "edited\n").unwrap();
+        assert!(matches!(
+            prepare(&fixture.repo, fixture.task_id),
+            Err(AppError::Validation(message))
+                if message.contains("uncommitted change") && message.contains("README.md")
+        ));
+    }
+
+    #[test]
+    fn prepare_refuses_a_directory_that_is_not_a_git_repository() {
+        let fixture = fixture();
+        let plain = tempfile::tempdir().unwrap();
+        let project = fixture.repo.get_task(fixture.task_id).unwrap().project_id;
+        fixture
+            .repo
+            .update_project(project, "Alpha", "", Some(plain.path().to_str().unwrap()))
+            .unwrap();
+        assert!(matches!(
+            prepare(&fixture.repo, fixture.task_id),
+            Err(AppError::Validation(message)) if message.contains("not a Git repository")
+        ));
+    }
+
+    #[test]
+    fn prepare_returns_the_checkout_root_for_the_worktree() {
+        let fixture = fixture();
+        let prepared = prepare(&fixture.repo, fixture.task_id).unwrap();
+        assert_eq!(
+            prepared.checkout.canonicalize().unwrap(),
+            fixture.checkout.path().canonicalize().unwrap()
+        );
+        assert_eq!(prepared.working_dir, fixture.checkout.path());
+    }
+
+    #[test]
+    fn provision_creates_the_worktree_and_stores_its_metadata() {
+        let fixture = fixture();
+        let head = git_in(fixture.checkout.path(), &["rev-parse", "HEAD"]);
+        let (run_id, workspace) = start(&fixture);
+
+        let run = fixture.repo.get_agent_run(run_id).unwrap();
+        let stored = run.workspace.expect("the run keeps its workspace");
+        assert_eq!(stored.state, CleanupState::Active);
+        assert_eq!(stored.path, workspace.path.display().to_string());
+        assert_eq!(
+            stored.branch,
+            format!("pmp/task-{}-run-{run_id}", fixture.task_id)
+        );
+        assert_eq!(stored.base_commit, head);
+        assert!(workspace.path.join("README.md").is_file());
+    }
+
+    #[test]
+    fn a_finished_run_keeps_its_work_for_review() {
+        let fixture = fixture();
+        let (run_id, workspace) = start(&fixture);
+        commit_agent_work(&workspace);
+
+        let run = fail_run(&fixture.repo, run_id, "claude", "agent stopped").unwrap();
+
+        assert_eq!(run.status, AgentRunStatus::Failed);
+        assert_eq!(run.workspace.unwrap().state, CleanupState::Retained);
+        assert!(workspace.path.exists(), "the worktree is kept");
+        assert!(
+            !git_in(
+                fixture.checkout.path(),
+                &["branch", "--list", &workspace.branch]
+            )
+            .is_empty(),
+            "the branch is kept"
+        );
+    }
+
+    #[test]
+    fn a_launch_failure_with_no_work_releases_the_worktree_and_branch() {
+        let fixture = fixture();
+        let (run_id, workspace) = start(&fixture);
+
+        let run = fail_run(&fixture.repo, run_id, "claude", "binary not found").unwrap();
+
+        assert_eq!(run.workspace.unwrap().state, CleanupState::BranchRemoved);
+        assert!(!workspace.path.exists());
+        assert!(
+            git_in(
+                fixture.checkout.path(),
+                &["branch", "--list", &workspace.branch]
+            )
+            .is_empty()
+        );
+        assert_eq!(
+            fixture.repo.get_task(fixture.task_id).unwrap().status,
+            Status::Todo
+        );
+    }
+
+    #[test]
+    fn cleanup_refuses_a_run_that_is_still_running() {
+        let fixture = fixture();
+        let (run_id, _workspace) = start(&fixture);
+        assert!(matches!(
+            cleanup(&fixture.repo, run_id, CleanupOptions::default()),
+            Err(AppError::Validation(message)) if message.contains("still running")
+        ));
+    }
+
+    #[test]
+    fn cleanup_asks_before_discarding_uncommitted_changes() {
+        let fixture = fixture();
+        let (run_id, workspace) = start(&fixture);
+        std::fs::write(workspace.path.join("draft.txt"), "wip\n").unwrap();
+        fail_run(&fixture.repo, run_id, "claude", "stopped").unwrap();
+
+        assert!(matches!(
+            cleanup(&fixture.repo, run_id, CleanupOptions::default()),
+            Err(AppError::ConfirmationRequired { .. })
+        ));
+        assert!(workspace.path.exists(), "nothing was removed");
+        assert_eq!(
+            fixture
+                .repo
+                .get_agent_run(run_id)
+                .unwrap()
+                .workspace
+                .unwrap()
+                .state,
+            CleanupState::Retained
+        );
+
+        let run = cleanup(
+            &fixture.repo,
+            run_id,
+            CleanupOptions {
+                discard_changes: true,
+                ..CleanupOptions::default()
+            },
+        )
+        .unwrap();
+        assert_eq!(run.workspace.unwrap().state, CleanupState::Removed);
+        assert!(!workspace.path.exists());
+    }
+
+    #[test]
+    fn agent_commits_survive_the_worktree_and_need_confirmation_to_delete_the_branch() {
+        let fixture = fixture();
+        let checkout_head = git_in(fixture.checkout.path(), &["rev-parse", "HEAD"]);
+        let (run_id, workspace) = start(&fixture);
+        commit_agent_work(&workspace);
+        fail_run(&fixture.repo, run_id, "claude", "stopped").unwrap();
+
+        // Removing the worktree keeps the branch and its commit.
+        let run = cleanup(&fixture.repo, run_id, CleanupOptions::default()).unwrap();
+        assert_eq!(run.workspace.unwrap().state, CleanupState::Removed);
+        assert!(!workspace.path.exists());
+        assert!(
+            !git_in(
+                fixture.checkout.path(),
+                &["branch", "--list", &workspace.branch]
+            )
+            .is_empty()
+        );
+        assert!(!fixture.checkout.path().join("feature.txt").exists());
+        assert_eq!(
+            git_in(fixture.checkout.path(), &["rev-parse", "HEAD"]),
+            checkout_head
+        );
+
+        // The branch holds a commit the checkout lacks: deleting it needs more.
+        let delete = CleanupOptions {
+            delete_branch: true,
+            ..CleanupOptions::default()
+        };
+        assert!(matches!(
+            cleanup(&fixture.repo, run_id, delete),
+            Err(AppError::ConfirmationRequired { .. })
+        ));
+        assert_eq!(
+            fixture
+                .repo
+                .get_agent_run(run_id)
+                .unwrap()
+                .workspace
+                .unwrap()
+                .state,
+            CleanupState::Removed
+        );
+
+        let run = cleanup(
+            &fixture.repo,
+            run_id,
+            CleanupOptions {
+                delete_branch: true,
+                discard_commits: true,
+                ..CleanupOptions::default()
+            },
+        )
+        .unwrap();
+        assert_eq!(run.workspace.unwrap().state, CleanupState::BranchRemoved);
+        assert!(
+            git_in(
+                fixture.checkout.path(),
+                &["branch", "--list", &workspace.branch]
+            )
+            .is_empty()
+        );
+    }
+
+    #[test]
+    fn a_branch_already_merged_by_the_user_is_deleted_without_confirmation() {
+        let fixture = fixture();
+        let (run_id, workspace) = start(&fixture);
+        commit_agent_work(&workspace);
+        fail_run(&fixture.repo, run_id, "claude", "stopped").unwrap();
+        // The user merges the work into the checkout themselves.
+        git_in(
+            fixture.checkout.path(),
+            &["merge", "-q", "--ff-only", &workspace.branch],
+        );
+
+        let run = cleanup(
+            &fixture.repo,
+            run_id,
+            CleanupOptions {
+                delete_branch: true,
+                ..CleanupOptions::default()
+            },
+        )
+        .unwrap();
+        assert_eq!(run.workspace.unwrap().state, CleanupState::BranchRemoved);
+        assert!(
+            git_in(
+                fixture.checkout.path(),
+                &["branch", "--list", &workspace.branch]
+            )
+            .is_empty()
+        );
+        assert!(fixture.checkout.path().join("feature.txt").exists());
+    }
+
+    #[test]
+    fn cleanup_is_idempotent_and_a_run_without_workspace_is_explained() {
+        let fixture = fixture();
+        let (run_id, workspace) = start(&fixture);
+        // Unsaved work keeps the worktree, so the cleanup has something to do.
+        std::fs::write(workspace.path.join("draft.txt"), "wip\n").unwrap();
+        fail_run(&fixture.repo, run_id, "claude", "stopped").unwrap();
+        cleanup(
+            &fixture.repo,
+            run_id,
+            CleanupOptions {
+                discard_changes: true,
+                ..CleanupOptions::default()
+            },
+        )
+        .unwrap();
+        // Cleaning up again changes nothing and does not fail.
+        let again = cleanup(&fixture.repo, run_id, CleanupOptions::default()).unwrap();
+        assert_eq!(again.workspace.unwrap().state, CleanupState::Removed);
+
+        let bare = super::begin(&fixture.repo, fixture.task_id, "claude", "unstarted").unwrap();
+        assert!(matches!(
+            cleanup(&fixture.repo, bare.id.unwrap(), CleanupOptions::default()),
+            Err(AppError::Validation(message)) if message.contains("no isolated worktree")
+        ));
+    }
+
+    #[test]
+    fn a_worktree_directory_inside_the_checkout_is_refused_before_provisioning() {
+        let fixture = fixture();
+        let prepared = prepare(&fixture.repo, fixture.task_id).unwrap();
+        let run = super::begin(&fixture.repo, fixture.task_id, "claude", "unstarted").unwrap();
+        let inside: PathBuf = fixture.checkout.path().join("worktrees");
+        assert!(provision(&fixture.repo, run.id.unwrap(), &prepared, &inside).is_err());
+        assert!(
+            fixture
+                .repo
+                .get_agent_run(run.id.unwrap())
+                .unwrap()
+                .workspace
+                .is_none()
         );
     }
 }

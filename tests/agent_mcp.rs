@@ -148,6 +148,35 @@ for line in sys.stdin:
         })
 "#;
 
+/// Runs git in `dir` with a fixed identity; panics when git fails.
+fn git(dir: &Path, args: &[&str]) -> String {
+    let output = Command::new("git")
+        .arg("-C")
+        .arg(dir)
+        .args([
+            "-c",
+            "user.name=PMP Test",
+            "-c",
+            "user.email=pmp@example.test",
+            "-c",
+            "commit.gpgsign=false",
+        ])
+        .args(args)
+        .output()
+        .expect("git should run");
+    assert!(output.status.success(), "git {args:?} failed");
+    String::from_utf8_lossy(&output.stdout).trim().to_string()
+}
+
+/// A Git checkout with one commit, the precondition of every agent run.
+fn init_repo(dir: &Path) {
+    std::fs::create_dir_all(dir).unwrap();
+    git(dir, &["init", "-q", "-b", "main"]);
+    std::fs::write(dir.join("README.md"), "initial\n").unwrap();
+    git(dir, &["add", "README.md"]);
+    git(dir, &["commit", "-q", "-m", "initial"]);
+}
+
 fn write_agent(dir: &Path, task_id: i64, capture: &Path) -> PathBuf {
     use std::os::unix::fs::PermissionsExt;
 
@@ -174,7 +203,7 @@ async fn an_acp_agent_uses_the_injected_scoped_pmp_mcp_server() {
     let data_dir = temp.path().join("data").join("pmp");
     std::fs::create_dir_all(&data_dir).unwrap();
     let workspace = temp.path().join("workspace");
-    std::fs::create_dir_all(&workspace).unwrap();
+    init_repo(&workspace);
     let capture = temp.path().join("capture");
 
     let repo = Arc::new(SqliteRepository::open(data_dir.join("pmp.db")).unwrap());
@@ -224,12 +253,14 @@ async fn an_acp_agent_uses_the_injected_scoped_pmp_mcp_server() {
     let (sender, mut receiver) = tokio::sync::mpsc::unbounded_channel();
     let mut sessions = AgentSessions::new(sender)
         .with_mcp_executable(PathBuf::from(env!("CARGO_BIN_EXE_pmp")))
-        .with_mcp_data_dir(data_dir.clone());
+        .with_mcp_data_dir(data_dir.clone())
+        .with_worktrees_dir(temp.path().join("worktrees"));
 
-    let session = sessions
+    let started = sessions
         .start_task(&request.agent, &profile, &request.prepared, repo.clone())
         .await
         .expect("the simulated agent starts");
+    let session = started.session.clone();
     app.agent_session_started(session.clone());
 
     let finished = tokio::time::timeout(Duration::from_secs(20), async {
@@ -253,10 +284,18 @@ async fn an_acp_agent_uses_the_injected_scoped_pmp_mcp_server() {
     assert_eq!(finished.session, session);
     assert_eq!(finished.task_id, task_id);
     assert_eq!(finished.transcript, "MCP updated the task.");
+    assert_eq!(finished.run_id, started.run_id);
 
     let session_params: Value =
         serde_json::from_str(&std::fs::read_to_string(capture.with_extension("session")).unwrap())
             .unwrap();
+    // The agent runs in its isolated worktree, never in the project checkout.
+    assert_eq!(
+        session_params["cwd"],
+        started.workspace.path.as_str(),
+        "{session_params}"
+    );
+    assert_ne!(started.workspace.path, workspace.display().to_string());
     let server = &session_params["mcpServers"][0];
     assert_eq!(server["name"], "pmp");
     assert_eq!(server["command"], env!("CARGO_BIN_EXE_pmp"));

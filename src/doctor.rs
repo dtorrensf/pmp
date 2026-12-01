@@ -12,6 +12,7 @@
 //! formatting and the individual statuses are tested without touching the real
 //! user directories.
 
+use std::collections::HashSet;
 use std::ffi::OsStr;
 use std::path::{Path, PathBuf};
 
@@ -20,6 +21,7 @@ use rusqlite::{Connection, OpenFlags};
 use crate::config::Config;
 use crate::logging;
 use crate::paths::Paths;
+use crate::workspace;
 
 /// Severity of one diagnostic line.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -169,6 +171,7 @@ pub fn report_with(config: &Config, paths: &Paths) -> Report {
     report.push(environment());
     report.push(configuration(paths));
     report.push(database(config, paths));
+    report.push(worktrees(paths));
     report.push(permissions(paths));
     report.push(agents(config));
     report.push(logging(config, paths));
@@ -269,6 +272,181 @@ fn database(config: &Config, paths: &Paths) -> Section {
             policy.max_delay.as_millis()
         ),
     ))
+}
+
+/// One run's workspace metadata, as the doctor reads it.
+struct WorkspaceRow {
+    run_id: i64,
+    status: String,
+    state: String,
+    repository_path: Option<String>,
+    path: Option<String>,
+    branch: Option<String>,
+}
+
+/// Compares the isolated worktrees with the metadata that describes them:
+/// stale rows, worktrees Git does not know, branches that vanished and
+/// directories no run owns. It only reads, and never removes anything.
+fn worktrees(paths: &Paths) -> Section {
+    let mut section = Section::new("worktrees");
+    if !paths.db_path.is_file() {
+        return section.with(Check::ok("runs", "no database yet; nothing to check"));
+    }
+    let connection =
+        match Connection::open_with_flags(&paths.db_path, OpenFlags::SQLITE_OPEN_READ_ONLY) {
+            Ok(connection) => connection,
+            Err(error) => {
+                return section.with(Check::warn(
+                    "runs",
+                    format!("cannot read the database: {error}"),
+                ));
+            }
+        };
+    let rows = connection
+        .prepare(
+            "SELECT id, status, cleanup_state, repository_path, workspace_path, workspace_branch
+             FROM agent_runs WHERE cleanup_state IS NOT NULL ORDER BY id",
+        )
+        .and_then(|mut statement| {
+            statement
+                .query_map([], |row| {
+                    Ok(WorkspaceRow {
+                        run_id: row.get(0)?,
+                        status: row.get(1)?,
+                        state: row.get(2)?,
+                        repository_path: row.get(3)?,
+                        path: row.get(4)?,
+                        branch: row.get(5)?,
+                    })
+                })?
+                .collect::<Result<Vec<_>, _>>()
+        });
+    let rows = match rows {
+        Ok(rows) => rows,
+        Err(error) => {
+            return section.with(Check::warn(
+                "runs",
+                format!("cannot read the worktree metadata ({error}); run pmp once to migrate"),
+            ));
+        }
+    };
+
+    let mut problems = 0usize;
+    let mut tracked: HashSet<PathBuf> = HashSet::new();
+    for row in &rows {
+        let label = format!("run #{}", row.run_id);
+        let path = row.path.as_deref().map(PathBuf::from);
+        if let Some(path) = &path {
+            tracked.insert(path.clone());
+        }
+        let has_worktree = matches!(row.state.as_str(), "active" | "retained");
+        let on_disk = path.as_deref().is_some_and(Path::is_dir);
+
+        let issue = match (has_worktree, on_disk) {
+            (true, false) => Some(format!(
+                "its worktree {} is missing; the metadata is stale. Run `pmp task cleanup {}` to clear it.",
+                path.as_deref()
+                    .map_or("?".into(), |p| p.display().to_string()),
+                row.run_id
+            )),
+            (false, true) => Some(format!(
+                "its worktree {} still exists although PMP marks it {}; remove it with `git worktree remove`.",
+                path.as_deref()
+                    .map_or("?".into(), |p| p.display().to_string()),
+                row.state
+            )),
+            _ if row.state == "active" && row.status != "running" => Some(format!(
+                "the run ended ({}) but its worktree is still marked active; the run was interrupted. Run `pmp task cleanup {}` to review it.",
+                row.status, row.run_id
+            )),
+            _ => None,
+        };
+        if let Some(issue) = issue {
+            problems += 1;
+            section = section.with(Check::warn(label.clone(), issue));
+        }
+
+        let repository = row.repository_path.as_deref().map(PathBuf::from);
+        let Some(repository) = repository.filter(|dir| dir.is_dir()) else {
+            if has_worktree {
+                problems += 1;
+                section = section.with(Check::warn(
+                    label,
+                    "its repository checkout no longer exists; the worktree cannot be managed by Git",
+                ));
+            }
+            continue;
+        };
+        if let (true, Some(branch)) = (row.state != "branch_removed", row.branch.as_deref()) {
+            let exists = std::process::Command::new("git")
+                .arg("-C")
+                .arg(&repository)
+                .args(["show-ref", "--verify", "--quiet"])
+                .arg(format!("refs/heads/{branch}"))
+                .status()
+                .is_ok_and(|status| status.success());
+            if !exists {
+                problems += 1;
+                section = section.with(Check::warn(
+                    format!("run #{}", row.run_id),
+                    format!(
+                        "branch {branch} no longer exists in {}",
+                        repository.display()
+                    ),
+                ));
+            }
+        }
+        if let (true, Some(path)) = (has_worktree, path.as_deref())
+            && let Ok(registered) = workspace::registered_worktrees(&repository)
+        {
+            let known = registered.iter().any(|entry| entry == path);
+            if on_disk && !known {
+                problems += 1;
+                section = section.with(Check::warn(
+                    format!("run #{}", row.run_id),
+                    format!(
+                        "worktree {} is not registered with git; run `pmp task cleanup {}` or remove the directory",
+                        path.display(),
+                        row.run_id
+                    ),
+                ));
+            } else if !on_disk && known {
+                problems += 1;
+                section = section.with(Check::warn(
+                    format!("run #{}", row.run_id),
+                    format!(
+                        "git still lists {} as a worktree; run `git worktree prune`",
+                        path.display()
+                    ),
+                ));
+            }
+        }
+    }
+
+    let mut orphans = 0usize;
+    if let Ok(entries) = std::fs::read_dir(&paths.worktrees_dir) {
+        for entry in entries.flatten() {
+            let path = entry.path();
+            if path.is_dir() && !tracked.contains(&path) {
+                orphans += 1;
+                section = section.with(Check::warn(
+                    "orphan",
+                    format!(
+                        "{} is not tracked by any run; remove it with `git worktree remove` once you have reviewed it",
+                        path.display()
+                    ),
+                ));
+            }
+        }
+    }
+
+    if problems == 0 && orphans == 0 {
+        section = section.with(Check::ok(
+            "worktrees",
+            format!("{} tracked, none stale", rows.len()),
+        ));
+    }
+    section
 }
 
 fn permissions(paths: &Paths) -> Section {
@@ -425,6 +603,7 @@ mod tests {
 
     use crate::db::busy::BusyOptions;
     use crate::db::sqlite::SqliteRepository;
+    use crate::domain::agent_run::CleanupState;
 
     #[test]
     fn renders_sections_and_a_summary() {
@@ -521,6 +700,141 @@ mod tests {
             .expect("schema version check");
         assert_eq!(schema.status, Status::Ok, "{schema:?}");
         assert!(schema.detail.parse::<i64>().is_ok(), "{schema:?}");
+    }
+
+    /// A store with one task and the given run workspaces, for the worktree
+    /// checks.
+    fn store_with_runs(paths: &Paths, workspaces: &[(&str, CleanupState)]) -> i64 {
+        use crate::db::repository::{
+            ProjectRepository, RepositoryPolicy, RunRepository, TaskRepository,
+        };
+        use crate::domain::agent_run::{AgentRunStatus, RunWorkspace};
+        use crate::domain::task::{Priority, Status};
+
+        std::fs::create_dir_all(&paths.data_dir).unwrap();
+        let repo =
+            SqliteRepository::open_with(&paths.db_path, BusyOptions::default()).expect("db opens");
+        let project = repo.create_project("Alpha", "", None).unwrap();
+        let version = repo.default_version_id(project.id.unwrap()).unwrap();
+        let task = repo
+            .create_task(
+                project.id.unwrap(),
+                version,
+                "Implement C22",
+                "",
+                Status::Todo,
+                Priority::Medium,
+            )
+            .unwrap()
+            .id
+            .unwrap();
+        for (index, (path, state)) in workspaces.iter().enumerate() {
+            let run = repo.begin_agent_run(task, "claude", "sess").unwrap();
+            repo.attach_agent_run_workspace(
+                run.id.unwrap(),
+                &RunWorkspace {
+                    repository_path: paths
+                        .data_dir
+                        .join("no-such-checkout")
+                        .display()
+                        .to_string(),
+                    path: path.to_string(),
+                    branch: format!("pmp/task-{task}-run-{index}"),
+                    base_commit: "0123456789abcdef".to_string(),
+                    state: CleanupState::Active,
+                },
+            )
+            .unwrap();
+            if *state != CleanupState::Active {
+                repo.finish_agent_run(
+                    run.id.unwrap(),
+                    AgentRunStatus::Finished,
+                    Some("end_turn"),
+                    "done",
+                    "note",
+                )
+                .unwrap();
+                repo.set_agent_run_cleanup_state(run.id.unwrap(), *state)
+                    .unwrap();
+            }
+        }
+        task
+    }
+
+    #[test]
+    fn a_healthy_store_has_no_stale_worktrees() {
+        let dir = tempfile::tempdir().unwrap();
+        let paths = Paths::in_root(dir.path());
+        store_with_runs(&paths, &[]);
+
+        let section = worktrees(&paths);
+
+        assert_eq!(section.checks.len(), 1, "{section:?}");
+        assert_eq!(section.checks[0].status, Status::Ok);
+        assert_eq!(section.checks[0].detail, "0 tracked, none stale");
+    }
+
+    #[test]
+    fn stale_metadata_and_orphan_directories_are_reported() {
+        let dir = tempfile::tempdir().unwrap();
+        let paths = Paths::in_root(dir.path());
+        let vanished = paths.worktrees_dir.join("run-1");
+        let removed_but_present = paths.worktrees_dir.join("run-2");
+        std::fs::create_dir_all(&removed_but_present).unwrap();
+        store_with_runs(
+            &paths,
+            &[
+                (vanished.to_str().unwrap(), CleanupState::Retained),
+                (removed_but_present.to_str().unwrap(), CleanupState::Removed),
+            ],
+        );
+        let orphan = paths.worktrees_dir.join("run-99");
+        std::fs::create_dir_all(&orphan).unwrap();
+
+        let section = worktrees(&paths);
+        let text = section
+            .checks
+            .iter()
+            .map(|check| format!("{} {}: {}", check.status.tag(), check.label, check.detail))
+            .collect::<Vec<_>>()
+            .join("\n");
+
+        assert!(
+            text.contains("its worktree") && text.contains("is missing"),
+            "{text}"
+        );
+        assert!(
+            text.contains("still exists although PMP marks it removed"),
+            "{text}"
+        );
+        assert!(
+            text.contains(&format!("{} is not tracked by any run", orphan.display())),
+            "{text}"
+        );
+        assert!(
+            section
+                .checks
+                .iter()
+                .all(|check| check.status == Status::Warn),
+            "stale metadata is a warning, not a failure: {text}"
+        );
+    }
+
+    #[test]
+    fn a_missing_checkout_is_reported_for_a_retained_worktree() {
+        let dir = tempfile::tempdir().unwrap();
+        let paths = Paths::in_root(dir.path());
+        let kept = paths.worktrees_dir.join("run-5");
+        std::fs::create_dir_all(&kept).unwrap();
+        store_with_runs(&paths, &[(kept.to_str().unwrap(), CleanupState::Retained)]);
+
+        let section = worktrees(&paths);
+        assert!(
+            section.checks.iter().any(|check| check
+                .detail
+                .contains("repository checkout no longer exists")),
+            "{section:?}"
+        );
     }
 
     #[test]

@@ -1863,6 +1863,17 @@ expression: tools
                 "string",
                 "null"
               ]
+            },
+            "workspace": {
+              "anyOf": [
+                {
+                  "$ref": "#/$defs/RunWorkspace"
+                },
+                {
+                  "type": "null"
+                }
+              ],
+              "description": "The worktree, branch and base commit the run worked on. `None` for\nruns that never got a workspace."
             }
           },
           "required": [
@@ -1898,6 +1909,63 @@ expression: tools
               "type": "string"
             }
           ]
+        },
+        "CleanupState": {
+          "description": "Where the work of a run is kept after the agent stops.",
+          "oneOf": [
+            {
+              "const": "active",
+              "description": "The run is still going and its worktree is in use.",
+              "type": "string"
+            },
+            {
+              "const": "retained",
+              "description": "The run ended; its worktree and branch are kept for review.",
+              "type": "string"
+            },
+            {
+              "const": "removed",
+              "description": "The worktree was removed explicitly; the branch keeps the commits.",
+              "type": "string"
+            },
+            {
+              "const": "branch_removed",
+              "description": "The worktree and the branch were removed explicitly.",
+              "type": "string"
+            }
+          ]
+        },
+        "RunWorkspace": {
+          "description": "The isolated Git workspace a run works in.",
+          "properties": {
+            "base_commit": {
+              "description": "Commit the branch started from: the checkout's HEAD at launch.",
+              "type": "string"
+            },
+            "branch": {
+              "description": "Branch checked out in the worktree, unique per run.",
+              "type": "string"
+            },
+            "path": {
+              "description": "Worktree directory the agent runs in, under `<data dir>/worktrees/`.",
+              "type": "string"
+            },
+            "repository_path": {
+              "description": "Checkout the worktree was created from (the repository top level).",
+              "type": "string"
+            },
+            "state": {
+              "$ref": "#/$defs/CleanupState"
+            }
+          },
+          "required": [
+            "repository_path",
+            "path",
+            "branch",
+            "base_commit",
+            "state"
+          ],
+          "type": "object"
         }
       },
       "$schema": "https://json-schema.org/draft/2020-12/schema",

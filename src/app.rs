@@ -91,6 +91,8 @@ pub struct App {
     /// Directory for agent run transcripts. The composition root sets it to
     /// `<data dir>/runs`; tests that do not exercise transcripts leave it unset.
     runs_dir: Option<PathBuf>,
+    /// Root of the per-run Git worktrees, outside the project checkouts.
+    worktrees_dir: Option<PathBuf>,
     /// PMP data directory, used to keep the injected MCP server on the same
     /// database. The composition root sets it; tests may leave it unset.
     data_dir: Option<PathBuf>,
@@ -135,6 +137,7 @@ impl App {
             allowlist: Allowlist::default(),
             current_version: env!("CARGO_PKG_VERSION").to_string(),
             runs_dir: None,
+            worktrees_dir: None,
             data_dir: None,
             components: Components {
                 project_list: ProjectListScreen::new(repo.clone()),
@@ -174,6 +177,15 @@ impl App {
     /// The transcript directory, when the composition root configured one.
     pub fn runs_dir(&self) -> Option<&Path> {
         self.runs_dir.as_deref()
+    }
+
+    /// Sets the directory where each agent run gets its isolated worktree.
+    pub fn set_worktrees_dir(&mut self, dir: PathBuf) {
+        self.worktrees_dir = Some(dir);
+    }
+
+    pub fn worktrees_dir(&self) -> Option<&Path> {
+        self.worktrees_dir.as_deref()
     }
 
     /// Sets PMP's data directory, so injected MCP servers open the same store.
@@ -268,7 +280,7 @@ impl App {
             .push(Severity::Error, capitalize(&message.into()), now);
     }
 
-    fn push_success(&mut self, message: impl Into<String>) {
+    pub(crate) fn push_success(&mut self, message: impl Into<String>) {
         let now = (self.clock)();
         self.toasts.push(Severity::Success, message, now);
     }

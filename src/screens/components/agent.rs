@@ -182,6 +182,8 @@ pub struct AgentPanelView<'a> {
     pub scroll: usize,
     /// The follow-up box, present while the session is open.
     pub follow_up: Option<FollowUpView<'a>>,
+    /// Question about cleaning up the selected run, while it awaits an answer.
+    pub cleanup: Option<&'a str>,
 }
 
 /// Height the strip reserves in the frame. Zero when no run is active.
@@ -396,7 +398,7 @@ fn render_panel_footer(frame: &mut Frame, area: Rect, panel: &AgentPanelView<'_>
         let mut hints = vec!["Tab switch", "1-4 tab", "Esc close"];
         match panel.tab {
             AgentPanelTab::Output => hints.push("↑↓ scroll"),
-            AgentPanelTab::History => hints.push("↑↓ select · Enter open"),
+            AgentPanelTab::History => hints.push("↑↓ select · Enter open · c clean up"),
             AgentPanelTab::Plan | AgentPanelTab::Tools => hints.push("↑↓ scroll"),
         }
         hints
@@ -659,6 +661,48 @@ fn render_history(frame: &mut Frame, area: Rect, panel: &AgentPanelView<'_>, ui:
         return;
     }
 
+    // The last row shows the question awaiting an answer, or the workspace of
+    // the selected run; the list takes the rows above it.
+    let footer = Rect {
+        y: area.y + area.height.saturating_sub(1),
+        height: area.height.min(1),
+        ..area
+    };
+    let list = Rect {
+        height: area.height.saturating_sub(1).max(1),
+        ..area
+    };
+    render_history_list(frame, list, panel, ui);
+    match (panel.cleanup, panel.history.get(panel.selected_run)) {
+        (Some(question), _) => {
+            frame.render_widget(
+                Paragraph::new(question.to_string()).style(ui.warning_style()),
+                footer,
+            );
+        }
+        (None, Some(run)) => {
+            let details = match &run.workspace {
+                Some(workspace) => format!(
+                    "worktree {} · branch {} · base {} · {}",
+                    workspace.path,
+                    workspace.branch,
+                    workspace
+                        .base_commit
+                        .get(..7)
+                        .unwrap_or(&workspace.base_commit),
+                    workspace.state.as_str()
+                ),
+                None => "no isolated worktree for this run".to_string(),
+            };
+            let ellipsis = if ui.glyphs().is_ascii() { "..." } else { "…" };
+            let details = shorten(&details, area.width as usize, ellipsis);
+            frame.render_widget(Paragraph::new(details).style(ui.muted_style()), footer);
+        }
+        (None, None) => {}
+    }
+}
+
+fn render_history_list(frame: &mut Frame, area: Rect, panel: &AgentPanelView<'_>, ui: &UiContext) {
     let height = area.height.max(1) as usize;
     let offset = panel.selected_run.saturating_sub(height.saturating_sub(1));
     let mut lines = Vec::new();
@@ -680,6 +724,9 @@ fn render_history(frame: &mut Frame, area: Rect, panel: &AgentPanelView<'_>, ui:
         let summary = run.summary.as_deref().unwrap_or("no summary");
         let ellipsis = if ui.glyphs().is_ascii() { "..." } else { "…" };
         let summary = shorten(summary, 36, ellipsis);
+        let worktree = run.workspace.as_ref().map_or(String::new(), |workspace| {
+            format!(" · worktree {}", workspace.state.as_str())
+        });
         let row_style = if index == panel.selected_run {
             Style::default().add_modifier(Modifier::REVERSED)
         } else {
@@ -689,7 +736,7 @@ fn render_history(frame: &mut Frame, area: Rect, panel: &AgentPanelView<'_>, ui:
             Line::from(vec![
                 Span::styled(format!(" {glyph} "), style),
                 Span::raw(format!(
-                    "{} · {} · {}",
+                    "{} · {} · {}{worktree}",
                     run.agent_profile,
                     run.status.label(),
                     run.started_at
@@ -932,6 +979,7 @@ mod tests {
             stop_reason: Some("end_turn".to_string()),
             summary: Some(summary.to_string()),
             transcript_path: Some("/data/pmp/runs/1.jsonl".to_string()),
+            workspace: None,
         }
     }
 
@@ -993,6 +1041,7 @@ mod tests {
             selected_run: 0,
             transcript: None,
             follow_up: None,
+            cleanup: None,
             show_live: true,
             tab: AgentPanelTab::Output,
             scroll: 0,
@@ -1023,6 +1072,7 @@ mod tests {
             selected_run: 0,
             transcript: Some("Implemented the panel.\nAll tests pass."),
             follow_up: None,
+            cleanup: None,
             show_live: false,
             tab: AgentPanelTab::Output,
             scroll: 0,
@@ -1053,6 +1103,7 @@ mod tests {
             selected_run: 1,
             transcript: Some("partial output"),
             follow_up: None,
+            cleanup: None,
             show_live: false,
             tab: AgentPanelTab::History,
             scroll: 0,
@@ -1087,6 +1138,7 @@ mod tests {
             selected_run: 0,
             transcript: None,
             follow_up: None,
+            cleanup: None,
             show_live: true,
             tab: AgentPanelTab::Output,
             scroll: 0,
@@ -1120,6 +1172,7 @@ mod tests {
             selected_run: 0,
             transcript: None,
             follow_up: None,
+            cleanup: None,
             show_live: true,
             tab: AgentPanelTab::Output,
             scroll: 0,
@@ -1171,6 +1224,7 @@ mod tests {
             selected_run: 0,
             transcript: None,
             follow_up: None,
+            cleanup: None,
             show_live: true,
             tab: AgentPanelTab::Output,
             scroll: 3,
@@ -1246,6 +1300,7 @@ mod follow_up_tests {
             tab: AgentPanelTab::Output,
             scroll: 0,
             follow_up,
+            cleanup: None,
         }
     }
 

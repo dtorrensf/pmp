@@ -101,6 +101,61 @@ impl RunOutcome {
     }
 }
 
+/// Where the work of a run is kept after the agent stops.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, schemars::JsonSchema)]
+#[serde(rename_all = "snake_case")]
+pub enum CleanupState {
+    /// The run is still going and its worktree is in use.
+    Active,
+    /// The run ended; its worktree and branch are kept for review.
+    Retained,
+    /// The worktree was removed explicitly; the branch keeps the commits.
+    Removed,
+    /// The worktree and the branch were removed explicitly.
+    BranchRemoved,
+}
+
+impl CleanupState {
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::Active => "active",
+            Self::Retained => "retained",
+            Self::Removed => "removed",
+            Self::BranchRemoved => "branch_removed",
+        }
+    }
+
+    /// Parses the value stored in SQLite; `None` for an unknown value.
+    pub fn parse(value: &str) -> Option<Self> {
+        match value {
+            "active" => Some(Self::Active),
+            "retained" => Some(Self::Retained),
+            "removed" => Some(Self::Removed),
+            "branch_removed" => Some(Self::BranchRemoved),
+            _ => None,
+        }
+    }
+
+    /// Whether the worktree directory is expected to exist on disk.
+    pub fn has_worktree(self) -> bool {
+        matches!(self, Self::Active | Self::Retained)
+    }
+}
+
+/// The isolated Git workspace a run works in.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, schemars::JsonSchema)]
+pub struct RunWorkspace {
+    /// Checkout the worktree was created from (the repository top level).
+    pub repository_path: String,
+    /// Worktree directory the agent runs in, under `<data dir>/worktrees/`.
+    pub path: String,
+    /// Branch checked out in the worktree, unique per run.
+    pub branch: String,
+    /// Commit the branch started from: the checkout's HEAD at launch.
+    pub base_commit: String,
+    pub state: CleanupState,
+}
+
 /// Persisted metadata of one run of an agent over a task.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, schemars::JsonSchema)]
 pub struct AgentRun {
@@ -120,6 +175,9 @@ pub struct AgentRun {
     /// JSONL file with the streamed `session/update` notifications, under
     /// `<data dir>/runs/`. `None` when the transcript could not be written.
     pub transcript_path: Option<String>,
+    /// The worktree, branch and base commit the run worked on. `None` for
+    /// runs that never got a workspace.
+    pub workspace: Option<RunWorkspace>,
 }
 
 #[cfg(test)]
@@ -138,6 +196,7 @@ mod tests {
             stop_reason: Some("end_turn".to_string()),
             summary: Some("Agent run finished with claude (end_turn)".to_string()),
             transcript_path: Some("/data/pmp/runs/1.jsonl".to_string()),
+            workspace: None,
         }
     }
 
@@ -156,6 +215,21 @@ mod tests {
         assert!(AgentRunStatus::Finished.is_terminal());
         assert!(AgentRunStatus::Failed.is_terminal());
         assert!(AgentRunStatus::Cancelled.is_terminal());
+    }
+
+    #[test]
+    fn cleanup_state_round_trips_and_marks_the_worktree_presence() {
+        for state in [
+            CleanupState::Active,
+            CleanupState::Retained,
+            CleanupState::Removed,
+            CleanupState::BranchRemoved,
+        ] {
+            assert_eq!(CleanupState::parse(state.as_str()), Some(state));
+        }
+        assert_eq!(CleanupState::parse("merged"), None);
+        assert!(CleanupState::Retained.has_worktree());
+        assert!(!CleanupState::Removed.has_worktree());
     }
 
     #[test]

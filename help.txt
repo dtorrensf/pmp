@@ -9,7 +9,7 @@ Options:
 Commands:
   mcp              Start the MCP server (--project <id>, --read-only)
   agents           Configure and verify ACP agents (setup, test)
-  task             Run a task with an ACP agent (headless): pmp task run <id> --agent <profile>
+  task             Run a task with an ACP agent (headless) in its own Git worktree: pmp task run <id> --agent <profile>
   config           Inspect or edit config.toml without starting the app (list, path, get, set, reset)
   snapshot         Export or import a portable JSON snapshot of the whole store (export, import)
   doctor           Print environment and database diagnostics
@@ -22,6 +22,9 @@ Subcommands:
                                            opencode, pi) or `custom`; `pmp agents setup --help`
   pmp agents test [PROFILE]                ACP handshake check; `pmp agents test --help`
   pmp task run <id> --agent <profile>      Run one task with an ACP agent; [--json] [--allow-permissions]
+  pmp task runs <id> [--json]              Runs of a task with their worktree, branch and base
+  pmp task cleanup <run> [--delete-branch] [--discard-changes] [--discard-commits]
+                                           Remove a finished run's worktree (and branch) after review
   pmp config <list|path|get|set|reset>     `pmp config --help`
   pmp snapshot export [--output <path>]    `pmp snapshot --help`
   pmp snapshot import <path> [--replace]
@@ -38,8 +41,12 @@ Sending a task to an agent:
        while the agent works), Ctrl+x cancels the turn, Ctrl+d closes the
        session, Esc hides the panel. The session stays open between turns; PMP
        writes one closing note from the agent's text and does NOT mark the task
-       done.
+       done. Each run works in its own Git worktree (branch pmp/task-N-run-M)
+       created from HEAD; the project must be a clean Git repository with a
+       commit. The History tab shows the worktree; c cleans up a finished run.
   CLI: pmp task run <task_id> --agent <profile> [--json] [--allow-permissions]
+       runs in an isolated worktree that is kept for review; `pmp task cleanup`
+       removes it only with explicit confirmation flags.
        same validation, prompt, project-scoped pmp MCP, closing note, and an
        agent_runs record + JSONL transcript; headless runs DENY permission
        requests unless --allow-permissions; exit 0 finished, 1 failed/cancelled,

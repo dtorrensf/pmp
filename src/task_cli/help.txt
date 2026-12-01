@@ -2,11 +2,26 @@ pmp task - Run a task with an ACP agent without the TUI
 
 Usage:
   pmp task run <task_id> --agent <profile> [--json] [--allow-permissions]
+  pmp task runs <task_id> [--json]
+  pmp task cleanup <run_id> [--delete-branch] [--discard-changes]
+                            [--discard-commits] [--json]
   pmp task --help
 
 The run uses the same validation, prompt and closing note as the TUI. The
 agent receives a project-scoped pmp MCP server, so it can read context, add
 notes and update the task without touching the database directly.
+
+Every run works in its own Git worktree. The project directory must be a Git
+repository with at least one commit and no uncommitted or untracked changes,
+because each worktree starts from the last commit. PMP creates a branch
+`pmp/task-<task>-run-<run>` and a worktree under <data dir>/worktrees/ from
+HEAD, and the agent runs there. Your checkout is never written to, and the
+project's working_dir does not change.
+
+When the run ends, fails or is cancelled, its worktree and branch are kept for
+review. Nothing is merged or deleted automatically. Review the commits with
+`git -C <repository> log <base>..<branch>` (both are printed at the end of the
+run), merge them yourself if you want them, then clean up.
 
 Options:
   --agent <profile>     [agents.<profile>] entry from config.toml (required)
@@ -15,16 +30,27 @@ Options:
                         once". Without it, headless runs deny permissions.
   -h, --help            Print this help
 
+Cleanup removes the run's worktree. Uncommitted changes in it are refused
+unless --discard-changes is given. --delete-branch also removes the branch; a
+branch with commits the checkout does not contain is refused unless
+--discard-commits is given too. A run still in progress cannot be cleaned up.
+
 Output:
   Text mode streams the agent's messages and tool calls. JSON lines use the
   events start, update, plan, tool, permission, finish, error and cancelling.
 
 Exit codes:
-  0  the agent finished the turn (including a refusal)
+  0  the agent finished the turn (including a refusal); for runs and cleanup,
+     the command succeeded
   1  the session failed or was cancelled
-  2  invalid usage, unknown profile, or a task that cannot be started
+  2  invalid usage, unknown profile, a task that cannot be started, a dirty or
+     non-Git project, or a cleanup that cannot be done
+  3  cleanup needs a confirmation flag (--discard-changes or --discard-commits)
 
 Examples:
   pmp task run 42 --agent claude
   pmp task run 42 --agent codex --json
   pmp task run 42 --agent claude --allow-permissions
+  pmp task runs 42
+  pmp task cleanup 7
+  pmp task cleanup 7 --delete-branch --discard-commits

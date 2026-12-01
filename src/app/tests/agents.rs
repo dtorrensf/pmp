@@ -129,6 +129,7 @@ fn profile(command: &str) -> AgentProfile {
 fn ready_app(profiles: &[(&str, &str)]) -> (Arc<StubRepository>, App, i64, tempfile::TempDir) {
     let repo = Arc::new(StubRepository::default());
     let workspace = tempfile::tempdir().unwrap();
+    crate::workspace::test_support::repo_with_commit(workspace.path());
     let project = repo
         .create_project("Alpha", "", Some(workspace.path().to_str().unwrap()))
         .unwrap();
@@ -957,4 +958,142 @@ fn a_follow_up_that_cannot_be_sent_clears_the_closed_run() {
     assert!(app.agent_run().is_none());
     assert!(app.agent_panel_view().unwrap().active.is_none());
     assert_eq!(app.error(), Some("The agent session is closed"));
+}
+
+/// A finished run of a task whose worktree is kept for review, as a real
+/// launch leaves it. Returns the run id and its worktree directory.
+fn kept_run(
+    repo: &Arc<StubRepository>,
+    task_id: i64,
+    worktrees: &std::path::Path,
+    draft: bool,
+) -> (i64, std::path::PathBuf) {
+    use crate::application::runs;
+    let prepared = runs::prepare(repo.as_ref(), task_id).unwrap();
+    let run = runs::begin(repo.as_ref(), task_id, "claude", "sess-keep").unwrap();
+    let run_id = run.id.unwrap();
+    let workspace = runs::provision(repo.as_ref(), run_id, &prepared, worktrees).unwrap();
+    // The agent committed its work; `draft` leaves some of it unsaved too.
+    std::fs::write(workspace.path.join("feature.txt"), "work\n").unwrap();
+    let git = |args: &[&str]| {
+        let output = std::process::Command::new("git")
+            .arg("-C")
+            .arg(&workspace.path)
+            .args([
+                "-c",
+                "user.name=PMP Test",
+                "-c",
+                "user.email=pmp@example.test",
+                "-c",
+                "commit.gpgsign=false",
+            ])
+            .args(args)
+            .output()
+            .unwrap();
+        assert!(output.status.success(), "git {args:?}");
+    };
+    git(&["add", "feature.txt"]);
+    git(&["commit", "-q", "-m", "agent work"]);
+    if draft {
+        std::fs::write(workspace.path.join("draft.txt"), "wip\n").unwrap();
+    }
+    runs::fail_run(repo.as_ref(), run_id, "claude", "stopped").unwrap();
+    (run_id, workspace.path)
+}
+
+/// Opens the History tab of the task's panel with the kept run selected.
+fn history_panel(app: &mut App, task_id: i64) {
+    app.open_agent_panel(task_id);
+    app.handle_agent_key(KeyCode::Char('4'), KeyModifiers::NONE);
+}
+
+#[test]
+fn the_history_tab_cleans_up_a_kept_worktree_only_after_a_yes() {
+    let (repo, mut app, workspace, task_id) = clean_agent_app();
+    let worktrees = tempfile::tempdir().unwrap();
+    let (run_id, path) = kept_run(&repo, task_id, worktrees.path(), false);
+    history_panel(&mut app, task_id);
+
+    app.handle_agent_key(KeyCode::Char('c'), KeyModifiers::NONE);
+    let question = app.agent_panel_view().unwrap().cleanup.unwrap().to_string();
+    assert!(
+        question.contains("worktree") && question.contains("kept"),
+        "{question}"
+    );
+    assert!(path.is_dir(), "opening the question removes nothing");
+
+    // `b` decides whether the branch goes too; `n` keeps everything.
+    app.handle_agent_key(KeyCode::Char('b'), KeyModifiers::NONE);
+    assert!(
+        app.agent_panel_view()
+            .unwrap()
+            .cleanup
+            .unwrap()
+            .contains("worktree and branch")
+    );
+    app.handle_agent_key(KeyCode::Char('n'), KeyModifiers::NONE);
+    assert!(app.agent_panel_view().unwrap().cleanup.is_none());
+    assert!(path.is_dir());
+
+    app.handle_agent_key(KeyCode::Char('c'), KeyModifiers::NONE);
+    app.handle_agent_key(KeyCode::Char('y'), KeyModifiers::NONE);
+    assert!(app.agent_panel_view().unwrap().cleanup.is_none());
+    assert!(!path.exists(), "the worktree is removed");
+    let state = repo.get_agent_run(run_id).unwrap().workspace.unwrap().state;
+    assert_eq!(state, crate::domain::agent_run::CleanupState::Removed);
+    drop(workspace);
+}
+
+#[test]
+fn uncommitted_work_needs_a_second_yes_before_it_is_discarded() {
+    let (repo, mut app, workspace, task_id) = clean_agent_app();
+    let worktrees = tempfile::tempdir().unwrap();
+    let (run_id, path) = kept_run(&repo, task_id, worktrees.path(), true);
+    history_panel(&mut app, task_id);
+
+    app.handle_agent_key(KeyCode::Char('c'), KeyModifiers::NONE);
+    app.handle_agent_key(KeyCode::Char('y'), KeyModifiers::NONE);
+    let question = app.agent_panel_view().unwrap().cleanup.unwrap().to_string();
+    assert!(question.contains("uncommitted"), "{question}");
+    assert!(question.contains("discard"), "{question}");
+    assert!(
+        path.join("draft.txt").exists(),
+        "the first yes removes nothing"
+    );
+
+    app.handle_agent_key(KeyCode::Char('y'), KeyModifiers::NONE);
+    assert!(!path.exists());
+    assert_eq!(
+        repo.get_agent_run(run_id).unwrap().workspace.unwrap().state,
+        crate::domain::agent_run::CleanupState::Removed
+    );
+    drop(workspace);
+}
+
+#[test]
+fn a_run_in_progress_is_explained_instead_of_cleaned() {
+    let (repo, mut app, workspace, task_id) = clean_agent_app();
+    let worktrees = tempfile::tempdir().unwrap();
+    let prepared = crate::application::runs::prepare(repo.as_ref(), task_id).unwrap();
+    let run = crate::application::runs::begin(repo.as_ref(), task_id, "claude", "live").unwrap();
+    crate::application::runs::provision(
+        repo.as_ref(),
+        run.id.unwrap(),
+        &prepared,
+        worktrees.path(),
+    )
+    .unwrap();
+    history_panel(&mut app, task_id);
+
+    app.handle_agent_key(KeyCode::Char('c'), KeyModifiers::NONE);
+
+    assert!(app.agent_panel_view().unwrap().cleanup.is_none());
+    assert!(app.error().unwrap_or_default().contains("still running"));
+    drop(workspace);
+}
+
+/// A ready app whose project is a real checkout, so cleanup can run git.
+fn clean_agent_app() -> (Arc<StubRepository>, App, tempfile::TempDir, i64) {
+    let (repo, app, task_id, workspace) = ready_app(&[("claude", "true")]);
+    (repo, app, workspace, task_id)
 }

@@ -361,6 +361,26 @@ impl crate::db::repository::RunRepository for FailingRepository {
         unimplemented!()
     }
 
+    fn set_agent_run_session(&self, _: i64, _: &str) -> Result<(), AppError> {
+        unimplemented!()
+    }
+
+    fn attach_agent_run_workspace(
+        &self,
+        _: i64,
+        _: &crate::domain::agent_run::RunWorkspace,
+    ) -> Result<(), AppError> {
+        unimplemented!()
+    }
+
+    fn set_agent_run_cleanup_state(
+        &self,
+        _: i64,
+        _: crate::domain::agent_run::CleanupState,
+    ) -> Result<(), AppError> {
+        unimplemented!()
+    }
+
     fn finish_agent_run(
         &self,
         _: i64,

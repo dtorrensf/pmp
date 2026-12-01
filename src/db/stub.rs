@@ -8,7 +8,7 @@ use crate::db::repository::{
     SnapshotRepository, SummaryRepository, TaskFilter, TaskRepository, VersionRepository,
     check_dependency_set, check_done_transition, check_task_move, unique_ids,
 };
-use crate::domain::agent_run::{AgentRun, AgentRunStatus};
+use crate::domain::agent_run::{AgentRun, AgentRunStatus, CleanupState, RunWorkspace};
 use crate::domain::error::AppError;
 use crate::domain::project::Project;
 use crate::domain::snapshot::{DataSnapshot, SnapshotCounts};
@@ -990,6 +990,7 @@ impl RunRepository for StubRepository {
             stop_reason: None,
             summary: None,
             transcript_path: None,
+            workspace: None,
         };
         self.agent_runs
             .lock()
@@ -1011,6 +1012,55 @@ impl RunRepository for StubRepository {
             .find(|run| run.id == Some(run_id))
             .ok_or(AppError::NotFound)?;
         run.transcript_path = Some(transcript_path.to_string());
+        Ok(())
+    }
+
+    fn set_agent_run_session(&self, run_id: i64, session_id: &str) -> Result<(), AppError> {
+        if session_id.trim().is_empty() {
+            return Err(AppError::Validation(
+                "agent run session id cannot be empty".to_string(),
+            ));
+        }
+        validation::validate_text("agent run", "session id", session_id)?;
+        let mut runs = self.agent_runs.lock().unwrap_or_else(|e| e.into_inner());
+        let run = runs
+            .iter_mut()
+            .find(|run| run.id == Some(run_id))
+            .ok_or(AppError::NotFound)?;
+        run.session_id = session_id.to_string();
+        Ok(())
+    }
+
+    fn attach_agent_run_workspace(
+        &self,
+        run_id: i64,
+        workspace: &RunWorkspace,
+    ) -> Result<(), AppError> {
+        let mut runs = self.agent_runs.lock().unwrap_or_else(|e| e.into_inner());
+        let run = runs
+            .iter_mut()
+            .find(|run| run.id == Some(run_id))
+            .ok_or(AppError::NotFound)?;
+        run.workspace = Some(RunWorkspace {
+            state: CleanupState::Active,
+            ..workspace.clone()
+        });
+        Ok(())
+    }
+
+    fn set_agent_run_cleanup_state(
+        &self,
+        run_id: i64,
+        state: CleanupState,
+    ) -> Result<(), AppError> {
+        let mut runs = self.agent_runs.lock().unwrap_or_else(|e| e.into_inner());
+        let run = runs
+            .iter_mut()
+            .find(|run| run.id == Some(run_id))
+            .ok_or(AppError::NotFound)?;
+        if let Some(workspace) = run.workspace.as_mut() {
+            workspace.state = state;
+        }
         Ok(())
     }
 
@@ -1049,6 +1099,11 @@ impl RunRepository for StubRepository {
             run.finished_at = Some(now_utc());
             run.stop_reason = stop_reason.map(str::to_string);
             run.summary = Some(summary.to_string());
+            if let Some(workspace) = run.workspace.as_mut()
+                && workspace.state == CleanupState::Active
+            {
+                workspace.state = CleanupState::Retained;
+            }
             run.task_id
         };
         self.add_task_note(task_id, note)?;

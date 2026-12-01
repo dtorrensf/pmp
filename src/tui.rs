@@ -141,6 +141,9 @@ pub async fn run(mut app: App, config: &Config) -> anyhow::Result<()> {
     if let Some(runs_dir) = app.runs_dir() {
         sessions = sessions.with_runs_dir(runs_dir);
     }
+    if let Some(worktrees_dir) = app.worktrees_dir() {
+        sessions = sessions.with_worktrees_dir(worktrees_dir);
+    }
     if let Some(data_dir) = app.data_dir() {
         sessions = sessions.with_mcp_data_dir(data_dir.to_path_buf());
     }
@@ -342,8 +345,12 @@ async fn start_agent_run(app: &mut App, sessions: &mut AgentSessions, request: A
         .start_task(&request.agent, &profile, &request.prepared, repo)
         .await
     {
-        Ok(session) => {
-            app.agent_session_started(session);
+        Ok(started) => {
+            app.agent_session_started(started.session);
+            app.push_success(format!(
+                "Agent works in branch {} at {}",
+                started.workspace.branch, started.workspace.path
+            ));
             // Show the task's new in-progress state without waiting for the
             // dashboard's periodic refresh.
             app.dispatch(Action::Refresh);
@@ -1423,6 +1430,7 @@ mod tests {
     fn agent_app() -> (Arc<StubRepository>, App, tempfile::TempDir, i64) {
         let repo = Arc::new(StubRepository::default());
         let workspace = tempfile::tempdir().unwrap();
+        crate::workspace::test_support::repo_with_commit(workspace.path());
         let project = repo
             .create_project("Alpha", "", Some(workspace.path().to_str().unwrap()))
             .unwrap();
@@ -1638,7 +1646,10 @@ mod tests {
         )]));
         app.dispatch(Action::ImplementTask { task_id });
         let request = app.take_agent_request().expect("the run is queued");
-        start_agent_run(&mut app, &mut test_sessions(), request).await;
+        let (sender, _receiver) = tokio::sync::mpsc::unbounded_channel();
+        let worktrees = tempfile::tempdir().unwrap();
+        let mut sessions = AgentSessions::new(sender).with_worktrees_dir(worktrees.path());
+        start_agent_run(&mut app, &mut sessions, request).await;
 
         assert!(app.agent_run().is_none(), "the failed start is cleared");
         assert!(
@@ -1652,6 +1663,13 @@ mod tests {
         assert_eq!(runs[0].status, AgentRunStatus::Failed);
         assert!(runs[0].summary.as_deref().unwrap().contains("not found"));
         assert_eq!(repo.list_task_notes(task_id).unwrap().len(), 1);
+        // Nothing was done in the worktree, so it is released again.
+        assert!(
+            !worktrees
+                .path()
+                .join(format!("run-{}", runs[0].id.unwrap()))
+                .exists()
+        );
     }
 
     #[tokio::test]

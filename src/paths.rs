@@ -24,6 +24,9 @@ pub struct Paths {
     pub logs_dir: PathBuf,
     /// `~/.local/share/pmp/pmp.db`, the shared SQLite database.
     pub db_path: PathBuf,
+    /// `~/.local/share/pmp/worktrees`, where each agent run gets its own Git
+    /// worktree (`run-<run id>`). Outside every project checkout.
+    pub worktrees_dir: PathBuf,
 }
 
 impl Paths {
@@ -36,6 +39,7 @@ impl Paths {
             config_file: dirs::config_dir().map(|dir| dir.join(CONFIG_FILE)),
             logs_dir: data_dir.join("logs"),
             db_path: data_dir.join("pmp.db"),
+            worktrees_dir: data_dir.join("worktrees"),
             data_dir,
         })
     }
@@ -53,6 +57,7 @@ impl Paths {
             config_file: Some(root.join("config").join(CONFIG_FILE)),
             logs_dir: data_dir.join("logs"),
             db_path: data_dir.join("pmp.db"),
+            worktrees_dir: data_dir.join("worktrees"),
             data_dir,
         }
     }

@@ -4,7 +4,8 @@
 //! Parsing and rendering tests for `pmp task run`. The live command is covered
 //! by the process tests in `tests/task_cli.rs`.
 
-use super::{HELP, Invocation, Options, parse_args};
+use super::{CleanupRequest, HELP, Invocation, Options, RunsOptions, parse_args};
+use crate::application::runs::CleanupOptions;
 
 fn args(items: &[&str]) -> Vec<String> {
     items.iter().map(|item| item.to_string()).collect()
@@ -79,4 +80,57 @@ fn help_wins_even_after_other_arguments() {
         parse_args(&args(&["run", "42", "--help"])).unwrap(),
         Invocation::Help
     );
+}
+
+#[test]
+fn parses_runs_and_cleanup_with_their_confirmations() {
+    assert_eq!(
+        parse_args(&args(&["runs", "42", "--json"])).unwrap(),
+        Invocation::Runs(RunsOptions {
+            task_id: 42,
+            json: true,
+        })
+    );
+    assert_eq!(
+        parse_args(&args(&["cleanup", "7"])).unwrap(),
+        Invocation::Cleanup(CleanupRequest {
+            run_id: 7,
+            options: CleanupOptions::default(),
+            json: false,
+        })
+    );
+    assert_eq!(
+        parse_args(&args(&[
+            "cleanup",
+            "7",
+            "--delete-branch",
+            "--discard-commits",
+            "--discard-changes",
+            "--json",
+        ]))
+        .unwrap(),
+        Invocation::Cleanup(CleanupRequest {
+            run_id: 7,
+            options: CleanupOptions {
+                delete_branch: true,
+                discard_changes: true,
+                discard_commits: true,
+            },
+            json: true,
+        })
+    );
+    assert!(HELP.contains("pmp task cleanup <run_id>"));
+    assert!(HELP.contains("--discard-commits"));
+}
+
+#[test]
+fn rejects_unsafe_or_incomplete_cleanup_requests() {
+    // Discarding commits only makes sense when the branch is deleted too.
+    assert!(parse_args(&args(&["cleanup", "7", "--discard-commits"])).is_err());
+    assert!(parse_args(&args(&["cleanup"])).is_err());
+    assert!(parse_args(&args(&["cleanup", "7", "8"])).is_err());
+    assert!(parse_args(&args(&["cleanup", "7", "--force"])).is_err());
+    assert!(parse_args(&args(&["runs"])).is_err());
+    assert!(parse_args(&args(&["runs", "0"])).is_err());
+    assert!(parse_args(&args(&["runs", "1", "--agent", "x"])).is_err());
 }

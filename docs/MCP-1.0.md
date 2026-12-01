@@ -229,7 +229,10 @@ violations, …) instead return a JSON-RPC `error` — see
   `compact_version` would freeze; `previous_summary` enables recompacting
   while preserving prior knowledge.
 - **AgentRun** `{ id, task_id, agent_profile, session_id, status,
-  started_at, finished_at, stop_reason, summary, transcript_path }`.
+  started_at, finished_at, stop_reason, summary, transcript_path, workspace }`.
+  `workspace` is `null` for runs without a worktree, or `{ repository_path,
+  path, branch, base_commit, state }` where `state` is `active | retained |
+  removed | branch_removed` (C22: each run works in its own Git worktree).
   `status` ∈ `running | finished | failed | cancelled`. Every attempt to
   send a task to an ACP agent is recorded; `transcript_path` points to a
   JSONL file under `<data dir>/runs/`; deleted with its task. See

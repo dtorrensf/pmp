@@ -22,6 +22,6 @@ expression: "render_panel_text(&panel, 90, 24, &UiContext::default())"
   │                                                                                    │
   │                                                                                    │
   │                                                                                    │
-  │                                                                                    │
-  │               Tab switch  1-4 tab  Esc close  ↑↓ select · Enter open               │
+  │no isolated worktree for this run                                                   │
+  │         Tab switch  1-4 tab  Esc close  ↑↓ select · Enter open · c clean up        │
   └────────────────────────────────────────────────────────────────────────────────────┘

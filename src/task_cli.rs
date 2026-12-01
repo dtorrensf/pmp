@@ -14,6 +14,11 @@
 //! "allow once"; it is deliberately explicit because it lets the agent modify
 //! the workspace without review.
 //!
+//! Every run works in its own Git worktree (C22): `pmp task run` prints where
+//! it is, `pmp task runs` lists the runs of a task and `pmp task cleanup`
+//! removes a finished run's worktree, and optionally its branch, only with the
+//! confirmation flags. Nothing is merged automatically.
+//!
 //! The command exits non-zero for failures and cancellations, and also for
 //! usage and preflight errors, so a script never mistakes a refused run for a
 //! successful one.
@@ -26,15 +31,15 @@ use tokio::sync::mpsc::unbounded_channel;
 
 use crate::acp::profiles;
 use crate::acp::{Decision, SessionUpdate};
-use crate::application::runs::{self, PreparedRun};
+use crate::application::runs::{self, CleanupOptions, PreparedRun};
 use crate::config::Config;
 use crate::db::repository::Repository;
 use crate::db::sqlite::SqliteRepository;
-use crate::domain::agent_run::AgentRunStatus;
+use crate::domain::agent_run::{AgentRun, AgentRunStatus, RunWorkspace};
 use crate::domain::error::AppError;
 use crate::paths::Paths;
 use crate::tui::events::{AgentTurnFinished, PermissionAsk, TuiEvent};
-use crate::tui::sessions::AgentSessions;
+use crate::tui::sessions::{AgentSessions, StartedRun};
 
 /// Help printed by `pmp task`, `pmp task -h` and unknown subcommands.
 pub const HELP: &str = include_str!("task_cli/help.txt");
@@ -48,11 +53,28 @@ pub struct Options {
     pub allow_permissions: bool,
 }
 
+/// `pmp task runs <task_id>`.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct RunsOptions {
+    pub task_id: i64,
+    pub json: bool,
+}
+
+/// `pmp task cleanup <run_id>` with the confirmations the user gave.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct CleanupRequest {
+    pub run_id: i64,
+    pub options: CleanupOptions,
+    pub json: bool,
+}
+
 /// What the command line asked for before any file or store is opened.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum Invocation {
     Help,
     Run(Options),
+    Runs(RunsOptions),
+    Cleanup(CleanupRequest),
 }
 
 /// Parses the arguments after `pmp task`.
@@ -63,6 +85,8 @@ pub fn parse_args(args: &[String]) -> Result<Invocation, String> {
     match args.first().map(String::as_str) {
         None | Some("-h" | "--help" | "help") => return Ok(Invocation::Help),
         Some("run") => {}
+        Some("runs") => return parse_runs(&args[1..]),
+        Some("cleanup") => return parse_cleanup(&args[1..]),
         Some(other) => return Err(format!("unknown task command '{other}'")),
     }
 
@@ -115,6 +139,74 @@ pub fn parse_args(args: &[String]) -> Result<Invocation, String> {
     }))
 }
 
+/// Parses `pmp task runs <task_id> [--json]`.
+fn parse_runs(args: &[String]) -> Result<Invocation, String> {
+    let mut task_id = None;
+    let mut json = false;
+    for arg in args {
+        match arg.as_str() {
+            "-h" | "--help" | "help" => return Ok(Invocation::Help),
+            "--json" => json = true,
+            option if option.starts_with('-') => {
+                return Err(format!("unknown task runs option '{option}'"));
+            }
+            value => {
+                if task_id.is_some() {
+                    return Err("task runs takes exactly one task id".to_string());
+                }
+                task_id = Some(parse_id(value, "task")?);
+            }
+        }
+    }
+    let task_id = task_id.ok_or_else(|| "missing task id".to_string())?;
+    Ok(Invocation::Runs(RunsOptions { task_id, json }))
+}
+
+/// Parses `pmp task cleanup <run_id> [--delete-branch] [--discard-changes]
+/// [--discard-commits] [--json]`.
+fn parse_cleanup(args: &[String]) -> Result<Invocation, String> {
+    let mut run_id = None;
+    let mut json = false;
+    let mut options = CleanupOptions::default();
+    for arg in args {
+        match arg.as_str() {
+            "-h" | "--help" | "help" => return Ok(Invocation::Help),
+            "--json" => json = true,
+            "--delete-branch" => options.delete_branch = true,
+            "--discard-changes" => options.discard_changes = true,
+            "--discard-commits" => options.discard_commits = true,
+            option if option.starts_with('-') => {
+                return Err(format!("unknown task cleanup option '{option}'"));
+            }
+            value => {
+                if run_id.is_some() {
+                    return Err("task cleanup takes exactly one run id".to_string());
+                }
+                run_id = Some(parse_id(value, "run")?);
+            }
+        }
+    }
+    let run_id = run_id.ok_or_else(|| "missing run id".to_string())?;
+    if options.discard_commits && !options.delete_branch {
+        return Err("--discard-commits only applies with --delete-branch".to_string());
+    }
+    Ok(Invocation::Cleanup(CleanupRequest {
+        run_id,
+        options,
+        json,
+    }))
+}
+
+fn parse_id(value: &str, what: &str) -> Result<i64, String> {
+    let parsed = value
+        .parse::<i64>()
+        .map_err(|_| format!("'{value}' is not a {what} id"))?;
+    if parsed <= 0 {
+        return Err(format!("the {what} id must be a positive integer"));
+    }
+    Ok(parsed)
+}
+
 fn set_agent(slot: &mut Option<String>, value: &str) -> Result<(), String> {
     if slot.is_some() {
         return Err("--agent can be given only once".to_string());
@@ -136,13 +228,10 @@ pub async fn run(config: &Config, args: &[String]) -> i32 {
             return 2;
         }
     };
-    let options = match invocation {
-        Invocation::Help => {
-            print!("{HELP}");
-            return 0;
-        }
-        Invocation::Run(options) => options,
-    };
+    if invocation == Invocation::Help {
+        print!("{HELP}");
+        return 0;
+    }
 
     let paths = match Paths::discover() {
         Ok(paths) => paths,
@@ -166,7 +255,68 @@ pub async fn run(config: &Config, args: &[String]) -> i32 {
 
     let mut out = io::stdout().lock();
     let mut err = io::stderr().lock();
-    execute(repo, config, &paths.data_dir, options, &mut out, &mut err).await
+    match invocation {
+        Invocation::Run(options) => {
+            execute(repo, config, &paths.data_dir, options, &mut out, &mut err).await
+        }
+        Invocation::Runs(list) => list_runs(repo.as_ref(), &list, &mut out, &mut err),
+        Invocation::Cleanup(request) => cleanup_run(repo.as_ref(), &request, &mut out, &mut err),
+        Invocation::Help => 0,
+    }
+}
+
+/// `pmp task runs`: every run of a task, newest first, with its workspace.
+pub fn list_runs<W, E>(repo: &dyn Repository, list: &RunsOptions, out: &mut W, err: &mut E) -> i32
+where
+    W: Write,
+    E: Write,
+{
+    let history = match runs::history(repo, list.task_id) {
+        Ok(history) => history,
+        Err(error) => {
+            report_error(out, err, list.json, &error);
+            return 2;
+        }
+    };
+    for run in &history {
+        report_run(out, list.json, run);
+    }
+    if !list.json && history.is_empty() {
+        let _ = writeln!(out, "task #{} has no agent runs yet", list.task_id);
+    }
+    0
+}
+
+/// `pmp task cleanup`: removes the worktree of a finished run, and its branch
+/// when asked. Exit code `3` means a confirmation flag is needed first.
+pub fn cleanup_run<W, E>(
+    repo: &dyn Repository,
+    request: &CleanupRequest,
+    out: &mut W,
+    err: &mut E,
+) -> i32
+where
+    W: Write,
+    E: Write,
+{
+    match runs::cleanup(repo, request.run_id, request.options) {
+        Ok(run) => {
+            report_cleanup(out, request.json, &run);
+            0
+        }
+        Err(error @ AppError::ConfirmationRequired { .. }) => {
+            report_error(out, err, request.json, &error);
+            let _ = writeln!(
+                err,
+                "pmp task: nothing was removed. Review the work with `git -C <repository> log` on the branch, then rerun with the confirmation flag shown above."
+            );
+            3
+        }
+        Err(error) => {
+            report_error(out, err, request.json, &error);
+            2
+        }
+    }
 }
 
 /// Runs one invocation against an explicit store and data directory. The
@@ -199,26 +349,22 @@ where
     let (sender, mut receiver) = unbounded_channel();
     let mut sessions = AgentSessions::new(sender)
         .with_runs_dir(data_dir.join("runs"))
+        .with_worktrees_dir(data_dir.join("worktrees"))
         .with_mcp_data_dir(data_dir.to_path_buf());
 
-    let session = match sessions
+    let started = match sessions
         .start_task(&options.agent, &profile, &prepared, repo.clone())
         .await
     {
-        Ok(session) => session,
+        Ok(started) => started,
         Err(error) => {
             report_error(out, err, options.json, &error);
             sessions.cancel_all().await;
             return 1;
         }
     };
-    report_start(
-        out,
-        options.json,
-        &prepared,
-        &options.agent,
-        session.as_str(),
-    );
+    let session = started.session.clone();
+    report_start(out, options.json, &prepared, &options.agent, &started);
 
     let signal = tokio::signal::ctrl_c();
     tokio::pin!(signal);
@@ -285,7 +431,7 @@ where
         turns = closed.turns,
         "closing the headless agent session"
     );
-    report_finish(out, options.json, &finished, &closed);
+    report_finish(out, options.json, &finished, &closed, &started.workspace);
 
     match closed.status {
         AgentRunStatus::Finished => 0,
@@ -341,8 +487,9 @@ fn report_start<W: Write>(
     json: bool,
     prepared: &PreparedRun,
     agent: &str,
-    session: &str,
+    started: &StartedRun,
 ) {
+    let workspace = &started.workspace;
     if json {
         emit(
             out,
@@ -353,14 +500,23 @@ fn report_start<W: Write>(
                 "project_id": prepared.project_id,
                 "version_id": prepared.version_id,
                 "agent": agent,
-                "session": session,
+                "session": started.session.as_str(),
+                "run_id": started.run_id,
+                "workspace": workspace_json(workspace),
             }),
         );
     } else {
         let _ = writeln!(
             out,
-            "pmp task run: task #{} \"{}\" with '{}'",
-            prepared.task_id, prepared.task_name, agent
+            "pmp task run: task #{} \"{}\" with '{}' (run #{})",
+            prepared.task_id, prepared.task_name, agent, started.run_id
+        );
+        let _ = writeln!(
+            out,
+            "workspace: {} (branch {}, base {})",
+            workspace.path,
+            workspace.branch,
+            short_sha(&workspace.base_commit)
         );
         let _ = out.flush();
     }
@@ -468,6 +624,7 @@ fn report_finish<W: Write>(
     json: bool,
     finished: &AgentTurnFinished,
     closed: &crate::tui::events::AgentSessionClosed,
+    workspace: &RunWorkspace,
 ) {
     if json {
         emit(
@@ -480,6 +637,7 @@ fn report_finish<W: Write>(
                 "stop_reason": finished.outcome.stop_reason(),
                 "summary": closed.summary,
                 "turns": closed.turns,
+                "workspace": workspace_json(workspace),
             }),
         );
     } else {
@@ -492,8 +650,116 @@ fn report_finish<W: Write>(
             closed.turns,
             if closed.turns == 1 { "" } else { "s" }
         );
+        let _ = writeln!(
+            out,
+            "work kept for review on branch {} in {}",
+            workspace.branch, workspace.path
+        );
+        let _ = writeln!(
+            out,
+            "review: git -C {} log {}..{}",
+            workspace.repository_path,
+            short_sha(&workspace.base_commit),
+            workspace.branch
+        );
+        let _ = writeln!(out, "clean up: pmp task cleanup {}", finished.run_id);
         let _ = out.flush();
     }
+}
+
+/// One run of `pmp task runs`: status, agent and workspace on a few lines.
+fn report_run<W: Write>(out: &mut W, json: bool, run: &AgentRun) {
+    if json {
+        emit(
+            out,
+            json!({
+                "event": "run",
+                "run_id": run.id,
+                "task_id": run.task_id,
+                "status": run.status.as_str(),
+                "agent": run.agent_profile,
+                "started_at": run.started_at,
+                "finished_at": run.finished_at,
+                "summary": run.summary,
+                "workspace": run.workspace.as_ref().map(workspace_json),
+            }),
+        );
+        return;
+    }
+    let _ = writeln!(
+        out,
+        "run #{} {} {} {}",
+        run.id.unwrap_or_default(),
+        run.status.as_str(),
+        run.agent_profile,
+        run.started_at
+    );
+    match &run.workspace {
+        Some(workspace) => {
+            let _ = writeln!(
+                out,
+                "  workspace {} ({}), branch {}, base {}",
+                workspace.path,
+                workspace.state.as_str(),
+                workspace.branch,
+                short_sha(&workspace.base_commit)
+            );
+        }
+        None => {
+            let _ = writeln!(out, "  workspace none (run predates isolated worktrees)");
+        }
+    }
+    let _ = out.flush();
+}
+
+/// Result of `pmp task cleanup`: what is still on disk and what was removed.
+fn report_cleanup<W: Write>(out: &mut W, json: bool, run: &AgentRun) {
+    let Some(workspace) = &run.workspace else {
+        return;
+    };
+    if json {
+        emit(
+            out,
+            json!({
+                "event": "cleanup",
+                "run_id": run.id,
+                "state": workspace.state.as_str(),
+                "branch": workspace.branch,
+                "workspace": workspace_json(workspace),
+            }),
+        );
+    } else {
+        let _ = match workspace.state {
+            crate::domain::agent_run::CleanupState::BranchRemoved => writeln!(
+                out,
+                "run #{}: worktree and branch {} removed",
+                run.id.unwrap_or_default(),
+                workspace.branch
+            ),
+            _ => writeln!(
+                out,
+                "run #{}: worktree removed; branch {} kept with the agent's commits",
+                run.id.unwrap_or_default(),
+                workspace.branch
+            ),
+        };
+        let _ = out.flush();
+    }
+}
+
+fn workspace_json(workspace: &RunWorkspace) -> Value {
+    json!({
+        "repository_path": workspace.repository_path,
+        "path": workspace.path,
+        "branch": workspace.branch,
+        "base_commit": workspace.base_commit,
+        "cleanup_state": workspace.state.as_str(),
+    })
+}
+
+/// The first seven characters of a commit id, enough to read it in a terminal.
+fn short_sha(sha: &str) -> &str {
+    sha.get(..7).unwrap_or(sha)
 }
 
 fn report_error<W: Write, E: Write>(out: &mut W, err: &mut E, json: bool, error: &AppError) {

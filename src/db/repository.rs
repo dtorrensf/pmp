@@ -2,7 +2,7 @@
 // SPDX-License-Identifier: AGPL-3.0-or-later
 use std::collections::{HashMap, HashSet};
 
-use crate::domain::agent_run::{AgentRun, AgentRunStatus};
+use crate::domain::agent_run::{AgentRun, AgentRunStatus, CleanupState, RunWorkspace};
 use crate::domain::error::AppError;
 use crate::domain::policy::{CompactService, CompactionQueries, VersionPolicy, VersionQueries};
 use crate::domain::project::Project;
@@ -255,6 +255,21 @@ pub trait RunRepository {
 
     /// Links the run to the file that holds its streamed updates.
     fn set_agent_run_transcript(&self, run_id: i64, transcript_path: &str) -> Result<(), AppError>;
+
+    /// Stores the ACP session id once the agent has created it. The row is
+    /// begun before the launch, when the session does not exist yet.
+    fn set_agent_run_session(&self, run_id: i64, session_id: &str) -> Result<(), AppError>;
+
+    /// Records the isolated workspace of a run and marks it `active`.
+    fn attach_agent_run_workspace(
+        &self,
+        run_id: i64,
+        workspace: &RunWorkspace,
+    ) -> Result<(), AppError>;
+
+    /// Changes where the work of a run is kept after its cleanup.
+    fn set_agent_run_cleanup_state(&self, run_id: i64, state: CleanupState)
+    -> Result<(), AppError>;
 
     /// Closes a run and, when it was still `running`, records `note` on the
     /// task in the same transaction. Calling it again for a terminal run is a

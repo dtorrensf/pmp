@@ -4,6 +4,7 @@ use std::collections::{HashMap, HashSet};
 use std::path::Path;
 use std::sync::Mutex;
 
+use rusqlite::ToSql;
 use rusqlite::functions::FunctionFlags;
 use rusqlite::types::{FromSql, FromSqlError, FromSqlResult, Type, Value, ValueRef};
 use rusqlite::{
@@ -18,7 +19,7 @@ use crate::db::repository::{
     SnapshotRepository, SummaryRepository, TaskFilter, TaskRepository, VersionRepository,
     check_dependency_set, check_done_transition, check_list_size, check_task_move, unique_ids,
 };
-use crate::domain::agent_run::{AgentRun, AgentRunStatus};
+use crate::domain::agent_run::{AgentRun, AgentRunStatus, CleanupState, RunWorkspace};
 use crate::domain::error::AppError;
 use crate::domain::project::Project;
 use crate::domain::snapshot::{DataSnapshot, SnapshotCounts};
@@ -986,6 +987,18 @@ impl NoteRepository for SqliteRepository {
     }
 }
 
+impl SqliteRepository {
+    /// Runs one `UPDATE` on an agent run and reports an unknown id as
+    /// `not_found`, so every setter fails the same way.
+    fn update_agent_run(&self, sql: &str, params: &[&dyn ToSql]) -> Result<(), AppError> {
+        let rows = self.write(|conn| conn.execute(sql, params).map_err(AppError::from))?;
+        if rows == 0 {
+            return Err(AppError::NotFound);
+        }
+        Ok(())
+    }
+}
+
 impl RunRepository for SqliteRepository {
     fn begin_agent_run(
         &self,
@@ -1019,17 +1032,62 @@ impl RunRepository for SqliteRepository {
             ));
         }
         validation::validate_text("agent run", "transcript path", transcript_path)?;
-        let rows = self.write(|conn| {
-            conn.execute(
-                "UPDATE agent_runs SET transcript_path = ?2 WHERE id = ?1",
-                params![run_id, transcript_path],
-            )
-            .map_err(AppError::from)
-        })?;
-        if rows == 0 {
-            return Err(AppError::NotFound);
+        self.update_agent_run(
+            "UPDATE agent_runs SET transcript_path = ?2 WHERE id = ?1",
+            params![run_id, transcript_path],
+        )
+    }
+
+    fn set_agent_run_session(&self, run_id: i64, session_id: &str) -> Result<(), AppError> {
+        if session_id.trim().is_empty() {
+            return Err(AppError::Validation(
+                "agent run session id cannot be empty".to_string(),
+            ));
         }
-        Ok(())
+        validation::validate_text("agent run", "session id", session_id)?;
+        self.update_agent_run(
+            "UPDATE agent_runs SET session_id = ?2 WHERE id = ?1",
+            params![run_id, session_id],
+        )
+    }
+
+    fn attach_agent_run_workspace(
+        &self,
+        run_id: i64,
+        workspace: &RunWorkspace,
+    ) -> Result<(), AppError> {
+        for (field, value) in [
+            ("repository path", workspace.repository_path.as_str()),
+            ("workspace path", workspace.path.as_str()),
+            ("workspace branch", workspace.branch.as_str()),
+            ("base commit", workspace.base_commit.as_str()),
+        ] {
+            validation::validate_text("agent run", field, value)?;
+        }
+        self.update_agent_run(
+            "UPDATE agent_runs
+             SET repository_path = ?2, workspace_path = ?3, workspace_branch = ?4,
+                 base_commit = ?5, cleanup_state = 'active'
+             WHERE id = ?1",
+            params![
+                run_id,
+                workspace.repository_path,
+                workspace.path,
+                workspace.branch,
+                workspace.base_commit
+            ],
+        )
+    }
+
+    fn set_agent_run_cleanup_state(
+        &self,
+        run_id: i64,
+        state: CleanupState,
+    ) -> Result<(), AppError> {
+        self.update_agent_run(
+            "UPDATE agent_runs SET cleanup_state = ?2 WHERE id = ?1 AND cleanup_state IS NOT NULL",
+            params![run_id, state.as_str()],
+        )
     }
 
     fn finish_agent_run(
@@ -1060,9 +1118,13 @@ impl RunRepository for SqliteRepository {
                 return Ok(run);
             }
             let note = TaskNote::new(run.task_id, note)?;
+            // A finished run keeps its workspace for review: `active` becomes
+            // `retained`, and nothing is merged or deleted here.
             tx.execute(
                 "UPDATE agent_runs
-                 SET status = ?2, finished_at = datetime('now'), stop_reason = ?3, summary = ?4
+                 SET status = ?2, finished_at = datetime('now'), stop_reason = ?3, summary = ?4,
+                     cleanup_state = CASE WHEN cleanup_state = 'active' THEN 'retained'
+                                          ELSE cleanup_state END
                  WHERE id = ?1 AND status = 'running'",
                 params![run_id, status.as_str(), stop_reason, summary],
             )?;
@@ -1077,9 +1139,7 @@ impl RunRepository for SqliteRepository {
     fn list_agent_runs(&self, task_id: i64) -> Result<Vec<AgentRun>, AppError> {
         let conn = self.conn.lock().unwrap_or_else(|e| e.into_inner());
         let mut stmt = conn.prepare(&format!(
-            "SELECT id, task_id, agent_profile, session_id, status, started_at,
-                    finished_at, stop_reason, summary, transcript_path
-             FROM agent_runs WHERE task_id = ?1
+            "SELECT {AGENT_RUN_COLUMNS} FROM agent_runs WHERE task_id = ?1
              ORDER BY started_at DESC, id DESC
              LIMIT {LIST_LIMIT}"
         ))?;
@@ -1448,10 +1508,40 @@ fn task_note_from_row(row: &Row) -> Result<TaskNote, rusqlite::Error> {
     })
 }
 
+/// Column list read by [`agent_run_from_row`], in the same order.
+const AGENT_RUN_COLUMNS: &str = "id, task_id, agent_profile, session_id, status, started_at,
+    finished_at, stop_reason, summary, transcript_path, repository_path, workspace_path,
+    workspace_branch, base_commit, cleanup_state";
+
 fn agent_run_from_row(row: &Row) -> Result<AgentRun, rusqlite::Error> {
     let status: String = row.get(4)?;
     let status = AgentRunStatus::parse(&status)
         .ok_or_else(|| rusqlite::Error::InvalidColumnType(4, "status".to_string(), Type::Text))?;
+    let cleanup_state: Option<String> = row.get(14)?;
+    let cleanup_state = match cleanup_state {
+        None => None,
+        Some(value) => Some(CleanupState::parse(&value).ok_or_else(|| {
+            rusqlite::Error::InvalidColumnType(14, "cleanup_state".to_string(), Type::Text)
+        })?),
+    };
+    let workspace = match (
+        row.get::<_, Option<String>>(10)?,
+        row.get::<_, Option<String>>(11)?,
+        row.get::<_, Option<String>>(12)?,
+        row.get::<_, Option<String>>(13)?,
+        cleanup_state,
+    ) {
+        (Some(repository_path), Some(path), Some(branch), Some(base_commit), Some(state)) => {
+            Some(RunWorkspace {
+                repository_path,
+                path,
+                branch,
+                base_commit,
+                state,
+            })
+        }
+        _ => None,
+    };
     Ok(AgentRun {
         id: Some(row.get(0)?),
         task_id: row.get(1)?,
@@ -1463,14 +1553,13 @@ fn agent_run_from_row(row: &Row) -> Result<AgentRun, rusqlite::Error> {
         stop_reason: row.get(7)?,
         summary: row.get(8)?,
         transcript_path: row.get(9)?,
+        workspace,
     })
 }
 
 fn agent_run_by_id(conn: &Connection, run_id: i64) -> Result<AgentRun, AppError> {
     conn.query_row(
-        "SELECT id, task_id, agent_profile, session_id, status, started_at,
-                finished_at, stop_reason, summary, transcript_path
-         FROM agent_runs WHERE id = ?1",
+        &format!("SELECT {AGENT_RUN_COLUMNS} FROM agent_runs WHERE id = ?1"),
         [run_id],
         agent_run_from_row,
     )

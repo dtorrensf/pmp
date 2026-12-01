@@ -390,6 +390,23 @@ impl crate::db::repository::RunRepository for FaultyRepository {
     fn set_agent_run_transcript(&self, _: i64, _: &str) -> Result<(), AppError> {
         unexpected!("set_agent_run_transcript")
     }
+    fn set_agent_run_session(&self, _: i64, _: &str) -> Result<(), AppError> {
+        unexpected!("set_agent_run_session")
+    }
+    fn attach_agent_run_workspace(
+        &self,
+        _: i64,
+        _: &crate::domain::agent_run::RunWorkspace,
+    ) -> Result<(), AppError> {
+        unexpected!("attach_agent_run_workspace")
+    }
+    fn set_agent_run_cleanup_state(
+        &self,
+        _: i64,
+        _: crate::domain::agent_run::CleanupState,
+    ) -> Result<(), AppError> {
+        unexpected!("set_agent_run_cleanup_state")
+    }
     fn finish_agent_run(
         &self,
         _: i64,

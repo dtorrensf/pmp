@@ -108,12 +108,54 @@ filesystem, such as launching an ACP agent, require it.
 
 From a version's task list, select a task and press **i**. PMP checks that the
 task is not done, that every dependency is finished and that the project's
-working directory exists; if anything is missing it explains why and launches
-nothing. It then starts the configured ACP agent in that directory with the
-same implementation prompt the MCP `implement-task` prompt renders, marks the
-task **in progress** and opens the agent panel so the streamed output is
-readable while the turn runs. The compact line above the footer stays as a
-status summary and advertises the **a** shortcut to reopen the panel.
+working directory is a clean Git repository with at least one commit (see
+[Git worktrees for agent runs](#git-worktrees-for-agent-runs)). If anything is
+missing it explains why and launches nothing. It then creates an isolated
+worktree for the run, starts the configured ACP agent inside it with the same
+implementation prompt the MCP `implement-task` prompt renders, marks the task
+**in progress** and opens the agent panel so the streamed output is readable
+while the turn runs. The compact line above the footer stays as a status summary
+and advertises the **a** shortcut to reopen the panel.
+
+#### Git worktrees for agent runs
+
+Agents never work in your checkout. Before each run, PMP requires that the
+project's working directory belongs to a Git repository, that it has at least
+one commit and that it has **no uncommitted or untracked changes**: those files
+would not exist in the new worktree, so the run is refused with the list of
+files and the steps to fix it (`git init`, commit, or stash). It then creates,
+from the current `HEAD`:
+
+- a branch `pmp/task-<task id>-run-<run id>`, unique per run;
+- a worktree at `<data dir>/worktrees/run-<run id>`, outside the checkout.
+
+The agent's working directory is that worktree. The project's `working_dir`
+setting is not changed, and your checkout is not touched by the agent. A
+worktree contains what Git tracks: ignored files such as `.env` or
+`node_modules` are not copied, so commit or copy whatever the agent needs first.
+
+Review is explicit. When the run finishes, fails or is cancelled, PMP keeps the
+worktree and its branch, and nothing is merged or deleted:
+
+1. Read the agent's work in the panel's **History** tab (the selected run shows
+   its worktree, branch, base commit and state), or with
+   `git -C <repository> log <base>..<branch>` and `git diff`.
+2. Merge or cherry-pick the commits yourself if you want them, for example
+   `git merge pmp/task-42-run-7`.
+3. Clean up when you are done. In the History tab press **c**, then **y** to
+   remove the worktree (the branch and its commits stay). **b** also deletes the
+   branch. From the command line: `pmp task cleanup <run id>`.
+
+Cleanup asks for more confirmation when it would lose something: a worktree with
+uncommitted changes needs a second **y** (`--discard-changes` on the CLI), and a
+branch with commits your checkout does not contain is kept unless you confirm
+deleting it (`--discard-commits`). A run still in progress cannot be cleaned up.
+If a launch fails before the agent does any work, its empty worktree and branch
+are removed automatically. `pmp doctor` lists stale or orphaned worktrees and
+metadata that no longer match Git.
+
+PMP runs one agent at a time in the TUI. Each run still gets its own worktree,
+so concurrent runs can be added later without sharing files.
 
 The ACP `session/new` request also injects a `pmp` MCP server: the same `pmp`
 executable, the same SQLite database and `--project <id>`, so the agent can
@@ -144,6 +186,8 @@ see [Configuring ACP agents](#configuring-acp-agents).
 
 Press **a** on a task to open its agent panel. It has four tabs —**Output**,
 **Plan**, **Tools** and **History**— and opens automatically when a run starts.
+The History tab also shows the selected run's worktree, branch, base commit and
+state; **c** starts its cleanup (see [Git worktrees](#git-worktrees-for-agent-runs)).
 **Tab** (or **←/→**) cycles through them and **1–4** selects one directly.
 Output gets the full panel height, wraps long lines, follows the tail while new
 updates arrive and pauses when you scroll with **↑/↓** or **PageUp/PageDown**;
@@ -155,7 +199,9 @@ anything.
 
 Each session is also recorded in the `agent_runs` table: profile, ACP session,
 status (`running`, `finished`, `failed`, `cancelled`), start and end times, stop
-reason and a one-line summary. The conversation is written as versioned JSONL
+reason, a one-line summary, and its workspace: the repository, worktree path,
+branch, base commit and cleanup state (`active`, `retained`, `removed`,
+`branch_removed`). The conversation is written as versioned JSONL
 to `<data dir>/runs/<run id>.jsonl` (the directory is created with restrictive
 permissions), so SQLite stays small. Every line carries `v`, `run_id`, `turn`,
 `ts`, `actor` (`pmp`, `user`, `agent` or `system`), `type` and its `payload`:
@@ -174,12 +220,18 @@ The same implementation flow is available without the TUI:
 pmp task run 42 --agent claude              # readable progress on stdout
 pmp task run 42 --agent codex --json        # one JSON object per line
 pmp task run 42 --agent claude --allow-permissions
+pmp task runs 42                            # runs of a task, with their worktrees
+pmp task cleanup 7                          # remove a finished run's worktree
+pmp task cleanup 7 --delete-branch --discard-commits
 ```
 
 The command validates the task, its dependencies and the project's working
-directory exactly like the TUI, launches the agent with the project-scoped
-`pmp` MCP server and the shared prompt, and records the turn in
-`agent_runs` with its JSONL transcript and closing note. A headless run is
+directory exactly like the TUI, creates the run's isolated worktree, launches
+the agent in it with the project-scoped `pmp` MCP server and the shared prompt,
+and records the turn in `agent_runs` with its JSONL transcript and closing note.
+`start` and `finish` print the worktree, branch and base commit, and the
+commands to review and clean up the run. Cleanup exits with `3` when a
+confirmation flag is needed; nothing is removed until you pass it. A headless run is
 single-turn: the session closes when the turn ends (or on Ctrl+C), which is
 when the run is finished and the note is written. Exit code `0` means the agent
 ended its turn; `1` means the session failed or was cancelled; `2` means bad
@@ -383,7 +435,10 @@ previous layer's values are kept.
 
 ### Diagnostics
 
-`pmp doctor` prints what PMP resolved and what it can reach:
+`pmp doctor` prints what PMP resolved and what it can reach. Its `worktrees`
+section reports runs whose worktree or branch no longer matches Git, worktrees
+that Git does not know, and directories under `<data dir>/worktrees/` that no run
+tracks:
 
 ```text
 $ pmp doctor

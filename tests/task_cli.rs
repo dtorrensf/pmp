@@ -15,7 +15,7 @@ use pmp::db::repository::{
     NoteRepository, ProjectRepository, RepositoryPolicy, RunRepository, TaskRepository,
 };
 use pmp::db::sqlite::SqliteRepository;
-use pmp::domain::agent_run::AgentRunStatus;
+use pmp::domain::agent_run::{AgentRunStatus, CleanupState};
 use pmp::domain::task::{Priority, Status};
 use serde_json::{Value, json};
 
@@ -102,6 +102,15 @@ for line in sys.stdin:
             if PID_FILE:
                 open(PID_FILE, "w").write(str(os.getpid()))
             sys.exit(7)
+        if MODE == "commit":
+            # Work inside the worktree the agent was started in, and commit it.
+            import subprocess
+            open("agent-change.txt", "w").write("agent work\n")
+            subprocess.run(["git", "add", "agent-change.txt"], check=True)
+            subprocess.run(["git", "commit", "-q", "-m", "agent work"], check=True)
+            update("Committed the change.")
+            result(request_id, {"stopReason": "end_turn"})
+            continue
         if MODE == "cancel":
             update("working before the cancel")
             if wait_for_cancel():
@@ -171,6 +180,8 @@ for line in sys.stdin:
 
 struct Sandbox {
     _temp: tempfile::TempDir,
+    /// The project checkout the runs branch from.
+    workspace: PathBuf,
     data_home: PathBuf,
     config_home: PathBuf,
     capture: PathBuf,
@@ -190,6 +201,35 @@ fn write_agent(dir: &Path) -> PathBuf {
     path
 }
 
+/// Runs git in `dir` with a fixed identity; panics when git fails.
+fn git(dir: &Path, args: &[&str]) -> String {
+    let output = Command::new("git")
+        .arg("-C")
+        .arg(dir)
+        .args([
+            "-c",
+            "user.name=PMP Test",
+            "-c",
+            "user.email=pmp@example.test",
+            "-c",
+            "commit.gpgsign=false",
+        ])
+        .args(args)
+        .output()
+        .expect("git should run");
+    assert!(output.status.success(), "git {args:?} failed");
+    String::from_utf8_lossy(&output.stdout).trim().to_string()
+}
+
+/// A Git checkout with one commit, the precondition of every agent run.
+fn init_repo(dir: &Path) {
+    std::fs::create_dir_all(dir).unwrap();
+    git(dir, &["init", "-q", "-b", "main"]);
+    std::fs::write(dir.join("README.md"), "initial\n").unwrap();
+    git(dir, &["add", "README.md"]);
+    git(dir, &["commit", "-q", "-m", "initial"]);
+}
+
 fn sandbox() -> Sandbox {
     let temp = tempfile::tempdir().unwrap();
     let data_home = temp.path().join("data");
@@ -198,7 +238,7 @@ fn sandbox() -> Sandbox {
     let workspace = temp.path().join("workspace");
     std::fs::create_dir_all(&data_dir).unwrap();
     std::fs::create_dir_all(config_home.join("pmp")).unwrap();
-    std::fs::create_dir_all(&workspace).unwrap();
+    init_repo(&workspace);
 
     let repo = Arc::new(SqliteRepository::open(data_dir.join("pmp.db")).unwrap());
     let project = repo
@@ -233,6 +273,7 @@ fn sandbox() -> Sandbox {
 
     Sandbox {
         _temp: temp,
+        workspace,
         data_home,
         config_home,
         capture,
@@ -283,7 +324,11 @@ impl Sandbox {
             .env("XDG_DATA_HOME", &self.data_home)
             .env("XDG_CONFIG_HOME", &self.config_home)
             .env("NO_COLOR", "1")
-            .env("PMP_ASCII", "1");
+            .env("PMP_ASCII", "1")
+            .env("GIT_AUTHOR_NAME", "PMP Test")
+            .env("GIT_AUTHOR_EMAIL", "pmp@example.test")
+            .env("GIT_COMMITTER_NAME", "PMP Test")
+            .env("GIT_COMMITTER_EMAIL", "pmp@example.test");
         command
     }
 
@@ -297,6 +342,15 @@ impl Sandbox {
             .args(extra)
             .output()
             .expect("pmp task run should spawn")
+    }
+
+    /// Runs `pmp task <args>` with the sandbox store and configuration.
+    fn task(&self, args: &[&str]) -> std::process::Output {
+        self.command()
+            .arg("task")
+            .args(args)
+            .output()
+            .expect("pmp task should spawn")
     }
 
     fn json_lines(&self, output: &std::process::Output) -> Vec<Value> {
@@ -404,6 +458,34 @@ fn task_run_streams_json_and_persists_the_run() {
     let transcript = std::fs::read_to_string(transcript_path).unwrap();
     assert!(transcript.contains("agent_message_chunk"), "{transcript}");
     assert!(transcript.contains("Implemented the task."), "{transcript}");
+
+    // The run works in its own worktree and keeps it for review.
+    let workspace = runs[0]
+        .workspace
+        .as_ref()
+        .expect("the run records its worktree");
+    assert_eq!(workspace.state, CleanupState::Retained);
+    assert_eq!(session["cwd"], workspace.path.as_str());
+    assert_eq!(start["workspace"]["path"], workspace.path.as_str());
+    assert_eq!(start["run_id"], runs[0].id.unwrap());
+    assert!(Path::new(&workspace.path).join("README.md").is_file());
+    assert!(
+        workspace
+            .branch
+            .starts_with(&format!("pmp/task-{}-run-", sandbox.task_id)),
+        "{workspace:?}"
+    );
+    assert_eq!(
+        git(&sandbox.workspace, &["rev-parse", "HEAD"]),
+        workspace.base_commit
+    );
+    // The checkout and the project's working_dir are untouched.
+    assert_eq!(git(&sandbox.workspace, &["status", "--porcelain"]), "");
+    let project = sandbox.repo.get_project(sandbox.project_id).unwrap();
+    assert_eq!(
+        project.working_dir.as_deref(),
+        Some(sandbox.workspace.to_string_lossy().as_ref())
+    );
 
     let notes = sandbox.repo.list_task_notes(sandbox.task_id).unwrap();
     assert!(
@@ -612,6 +694,10 @@ fn task_run_cancels_on_sigint_and_records_a_cancelled_run() {
     let runs = sandbox.repo.list_agent_runs(sandbox.task_id).unwrap();
     assert_eq!(runs[0].status, AgentRunStatus::Cancelled);
     assert!(runs[0].summary.as_deref().unwrap().contains("cancelled"));
+    // A cancelled run keeps its worktree for review.
+    let workspace = runs[0].workspace.as_ref().expect("a worktree was created");
+    assert_eq!(workspace.state, CleanupState::Retained);
+    assert!(Path::new(&workspace.path).is_dir());
     assert!(
         sandbox
             .repo
@@ -654,6 +740,198 @@ fn task_run_missing_binary_records_a_failed_attempt() {
         Status::Todo,
         "a launch that never started leaves the task untouched"
     );
+    // Nothing was done in the worktree: it and its branch are released.
+    let workspace = runs[0]
+        .workspace
+        .as_ref()
+        .expect("the attempt had a worktree");
+    assert_eq!(workspace.state, CleanupState::BranchRemoved);
+    assert!(!Path::new(&workspace.path).exists());
+    assert_eq!(
+        git(&sandbox.workspace, &["branch", "--list", &workspace.branch]),
+        ""
+    );
+    assert_eq!(git(&sandbox.workspace, &["status", "--porcelain"]), "");
+}
+
+#[test]
+fn task_run_refuses_a_dirty_checkout_before_creating_anything() {
+    let sandbox = sandbox();
+    std::fs::write(sandbox.workspace.join("notes.txt"), "not committed\n").unwrap();
+    let output = sandbox.run(&[]);
+    assert_eq!(output.status.code(), Some(2), "{output:?}");
+    let stderr = String::from_utf8_lossy(&output.stderr);
+    assert!(stderr.contains("uncommitted change"), "{stderr}");
+    assert!(stderr.contains("notes.txt"), "{stderr}");
+    assert!(
+        sandbox
+            .repo
+            .list_agent_runs(sandbox.task_id)
+            .unwrap()
+            .is_empty()
+    );
+    assert!(
+        !sandbox.capture.with_extension("session").exists(),
+        "no agent was launched"
+    );
+    assert!(
+        !sandbox.data_home.join("pmp/worktrees").exists(),
+        "no worktree directory was created"
+    );
+}
+
+#[test]
+fn task_run_refuses_a_project_directory_that_is_not_git() {
+    let sandbox = sandbox();
+    let plain = sandbox._temp.path().join("plain");
+    std::fs::create_dir_all(&plain).unwrap();
+    sandbox
+        .repo
+        .update_project(
+            sandbox.project_id,
+            "Alpha",
+            "",
+            Some(plain.to_string_lossy().as_ref()),
+        )
+        .unwrap();
+    let output = sandbox.run(&["--json"]);
+    assert_eq!(output.status.code(), Some(2), "{output:?}");
+    let events = sandbox.json_lines(&output);
+    assert_eq!(events[0]["event"], "error");
+    assert_eq!(events[0]["code"], "validation");
+    assert!(
+        events[0]["message"]
+            .as_str()
+            .unwrap()
+            .contains("not a Git repository"),
+        "{events:?}"
+    );
+    assert!(
+        sandbox
+            .repo
+            .list_agent_runs(sandbox.task_id)
+            .unwrap()
+            .is_empty()
+    );
+}
+
+#[test]
+fn task_run_keeps_the_agent_commits_and_cleans_up_only_with_confirmation() {
+    if Command::new("python3").arg("--version").output().is_err() {
+        eprintln!("skipping: python3 is not available");
+        return;
+    }
+    let sandbox = sandbox();
+    let agent = sandbox._temp.path().join("fake-agent.py");
+    write_config(
+        &sandbox.config_home,
+        &agent,
+        "commit",
+        &sandbox.capture,
+        &sandbox.pid_file,
+        &BTreeMap::new(),
+    );
+    let head = git(&sandbox.workspace, &["rev-parse", "HEAD"]);
+
+    let output = sandbox.run(&[]);
+    assert!(output.status.success(), "{output:?}");
+    let stdout = String::from_utf8_lossy(&output.stdout);
+    assert!(stdout.contains("workspace:"), "{stdout}");
+    assert!(stdout.contains("pmp task cleanup"), "{stdout}");
+
+    let run = sandbox
+        .repo
+        .list_agent_runs(sandbox.task_id)
+        .unwrap()
+        .remove(0);
+    let run_id = run.id.unwrap();
+    let workspace = run.workspace.clone().expect("the run has a worktree");
+    assert_eq!(workspace.base_commit, head);
+    assert_eq!(
+        git(
+            &sandbox.workspace,
+            &[
+                "rev-list",
+                "--count",
+                &format!("{head}..{}", workspace.branch)
+            ]
+        ),
+        "1",
+        "the agent's commit is on the run branch"
+    );
+    assert!(!sandbox.workspace.join("agent-change.txt").exists());
+    assert_eq!(git(&sandbox.workspace, &["rev-parse", "HEAD"]), head);
+
+    // `runs` lists the run with its worktree.
+    let listing = sandbox.task(&["runs", &sandbox.task_id.to_string()]);
+    assert!(listing.status.success(), "{listing:?}");
+    let text = String::from_utf8_lossy(&listing.stdout);
+    assert!(text.contains(&format!("run #{run_id} finished")), "{text}");
+    assert!(text.contains(&workspace.branch), "{text}");
+
+    // Removing the worktree keeps the branch with the agent's commit.
+    let cleaned = sandbox.task(&["cleanup", &run_id.to_string()]);
+    assert_eq!(cleaned.status.code(), Some(0), "{cleaned:?}");
+    assert!(!Path::new(&workspace.path).exists());
+    assert_ne!(
+        git(&sandbox.workspace, &["branch", "--list", &workspace.branch]),
+        ""
+    );
+
+    // Deleting the branch would lose the commit: it needs the explicit flag.
+    let refused = sandbox.task(&["cleanup", &run_id.to_string(), "--delete-branch"]);
+    assert_eq!(refused.status.code(), Some(3), "{refused:?}");
+    assert!(
+        String::from_utf8_lossy(&refused.stderr).contains("not merged"),
+        "{refused:?}"
+    );
+    assert_ne!(
+        git(&sandbox.workspace, &["branch", "--list", &workspace.branch]),
+        ""
+    );
+
+    let deleted = sandbox.task(&[
+        "cleanup",
+        &run_id.to_string(),
+        "--delete-branch",
+        "--discard-commits",
+    ]);
+    assert_eq!(deleted.status.code(), Some(0), "{deleted:?}");
+    assert_eq!(
+        git(&sandbox.workspace, &["branch", "--list", &workspace.branch]),
+        ""
+    );
+    let run = sandbox.repo.get_agent_run(run_id).unwrap();
+    assert_eq!(run.workspace.unwrap().state, CleanupState::BranchRemoved);
+    assert_eq!(git(&sandbox.workspace, &["status", "--porcelain"]), "");
+}
+
+#[test]
+fn task_cleanup_refuses_uncommitted_changes_until_discarded() {
+    let sandbox = sandbox();
+    let output = sandbox.run(&[]);
+    assert!(output.status.success(), "{output:?}");
+    let run = sandbox
+        .repo
+        .list_agent_runs(sandbox.task_id)
+        .unwrap()
+        .remove(0);
+    let run_id = run.id.unwrap();
+    let workspace = run.workspace.unwrap();
+    std::fs::write(Path::new(&workspace.path).join("draft.txt"), "wip\n").unwrap();
+
+    let refused = sandbox.task(&["cleanup", &run_id.to_string(), "--json"]);
+    assert_eq!(refused.status.code(), Some(3), "{refused:?}");
+    let events = sandbox.json_lines(&refused);
+    assert_eq!(events[0]["code"], "confirmation_required");
+    assert!(Path::new(&workspace.path).join("draft.txt").exists());
+
+    let discarded = sandbox.task(&["cleanup", &run_id.to_string(), "--discard-changes"]);
+    assert_eq!(discarded.status.code(), Some(0), "{discarded:?}");
+    assert!(!Path::new(&workspace.path).exists());
+    // Same request again: nothing left to do, nothing fails.
+    let again = sandbox.task(&["cleanup", &run_id.to_string(), "--discard-changes"]);
+    assert_eq!(again.status.code(), Some(0), "{again:?}");
 }
 
 #[test]

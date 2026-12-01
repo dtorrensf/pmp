@@ -35,7 +35,7 @@ use crate::acp::{
 use crate::application::runs::{self, PreparedRun};
 use crate::config::AgentProfile;
 use crate::db::repository::Repository;
-use crate::domain::agent_run::{AgentRunStatus, RunOutcome};
+use crate::domain::agent_run::{AgentRunStatus, RunOutcome, RunWorkspace};
 use crate::domain::error::AppError;
 use crate::tui::events::{
     AgentEvent, AgentSessionClosed, AgentTurnFinished, AgentTurnStarted, PermissionAsk,
@@ -54,6 +54,15 @@ pub enum FollowUp {
     Queued,
     /// The text started a new turn immediately.
     Sent,
+}
+
+/// A run that was launched: its session, its persisted id and the isolated
+/// worktree the agent works in.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct StartedRun {
+    pub session: SessionId,
+    pub run_id: i64,
+    pub workspace: RunWorkspace,
 }
 
 /// One streaming session: the client, the profile it came from and the task
@@ -136,6 +145,8 @@ pub struct AgentSessions {
     mcp_executable: Option<PathBuf>,
     /// PMP data directory, used to point the injected server at the same DB.
     mcp_data_dir: Option<PathBuf>,
+    /// Root of the per-run worktrees, outside every project checkout.
+    worktrees_dir: Option<PathBuf>,
 }
 
 impl AgentSessions {
@@ -147,7 +158,14 @@ impl AgentSessions {
             runs_dir: None,
             mcp_executable: None,
             mcp_data_dir: None,
+            worktrees_dir: None,
         }
+    }
+
+    /// Creates the isolated worktree of every run under `dir`.
+    pub fn with_worktrees_dir(mut self, dir: impl Into<PathBuf>) -> Self {
+        self.worktrees_dir = Some(dir.into());
+        self
     }
 
     /// Writes each run's conversation to `<dir>/<run id>.jsonl`.
@@ -218,82 +236,89 @@ impl AgentSessions {
             .map(|(session, handle)| (handle.agent.as_str(), session))
     }
 
-    /// Launches `profile` in the prepared workspace, creates the session, marks
-    /// the task `in_progress` and starts the first turn in the background.
+    /// Launches `profile` in an isolated worktree of the prepared checkout,
+    /// creates the session, marks the task `in_progress` and starts the first
+    /// turn in the background.
     ///
-    /// The profile process and the session are cleaned up when any step fails,
-    /// so a failed launch never leaves the task in progress with nobody working
-    /// on it. A failure before the prompt is sent is still kept in history.
+    /// The run is begun first, because its worktree is named after its id. Any
+    /// later failure closes that run with the reason and releases the worktree
+    /// when nothing was done in it, so a failed launch leaves no resources
+    /// behind and never leaves the task in progress with nobody working on it.
     pub async fn start_task(
         &mut self,
         agent: &str,
         profile: &AgentProfile,
         prepared: &PreparedRun,
         repo: Arc<dyn Repository>,
-    ) -> Result<SessionId, AppError> {
-        let mcp_executable = self.mcp_executable().inspect_err(|error| {
-            record_failure(
+    ) -> Result<StartedRun, AppError> {
+        let run = runs::begin(
+            repo.as_ref(),
+            prepared.task_id,
+            agent,
+            runs::UNSTARTED_SESSION,
+        )?;
+        let run_id = run.id.ok_or(AppError::Internal)?;
+        let Some(worktrees_dir) = self.worktrees_dir.clone() else {
+            return Err(fail_launch(
                 repo.as_ref(),
-                prepared.task_id,
+                run_id,
                 agent,
-                &error.user_message(),
-            );
-        })?;
-        let client = AcpClient::launch_in(profile, &prepared.working_dir)
+                AppError::Internal,
+            ));
+        };
+        let workspace = runs::provision(repo.as_ref(), run_id, prepared, &worktrees_dir)
+            .map_err(|error| fail_launch(repo.as_ref(), run_id, agent, error))?;
+        let mcp_executable = self
+            .mcp_executable()
+            .map_err(|error| fail_launch(repo.as_ref(), run_id, agent, error))?;
+        let client = AcpClient::launch_in(profile, &workspace.path)
             .await
-            .inspect_err(|error| {
-                record_failure(
-                    repo.as_ref(),
-                    prepared.task_id,
-                    agent,
-                    &error.user_message(),
-                );
-            })?;
+            .map_err(|error| fail_launch(repo.as_ref(), run_id, agent, error))?;
         let mcp_server = pmp_mcp_server(
             &mcp_executable,
             prepared.project_id,
             self.mcp_data_dir.as_deref(),
         );
-        let session = match open_session(&client, &prepared.working_dir, vec![mcp_server]).await {
+        let session = match open_session(&client, &workspace.path, vec![mcp_server]).await {
             Ok(session) => session,
             Err(error) => {
                 client.shutdown().await;
-                record_failure(
-                    repo.as_ref(),
-                    prepared.task_id,
-                    agent,
-                    &error.user_message(),
-                );
-                return Err(error);
+                return Err(fail_launch(repo.as_ref(), run_id, agent, error));
             }
         };
-        match self
-            .open_run(client, session.clone(), agent, prepared, repo, profile)
-            .await
-        {
-            Ok(()) => Ok(session),
-            Err(error) => {
-                // `open_run` already shut the client down when it could.
-                Err(error)
-            }
+        if let Err(error) = runs::attach_session(repo.as_ref(), run_id, session.as_str()) {
+            client.shutdown().await;
+            return Err(fail_launch(repo.as_ref(), run_id, agent, error));
         }
+        self.open_run(
+            client,
+            session.clone(),
+            agent,
+            prepared,
+            run_id,
+            repo,
+            profile,
+        )
+        .await?;
+        Ok(StartedRun {
+            session,
+            run_id,
+            workspace: workspace.record(),
+        })
     }
 
-    /// Persists the run for an already-open session and starts its first turn.
+    /// Starts the first turn of an already-open session of `run_id`.
+    #[allow(clippy::too_many_arguments)]
     async fn open_run(
         &mut self,
         client: AcpClient,
         session: SessionId,
         agent: &str,
         prepared: &PreparedRun,
+        run_id: i64,
         repo: Arc<dyn Repository>,
         profile: &AgentProfile,
     ) -> Result<(), AppError> {
-        let run = runs::begin(repo.as_ref(), prepared.task_id, agent, session.as_str())?;
-        let Some(run_id) = run.id else {
-            client_shutdown_on_error(&client);
-            return Err(AppError::Internal);
-        };
         let secrets: Vec<String> = profile.env.values().cloned().collect();
         let transcript_path = self
             .runs_dir
@@ -328,20 +353,8 @@ impl AgentSessions {
             }
         }
         if let Err(error) = runs::mark_started(repo.as_ref(), prepared.task_id) {
-            let outcome = RunOutcome::failed(error.user_message());
-            let summary = runs::closing_summary(agent, &outcome, false);
-            let note = runs::closing_note(agent, &outcome, "", false);
-            let _ = runs::finish(
-                repo.as_ref(),
-                run_id,
-                AgentRunStatus::Failed,
-                None,
-                &summary,
-                &note,
-            );
-            let _ = client.cancel(&session).await;
-            let _ = client.shutdown().await;
-            return Err(error);
+            client.shutdown().await;
+            return Err(fail_launch(repo.as_ref(), run_id, agent, error));
         }
         let ctx = Arc::new(SessionContext {
             agent: agent.to_string(),
@@ -598,17 +611,13 @@ fn close_outcome(outcome: Option<&RunOutcome>) -> RunOutcome {
     }
 }
 
-/// Records a launch that never reached the prompt, without touching the task.
-fn record_failure(repo: &dyn Repository, task_id: i64, agent: &str, message: &str) {
-    if let Err(error) = runs::record_launch_failure(repo, task_id, agent, message) {
-        tracing::warn!(%error, task_id, "cannot record the failed agent launch");
+/// Closes a run whose launch failed and returns the error to report. The
+/// worktree is released when the run did no work in it.
+fn fail_launch(repo: &dyn Repository, run_id: i64, agent: &str, error: AppError) -> AppError {
+    if let Err(failure) = runs::fail_run(repo, run_id, agent, &error.user_message()) {
+        tracing::warn!(%failure, run = run_id, "cannot record the failed agent launch");
     }
-}
-
-fn client_shutdown_on_error(client: &AcpClient) {
-    tracing::warn!("closing an agent connection after a failed setup");
-    let client = client.clone();
-    tokio::spawn(async move { client.shutdown().await });
+    error
 }
 
 /// Negociates the protocol and creates a session in `cwd`, injecting the MCP
@@ -1098,6 +1107,7 @@ mod tests {
     fn workspace_task() -> (Arc<StubRepository>, i64, tempfile::TempDir) {
         let repo = Arc::new(StubRepository::default());
         let workspace = tempfile::tempdir().expect("a workspace");
+        crate::workspace::test_support::repo_with_commit(workspace.path());
         let project = repo
             .create_project("Alpha", "", Some(workspace.path().to_str().unwrap()))
             .unwrap();
@@ -1427,7 +1437,8 @@ mod tests {
             env: Default::default(),
         };
         let events = TuiEvents::detached(None, deadline());
-        let mut sessions = AgentSessions::new(events.sender());
+        let worktrees = tempfile::tempdir().unwrap();
+        let mut sessions = AgentSessions::new(events.sender()).with_worktrees_dir(worktrees.path());
 
         let error = sessions
             .start_task("missing", &profile, &prepared, repo.clone())
@@ -1444,6 +1455,16 @@ mod tests {
             "a failed launch must not mark the task in progress"
         );
         assert!(sessions.is_empty());
+        // The run is kept as failed, and its untouched worktree is released.
+        let runs = repo.list_agent_runs(task_id).unwrap();
+        assert_eq!(runs.len(), 1);
+        assert_eq!(runs[0].status, AgentRunStatus::Failed);
+        let workspace_state = runs[0].workspace.as_ref().map(|w| w.state);
+        assert_eq!(
+            workspace_state,
+            Some(crate::domain::agent_run::CleanupState::BranchRemoved)
+        );
+        assert!(!worktrees.path().join("run-1").exists());
         drop(workspace);
     }
 }

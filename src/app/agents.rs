@@ -18,9 +18,10 @@ use crossterm::event::{KeyCode, KeyModifiers};
 use crate::acp::{AcpEvent, Decision, Rule, SessionId, SessionUpdate};
 use crate::app::App;
 use crate::application::notes;
-use crate::application::runs::{self, PreparedRun};
+use crate::application::runs::{self, CleanupOptions, PreparedRun};
 use crate::config::AgentProfile;
-use crate::domain::agent_run::AgentRun as RunRecord;
+use crate::domain::agent_run::{AgentRun as RunRecord, AgentRunStatus, CleanupState};
+use crate::domain::error::AppError;
 use crate::screens::components::agent::{
     ActiveSession, AgentPanelTab, AgentPanelView, AgentRunState, AgentStatus, FollowUpView,
     PERMISSION_CHOICES, PermissionDialog, PlanStep, ToolCallView,
@@ -76,6 +77,23 @@ pub struct AgentPanel {
     pub input_cursor: usize,
     /// Whether the follow-up box takes the keys.
     pub input_focused: bool,
+    /// The cleanup of the selected run, while it awaits the user's answer.
+    pub cleanup: Option<CleanupPrompt>,
+}
+
+/// A cleanup of a finished run the user is asked to confirm. Nothing is
+/// removed until `y`, and uncommitted work or unmerged commits need a second
+/// `y` that explicitly discards them.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct CleanupPrompt {
+    pub run_id: i64,
+    /// Also delete the branch, toggled with `b`.
+    pub delete_branch: bool,
+    /// The last attempt was refused for uncommitted changes or commits; the
+    /// next `y` discards them.
+    pub discard: bool,
+    /// The question, or the refusal, shown in the panel.
+    pub text: String,
 }
 
 /// One task sent to an agent, from validation to the closing note.
@@ -187,6 +205,7 @@ impl App {
             input: String::new(),
             input_cursor: 0,
             input_focused: false,
+            cleanup: None,
         });
         if !show_live {
             self.load_selected_transcript();
@@ -274,6 +293,7 @@ impl App {
             tab: panel.tab,
             scroll: panel.scroll,
             follow_up,
+            cleanup: panel.cleanup.as_ref().map(|prompt| prompt.text.as_str()),
         })
     }
 
@@ -585,6 +605,146 @@ impl App {
         self.push_success(closed.summary.clone());
     }
 
+    /// Asks whether to clean up the selected run's worktree. Runs still in
+    /// progress and runs without a worktree are explained instead.
+    fn open_cleanup_prompt(&mut self) {
+        let Some(run) = self
+            .agent_panel
+            .as_ref()
+            .and_then(|panel| panel.history.get(panel.selected_run).cloned())
+        else {
+            return;
+        };
+        let run_id = run.id.unwrap_or_default();
+        let Some(workspace) = run.workspace.as_ref() else {
+            self.push_error(format!(
+                "run #{run_id} has no isolated worktree to clean up"
+            ));
+            return;
+        };
+        if run.status == AgentRunStatus::Running {
+            self.push_error(format!(
+                "run #{run_id} is still running; cancel it before cleaning up"
+            ));
+            return;
+        }
+        if workspace.state == CleanupState::BranchRemoved {
+            self.push_success(format!("run #{run_id} is already cleaned up"));
+            return;
+        }
+        let delete_branch = workspace.state == CleanupState::Removed;
+        let text = cleanup_question(run_id, &workspace.branch, workspace.state, delete_branch);
+        if let Some(panel) = self.agent_panel.as_mut() {
+            panel.cleanup = Some(CleanupPrompt {
+                run_id,
+                delete_branch,
+                discard: false,
+                text,
+            });
+        }
+    }
+
+    /// Keys of the cleanup question: `y` confirms, `b` toggles the branch and
+    /// `n` or `Esc` keeps everything. Other keys are ignored while it is open.
+    fn handle_cleanup_key(&mut self, code: KeyCode) {
+        let Some(prompt) = self
+            .agent_panel
+            .as_ref()
+            .and_then(|panel| panel.cleanup.clone())
+        else {
+            return;
+        };
+        match code {
+            KeyCode::Char('y') | KeyCode::Enter => self.confirm_cleanup(prompt),
+            KeyCode::Char('b')
+                if !prompt.discard
+                    && self.cleanup_state_of(prompt.run_id) != CleanupState::Removed =>
+            {
+                let delete_branch = !prompt.delete_branch;
+                let state = self.cleanup_state_of(prompt.run_id);
+                let branch = self.branch_of(prompt.run_id);
+                let text = cleanup_question(prompt.run_id, &branch, state, delete_branch);
+                if let Some(panel) = self.agent_panel.as_mut()
+                    && let Some(open) = panel.cleanup.as_mut()
+                {
+                    open.delete_branch = delete_branch;
+                    open.text = text;
+                }
+            }
+            KeyCode::Char('n') | KeyCode::Esc => {
+                if let Some(panel) = self.agent_panel.as_mut() {
+                    panel.cleanup = None;
+                }
+            }
+            _ => {}
+        }
+    }
+
+    /// Runs the cleanup the user confirmed. A refusal for uncommitted work or
+    /// unmerged commits keeps the question open with the explicit discard step.
+    fn confirm_cleanup(&mut self, prompt: CleanupPrompt) {
+        let options = CleanupOptions {
+            delete_branch: prompt.delete_branch,
+            discard_changes: prompt.discard,
+            discard_commits: prompt.discard && prompt.delete_branch,
+        };
+        match runs::cleanup(self.repo.as_ref(), prompt.run_id, options) {
+            Ok(run) => {
+                if let Some(panel) = self.agent_panel.as_mut() {
+                    panel.cleanup = None;
+                }
+                let state = run.workspace.as_ref().map(|workspace| workspace.state);
+                let message = match state {
+                    Some(CleanupState::BranchRemoved) => {
+                        format!("Run #{} removed its worktree and branch", prompt.run_id)
+                    }
+                    _ => format!(
+                        "Run #{} removed its worktree; the branch keeps the commits",
+                        prompt.run_id
+                    ),
+                };
+                self.push_success(message);
+                if let Some(task_id) = self.agent_panel.as_ref().map(|panel| panel.task_id) {
+                    self.refresh_agent_panel(task_id);
+                }
+            }
+            Err(AppError::ConfirmationRequired { message, .. }) => {
+                let text = format!("{message} y discard and continue · n keep");
+                if let Some(panel) = self.agent_panel.as_mut()
+                    && let Some(open) = panel.cleanup.as_mut()
+                {
+                    open.discard = true;
+                    open.text = text;
+                }
+            }
+            Err(error) => {
+                if let Some(panel) = self.agent_panel.as_mut() {
+                    panel.cleanup = None;
+                }
+                self.push_error(error.user_message());
+            }
+        }
+    }
+
+    /// The workspace state of a run in the open panel.
+    fn cleanup_state_of(&self, run_id: i64) -> CleanupState {
+        self.agent_panel
+            .as_ref()
+            .and_then(|panel| panel.history.iter().find(|run| run.id == Some(run_id)))
+            .and_then(|run| run.workspace.as_ref())
+            .map_or(CleanupState::Retained, |workspace| workspace.state)
+    }
+
+    /// The branch of a run in the open panel, empty when it has none.
+    fn branch_of(&self, run_id: i64) -> String {
+        self.agent_panel
+            .as_ref()
+            .and_then(|panel| panel.history.iter().find(|run| run.id == Some(run_id)))
+            .and_then(|run| run.workspace.as_ref())
+            .map(|workspace| workspace.branch.clone())
+            .unwrap_or_default()
+    }
+
     /// Handles the picker and the global cancel shortcut. Returns `true` when
     /// the key was consumed and must not reach the screen.
     pub fn handle_agent_key(&mut self, code: KeyCode, modifiers: KeyModifiers) -> bool {
@@ -601,6 +761,15 @@ impl App {
         }
         if self.agent_panel.is_some() {
             let cancel_run = code == KeyCode::Char('x') && modifiers == KeyModifiers::CONTROL;
+            if !cancel_run
+                && self
+                    .agent_panel
+                    .as_ref()
+                    .is_some_and(|panel| panel.cleanup.is_some())
+            {
+                self.handle_cleanup_key(code);
+                return true;
+            }
             if !cancel_run {
                 if self
                     .agent_panel
@@ -630,6 +799,7 @@ impl App {
                     return true;
                 }
                 let mut open_transcript = false;
+                let mut open_cleanup = false;
                 if let Some(panel) = self.agent_panel.as_mut() {
                     match code {
                         KeyCode::Tab | KeyCode::Right => {
@@ -679,6 +849,9 @@ impl App {
                             panel.transcript = None;
                             open_transcript = true;
                         }
+                        KeyCode::Char('c') if panel.tab == AgentPanelTab::History => {
+                            open_cleanup = true;
+                        }
                         KeyCode::Up | KeyCode::Char('k') => {
                             panel.scroll = panel.scroll.saturating_add(1);
                         }
@@ -707,6 +880,9 @@ impl App {
                 }
                 if open_transcript {
                     self.load_selected_transcript();
+                }
+                if open_cleanup {
+                    self.open_cleanup_prompt();
                 }
                 return true;
             }
@@ -1005,6 +1181,22 @@ impl App {
     /// The live agent activity, keyed by session.
     pub fn agent_activity(&self) -> &BTreeMap<SessionId, AgentActivity> {
         &self.agents
+    }
+}
+
+/// The question shown for a cleanup: what goes, what stays, and the keys.
+fn cleanup_question(run_id: i64, branch: &str, state: CleanupState, delete_branch: bool) -> String {
+    if state == CleanupState::Removed {
+        return format!("Delete branch {branch} of run #{run_id}? y confirm · n cancel");
+    }
+    if delete_branch {
+        format!(
+            "Remove worktree and branch {branch} of run #{run_id}? y confirm · b keep branch · n cancel"
+        )
+    } else {
+        format!(
+            "Remove the worktree of run #{run_id}; branch {branch} is kept. y confirm · b also delete branch · n cancel"
+        )
     }
 }
 

@@ -35,10 +35,11 @@ See also: [MCP contract](MCP-1.0.md) · [Migration from 0.6.x](MIGRATION-1.0.md)
 |---|---|
 | `~/.config/pmp/config.toml` | everything below; `$XDG_CONFIG_HOME/pmp/config.toml` when `XDG_CONFIG_HOME` is set. `pmp config path` prints it. |
 | `~/.config/pmp/theme.toml` | legacy palette file, still honored below `config.toml`. |
-| `~/.local/share/pmp/` | data dir; `$XDG_DATA_HOME/pmp`. Holds `pmp.db`, `backups/`, `exports/`, `runs/`, `logs/`. |
+| `~/.local/share/pmp/` | data dir; `$XDG_DATA_HOME/pmp`. Holds `pmp.db`, `backups/`, `exports/`, `runs/`, `worktrees/`, `logs/`. |
 | `~/.local/share/pmp/pmp.db` | shared SQLite store (WAL). Never edit directly; use MCP/tools. |
 | `~/.local/share/pmp/backups/` | automatic pre-migration backups; snapshot default output is `exports/`. |
 | `~/.local/share/pmp/runs/` | per-session JSONL transcripts (`<run id>.jsonl`, versioned envelopes), restrictive permissions. |
+| `~/.local/share/pmp/worktrees/` | one Git worktree per agent run (`run-<run id>`), created from the project checkout's HEAD. Kept after the run for review; removed only by `pmp task cleanup` or the TUI. Never inside a project checkout. |
 | `~/.local/share/pmp/logs/` | `pmp.log` (+ `pmp.log.1`, rotates at 4 MiB). |
 
 Paths are resolved once at startup from XDG; components never re-read the
@@ -345,6 +346,24 @@ once (explicit **Ctrl+d**, a failed connection or leaving the TUI) with a single
 **closing a run never changes task status**; retrying `finish` is safe, so the
 note is never duplicated. `pmp task run` is single-turn and closes the session
 when its turn ends or on Ctrl+C.
+
+**Git requirement (C22).** Before every TUI or `pmp task run` launch, the
+project's `working_dir` must be inside a Git repository that has at least one
+commit and no uncommitted or untracked changes; otherwise the launch is refused
+with the fix. Each run then gets a branch `pmp/task-<task id>-run-<run id>` and a
+worktree `<data dir>/worktrees/run-<run id>` created from HEAD, and the agent
+runs with that worktree as its working directory. The project's `working_dir`
+is never changed. The worktree holds only what Git tracks: ignored files (for
+example `.env` or `node_modules`) are not copied. The run row stores `repository_path`, `workspace_path`,
+`workspace_branch`, `base_commit` and `cleanup_state` (`active` while running,
+`retained` after it ends, `removed` once its worktree is deleted,
+`branch_removed` once its branch is deleted too). Nothing is merged or deleted
+automatically: a failed or cancelled run keeps its work for review. Only a launch
+that failed before the agent did any work releases its empty worktree and branch.
+The explicit cleanup removes the worktree (uncommitted changes need
+`--discard-changes`), and the branch only when it has no commits outside the
+checkout or with `--discard-commits`. The review flow is described in
+[Git worktrees for agent runs](../README.md#git-worktrees-for-agent-runs).
 
 The transcript at `<data dir>/runs/<run id>.jsonl` is versioned JSONL. Each
 line is `{ v: 2, run_id, turn, ts, actor: pmp|user|agent|system, type:
