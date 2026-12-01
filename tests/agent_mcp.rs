@@ -243,7 +243,12 @@ async fn an_acp_agent_uses_the_injected_scoped_pmp_mcp_server() {
     })
     .await
     .expect("the agent finishes the turn");
-    app.finish_agent_run(&finished);
+    app.finish_agent_turn(&finished);
+    let closed = sessions
+        .close(&session)
+        .await
+        .expect("the session is closed after its single turn");
+    app.agent_session_closed(&closed);
 
     assert_eq!(finished.session, session);
     assert_eq!(finished.task_id, task_id);

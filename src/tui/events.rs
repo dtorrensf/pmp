@@ -49,9 +49,13 @@ pub enum TuiEvent {
     /// Streamed progress from one agent session. Boxed because it is much
     /// larger than the other variants and it travels through a channel.
     Agent(Box<AgentEvent>),
+    /// One prompt turn of an agent session started. Sent for the first turn
+    /// and for every follow-up, so the panel can go back to `running` after
+    /// the agent finished a previous one.
+    AgentTurnStarted(Box<AgentTurnStarted>),
     /// The prompt turn of one agent session ended, successfully or not. The
-    /// loop records the closing note and shuts the session down with it.
-    AgentFinished(Box<AgentFinished>),
+    /// session stays alive unless `session_closed` says the connection is gone.
+    AgentFinished(Box<AgentTurnFinished>),
     /// An agent asks permission for an operation. The loop answers from the
     /// allowlist or asks the user; the agent waits until it does.
     Permission(Box<PermissionAsk>),
@@ -138,17 +142,47 @@ impl PartialEq for PermissionReply {
     }
 }
 
-/// The end of one agent turn, delivered once by the session bridge.
+/// The start of one prompt turn of a multi-turn session.
 #[derive(Debug, Clone, PartialEq, Eq)]
-pub struct AgentFinished {
+pub struct AgentTurnStarted {
     pub session: SessionId,
     pub agent: String,
     pub task_id: i64,
-    /// History row started when the prompt was sent.
+    /// 1-based turn of the session.
+    pub turn: u32,
+}
+
+/// The end of one agent turn, delivered once by the session bridge.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct AgentTurnFinished {
+    pub session: SessionId,
+    pub agent: String,
+    pub task_id: i64,
+    /// History row started when the session sent its first prompt.
     pub run_id: i64,
+    /// 1-based turn of the session that just ended.
+    pub turn: u32,
     pub outcome: AgentRunOutcome,
-    /// Agent message text streamed during the turn, capped by the bridge.
+    /// Agent message text streamed during this turn, capped by the bridge.
     pub transcript: String,
+    /// The connection ended and the session cannot accept follow-ups.
+    pub session_closed: bool,
+    /// Follow-ups still queued after this turn.
+    pub queued: usize,
+}
+
+/// Compatibility alias for the single-turn name used before C18.
+pub type AgentFinished = AgentTurnFinished;
+
+/// The final state of a closed session, ready for the TUI and the CLI.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct AgentSessionClosed {
+    pub session: SessionId,
+    pub task_id: i64,
+    pub status: crate::domain::agent_run::AgentRunStatus,
+    pub summary: String,
+    /// Turns the session ran before closing.
+    pub turns: u32,
 }
 
 /// Where the loop gets its events from. Tests implement it with a script so

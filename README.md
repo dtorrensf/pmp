@@ -124,10 +124,20 @@ While the turn runs, the TUI re-reads the shared store on agent activity, so
 notes and status changes appear without a second writer; PMP only adds its own
 closing note when the run ends.
 
-While the agent works, **Ctrl+x** asks it to stop. When the turn ends, PMP
-appends a note with the agent's output and does not change the status again: the
-agent may have marked the task done through MCP after its own verification, and
-the final review stays with you. The agent profiles come from
+The session survives the end of a turn: when the agent answers, the panel goes
+to **waiting reply** and you can keep the conversation. Press **i** to write a
+follow-up; **Enter** sends it immediately when the session is idle or queues it
+while the agent is still working, and PMP sends the queue in order as each turn
+ends. **Ctrl+x** asks the agent to stop the current turn without closing the
+session, and **Ctrl+d** closes the session explicitly (PMP cancels the running
+turn, reaps the process and writes the closing note once). The status strip and
+the panel distinguish *starting*, *running*, *waiting permission*, *waiting
+reply*, *cancelling* and the closed session.
+
+PMP does not change the task status again: the agent may have marked the task
+done through MCP after its own verification, and the final review stays with
+you. The closing note is written **once, when the session closes**, and keeps
+only the agent's text, never your prompts. The agent profiles come from
 `[agents.<name>]`; with more than one configured, a picker asks which one to
 use. `pmp agents setup` creates a profile and `pmp agents test` verifies it;
 see [Configuring ACP agents](#configuring-acp-agents).
@@ -137,18 +147,24 @@ Press **a** on a task to open its agent panel. It has four tabs —**Output**,
 **Tab** (or **←/→**) cycles through them and **1–4** selects one directly.
 Output gets the full panel height, wraps long lines, follows the tail while new
 updates arrive and pauses when you scroll with **↑/↓** or **PageUp/PageDown**;
-**End** resumes following. The **History** tab lists every saved run: **↑/↓**
-selects one, **Enter** loads its complete JSONL transcript into Output and **l**
-returns to the live session. **Ctrl+x** cancels the live turn and **Esc** closes
-the panel without stopping it.
+**End** resumes following. The **History** tab lists every saved session:
+**↑/↓** selects one, **Enter** loads its complete JSONL transcript into Output
+and **l** returns to the live session. **Ctrl+x** cancels the live turn,
+**Ctrl+d** closes the live session and **Esc** closes the panel without stopping
+anything.
 
-Every turn is also recorded in the `agent_runs` table: profile, ACP session,
+Each session is also recorded in the `agent_runs` table: profile, ACP session,
 status (`running`, `finished`, `failed`, `cancelled`), start and end times, stop
-reason and a one-line summary. The detailed stream of `session/update`
-notifications is written as JSONL to `<data dir>/runs/<run id>.jsonl` (the
-directory is created with restrictive permissions), so SQLite stays small. The
-closing note is added to the task in the same transaction that closes the run,
-and the history is available through the MCP tool `list_agent_runs`.
+reason and a one-line summary. The conversation is written as versioned JSONL
+to `<data dir>/runs/<run id>.jsonl` (the directory is created with restrictive
+permissions), so SQLite stays small. Every line carries `v`, `run_id`, `turn`,
+`ts`, `actor` (`pmp`, `user`, `agent` or `system`), `type` and its `payload`:
+the initial prompt, your follow-ups, the agent's `session/update`
+notifications, turn boundaries and the session close all live in one file,
+with the profile's secret `env` values redacted. Transcripts written by older
+releases (bare `session/update` lines) are still read. The closing note is added
+to the task in the same transaction that closes the run, and the history is
+available through the MCP tool `list_agent_runs`.
 
 ### Running a task from the command line
 
@@ -163,9 +179,11 @@ pmp task run 42 --agent claude --allow-permissions
 The command validates the task, its dependencies and the project's working
 directory exactly like the TUI, launches the agent with the project-scoped
 `pmp` MCP server and the shared prompt, and records the turn in
-`agent_runs` with its JSONL transcript and closing note. Exit code `0` means the
-agent ended its turn; `1` means the session failed or was cancelled; `2` means
-bad usage, an unknown profile or a task that cannot be started.
+`agent_runs` with its JSONL transcript and closing note. A headless run is
+single-turn: the session closes when the turn ends (or on Ctrl+C), which is
+when the run is finished and the note is written. Exit code `0` means the agent
+ended its turn; `1` means the session failed or was cancelled; `2` means bad
+usage, an unknown profile or a task that cannot be started.
 
 A headless run has no one to answer permission dialogs, so it denies them by
 default. `--allow-permissions` answers every request with "allow once"; only use

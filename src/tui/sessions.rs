@@ -3,21 +3,27 @@
 //! The agent sessions the TUI is streaming.
 //!
 //! A session is created by the flow that sends a PMP task to an agent (C3).
-//! This registry owns the plumbing around it: a bridge task that forwards the
-//! client's events into the single TUI channel, and an orderly shutdown when
-//! the loop ends, so closing the interface never leaves an agent process
-//! running.
+//! Since C18 it survives the end of a turn: the process, the ACP session and
+//! its context stay available so the user can send follow-ups from the panel.
+//! Only one run of the task is persisted; it stays `running` until the session
+//! is explicitly closed, the connection fails or the interface exits, and its
+//! closing note is written once.
+//!
+//! This registry owns the plumbing around a session: the bridge task that
+//! forwards the client's events into the single TUI channel, the turn loop,
+//! the follow-up queue and the orderly shutdown that never leaves an agent
+//! process running.
 //!
 //! Progress is forwarded as [`TuiEvent::Agent`], tagged with the session and
 //! the profile, so the loop can route it without knowing which agent produced
 //! it. Updates are disposable under back-pressure: a slow consumer loses the
 //! oldest ones instead of stalling the agent.
 
-use std::collections::BTreeMap;
-use std::io::{BufWriter, Write};
+use std::collections::{BTreeMap, VecDeque};
 use std::path::{Path, PathBuf};
-use std::sync::Arc;
+use std::sync::{Arc, Mutex as StdMutex, MutexGuard, PoisonError};
 
+use serde_json::json;
 use tokio::sync::broadcast::error::RecvError;
 use tokio::sync::mpsc::UnboundedSender;
 use tokio::task::JoinHandle;
@@ -29,14 +35,26 @@ use crate::acp::{
 use crate::application::runs::{self, PreparedRun};
 use crate::config::AgentProfile;
 use crate::db::repository::Repository;
+use crate::domain::agent_run::{AgentRunStatus, RunOutcome};
 use crate::domain::error::AppError;
 use crate::tui::events::{
-    AgentEvent, AgentFinished, AgentRunOutcome, PermissionAsk, PermissionReply, TuiEvent,
+    AgentEvent, AgentSessionClosed, AgentTurnFinished, AgentTurnStarted, PermissionAsk,
+    PermissionReply, TuiEvent,
 };
+use crate::tui::transcript::{self, Actor, EntryType};
 
-/// Largest agent message text kept for the closing note, in bytes. A long turn
-/// keeps its last output instead of growing without bound.
+/// Largest agent message text kept for the closing note, in bytes. A long
+/// session keeps its last output instead of growing without bound.
 const MAX_TRANSCRIPT_BYTES: usize = 16 * 1024;
+
+/// What happened to a follow-up the user sent.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum FollowUp {
+    /// The agent is working; the text waits for the current turn to end.
+    Queued,
+    /// The text started a new turn immediately.
+    Sent,
+}
 
 /// One streaming session: the client, the profile it came from and the task
 /// that forwards its updates.
@@ -44,14 +62,69 @@ struct Session {
     agent: String,
     client: AcpClient,
     bridge: JoinHandle<()>,
+    /// `None` for a session registered without a persisted run, which tests
+    /// use to exercise the bridge in isolation.
+    ctx: Option<Arc<SessionContext>>,
+}
+
+/// Everything a turn task needs. Shared by every turn of the session.
+struct SessionContext {
+    agent: String,
+    session: SessionId,
+    task_id: i64,
+    run_id: i64,
+    sender: UnboundedSender<TuiEvent>,
+    repo: Arc<dyn Repository>,
+    client: AcpClient,
+    /// JSONL file of the session, when transcripts are enabled.
+    transcript_path: Option<PathBuf>,
+    /// Profile `env` values that must never reach the transcript.
+    secrets: Vec<String>,
+    state: StdMutex<TurnState>,
+}
+
+/// Mutable conversation state, guarded by a short-lived lock.
+#[derive(Default)]
+struct TurnState {
+    /// 1-based turn counter. Zero before the first prompt.
+    turn: u32,
+    /// Whether a prompt turn is in flight.
+    active: bool,
+    /// The session is closing: no new turn may start.
+    closing: bool,
+    /// The run row was already finished. Closing twice is harmless.
+    finished: bool,
+    /// Follow-ups written while the agent was working, oldest first.
+    queue: VecDeque<String>,
+    /// Agent message text of the whole session, capped.
+    agent_text: String,
+    /// The last turn's outcome, used to close the run.
+    last_outcome: Option<RunOutcome>,
+    /// `Ctrl+x` was pressed for the current or the last turn.
+    cancel_requested: bool,
+}
+
+impl TurnState {
+    fn push_agent_text(&mut self, text: &str) {
+        self.agent_text.push_str(text);
+        if self.agent_text.len() > MAX_TRANSCRIPT_BYTES {
+            let mut start = self.agent_text.len() - MAX_TRANSCRIPT_BYTES;
+            while !self.agent_text.is_char_boundary(start) {
+                start += 1;
+            }
+            let tail = self.agent_text.split_off(start);
+            self.agent_text = format!("…{tail}");
+        }
+    }
 }
 
 /// Every live agent session, keyed by session id.
 ///
 /// Dropping the registry without [`AgentSessions::cancel_all`] is the safety
 /// net, not the plan: each client kills its child when dropped, so nothing is
-/// orphaned even if the TUI is torn down abruptly. The loop always cancels
-/// first, which closes stdin and gives the agent a chance to exit on its own.
+/// orphaned even if the TUI is torn down abruptly. The loop always closes
+/// first, which writes the closing note, closes stdin and gives the agent a
+/// chance to exit on its own.
 pub struct AgentSessions {
     sender: UnboundedSender<TuiEvent>,
     sessions: BTreeMap<SessionId, Session>,
@@ -77,7 +150,7 @@ impl AgentSessions {
         }
     }
 
-    /// Writes each run's streamed updates to `<dir>/<run id>.jsonl`.
+    /// Writes each run's conversation to `<dir>/<run id>.jsonl`.
     pub fn with_runs_dir(mut self, dir: impl Into<PathBuf>) -> Self {
         self.runs_dir = Some(dir.into());
         self
@@ -107,9 +180,8 @@ impl AgentSessions {
         })
     }
 
-    /// Starts streaming `client`'s events as `session`.
-    ///
-    /// Registering the same session twice replaces the previous entry: its
+    /// Starts streaming `client`'s events as `session`, without a persisted
+    /// run. Registering the same session twice replaces the previous entry: its
     /// bridge stops and its client is dropped, which kills a leaked child.
     pub fn register(&mut self, agent: impl Into<String>, session: SessionId, client: AcpClient) {
         let agent = agent.into();
@@ -120,6 +192,7 @@ impl AgentSessions {
                 agent,
                 client,
                 bridge,
+                ctx: None,
             },
         );
     }
@@ -129,8 +202,9 @@ impl AgentSessions {
         self.sessions.contains_key(session)
     }
 
-    /// Stops streaming `session` and hands its client back, so the caller can
-    /// keep the connection for the rest of the turn (C3) or shut it down.
+    /// Stops streaming `session` and hands its client back, without finishing
+    /// anything. Kept for the bridge tests; production closes with
+    /// [`AgentSessions::close`].
     pub fn remove(&mut self, session: &SessionId) -> Option<AcpClient> {
         let session = self.sessions.remove(session)?;
         session.bridge.abort();
@@ -145,11 +219,11 @@ impl AgentSessions {
     }
 
     /// Launches `profile` in the prepared workspace, creates the session, marks
-    /// the task `in_progress` and starts the turn in the background.
+    /// the task `in_progress` and starts the first turn in the background.
     ///
-    /// The profile process and the session are cleaned up when any step after
-    /// the spawn fails, so a failed launch never leaves the task in progress
-    /// with nobody working on it.
+    /// The profile process and the session are cleaned up when any step fails,
+    /// so a failed launch never leaves the task in progress with nobody working
+    /// on it. A failure before the prompt is sent is still kept in history.
     pub async fn start_task(
         &mut self,
         agent: &str,
@@ -157,41 +231,24 @@ impl AgentSessions {
         prepared: &PreparedRun,
         repo: Arc<dyn Repository>,
     ) -> Result<SessionId, AppError> {
-        match self
-            .try_start_task(agent, profile, prepared, repo.clone())
+        let mcp_executable = self.mcp_executable().inspect_err(|error| {
+            record_failure(
+                repo.as_ref(),
+                prepared.task_id,
+                agent,
+                &error.user_message(),
+            );
+        })?;
+        let client = AcpClient::launch_in(profile, &prepared.working_dir)
             .await
-        {
-            Ok(session) => Ok(session),
-            Err(error) => {
-                // A missing binary or a failed handshake is still an attempt
-                // worth keeping in history; the task stays untouched because
-                // no prompt was sent.
-                if let Err(record_error) = runs::record_launch_failure(
+            .inspect_err(|error| {
+                record_failure(
                     repo.as_ref(),
                     prepared.task_id,
                     agent,
                     &error.user_message(),
-                ) {
-                    tracing::warn!(
-                        %record_error,
-                        task_id = prepared.task_id,
-                        "cannot record the failed agent launch"
-                    );
-                }
-                Err(error)
-            }
-        }
-    }
-
-    async fn try_start_task(
-        &mut self,
-        agent: &str,
-        profile: &AgentProfile,
-        prepared: &PreparedRun,
-        repo: Arc<dyn Repository>,
-    ) -> Result<SessionId, AppError> {
-        let mcp_executable = self.mcp_executable()?;
-        let client = AcpClient::launch_in(profile, &prepared.working_dir).await?;
+                );
+            })?;
         let mcp_server = pmp_mcp_server(
             &mcp_executable,
             prepared.project_id,
@@ -201,30 +258,117 @@ impl AgentSessions {
             Ok(session) => session,
             Err(error) => {
                 client.shutdown().await;
+                record_failure(
+                    repo.as_ref(),
+                    prepared.task_id,
+                    agent,
+                    &error.user_message(),
+                );
                 return Err(error);
             }
         };
-        let prompt = prepared.prompt.clone();
-        if let Err(error) = self.start_prompt(
-            client.clone(),
-            session.clone(),
-            agent,
-            prepared.task_id,
-            prompt,
-            repo,
-        ) {
-            client.shutdown().await;
+        match self
+            .open_run(client, session.clone(), agent, prepared, repo, profile)
+            .await
+        {
+            Ok(()) => Ok(session),
+            Err(error) => {
+                // `open_run` already shut the client down when it could.
+                Err(error)
+            }
+        }
+    }
+
+    /// Persists the run for an already-open session and starts its first turn.
+    async fn open_run(
+        &mut self,
+        client: AcpClient,
+        session: SessionId,
+        agent: &str,
+        prepared: &PreparedRun,
+        repo: Arc<dyn Repository>,
+        profile: &AgentProfile,
+    ) -> Result<(), AppError> {
+        let run = runs::begin(repo.as_ref(), prepared.task_id, agent, session.as_str())?;
+        let Some(run_id) = run.id else {
+            client_shutdown_on_error(&client);
+            return Err(AppError::Internal);
+        };
+        let secrets: Vec<String> = profile.env.values().cloned().collect();
+        let transcript_path = self
+            .runs_dir
+            .as_deref()
+            .map(|dir| dir.join(format!("{run_id}.jsonl")));
+        if let Some(path) = &transcript_path {
+            match transcript::Writer::open(path, run_id, secrets.clone()) {
+                Ok(mut writer) => {
+                    writer.append(
+                        0,
+                        Actor::System,
+                        EntryType::SessionOpen,
+                        json!({ "agent": agent, "session": session.as_str() }),
+                    );
+                    if let Err(error) =
+                        runs::attach_transcript(repo.as_ref(), run_id, &path.to_string_lossy())
+                    {
+                        tracing::warn!(
+                            %error,
+                            path = %path.display(),
+                            "cannot link the agent run transcript"
+                        );
+                    }
+                }
+                Err(error) => {
+                    tracing::warn!(
+                        %error,
+                        path = %path.display(),
+                        "cannot create the agent run transcript"
+                    );
+                }
+            }
+        }
+        if let Err(error) = runs::mark_started(repo.as_ref(), prepared.task_id) {
+            let outcome = RunOutcome::failed(error.user_message());
+            let summary = runs::closing_summary(agent, &outcome, false);
+            let note = runs::closing_note(agent, &outcome, "", false);
+            let _ = runs::finish(
+                repo.as_ref(),
+                run_id,
+                AgentRunStatus::Failed,
+                None,
+                &summary,
+                &note,
+            );
+            let _ = client.cancel(&session).await;
+            let _ = client.shutdown().await;
             return Err(error);
         }
-        Ok(session)
+        let ctx = Arc::new(SessionContext {
+            agent: agent.to_string(),
+            session: session.clone(),
+            task_id: prepared.task_id,
+            run_id,
+            sender: self.sender.clone(),
+            repo: repo.clone(),
+            client: client.clone(),
+            transcript_path,
+            secrets,
+            state: StdMutex::new(TurnState::default()),
+        });
+        client.on_permission_request(permission_handler(
+            self.sender.clone(),
+            agent.to_string(),
+            prepared.task_id,
+            prepared.project_id,
+        ));
+        self.install(ctx.clone(), client);
+        start_turn(ctx, prepared.prompt.clone(), Actor::Pmp);
+        Ok(())
     }
 
     /// Starts the prompt turn on an already-open client and registers the
-    /// session, so production and the simulated agent share one path.
-    ///
-    /// Marks the task `in_progress` before sending the prompt, forwards the
-    /// streamed updates through the normal bridge and reports the end of the
-    /// turn as [`TuiEvent::AgentFinished`] with the agent's accumulated text.
+    /// session, so tests and the simulated agent share one path. It persists
+    /// the run exactly like [`AgentSessions::start_task`].
     pub fn start_prompt(
         &mut self,
         client: AcpClient,
@@ -234,80 +378,121 @@ impl AgentSessions {
         prompt: String,
         repo: Arc<dyn Repository>,
     ) -> Result<(), AppError> {
-        let task = runs::mark_started(repo.as_ref(), task_id)?;
+        let task = repo.get_task(task_id)?;
         let run = runs::begin(repo.as_ref(), task_id, agent, session.as_str())?;
         let run_id = run.id.ok_or(AppError::Internal)?;
-        let mut transcript_file = self
+        let secrets = Vec::new();
+        let transcript_path = self
             .runs_dir
             .as_deref()
-            .and_then(|dir| open_transcript(repo.as_ref(), run_id, dir));
+            .map(|dir| dir.join(format!("{run_id}.jsonl")));
+        if let Some(path) = &transcript_path {
+            match transcript::Writer::open(path, run_id, secrets.clone()) {
+                Ok(mut writer) => writer.append(
+                    0,
+                    Actor::System,
+                    EntryType::SessionOpen,
+                    json!({ "agent": agent, "session": session.as_str() }),
+                ),
+                Err(error) => {
+                    tracing::warn!(%error, path = %path.display(), "cannot create the transcript")
+                }
+            }
+            let _ = runs::attach_transcript(repo.as_ref(), run_id, &path.to_string_lossy());
+        }
+        runs::mark_started(repo.as_ref(), task_id)?;
         client.on_permission_request(permission_handler(
             self.sender.clone(),
             agent.to_string(),
             task_id,
             task.project_id,
         ));
-        self.register(agent, session.clone(), client.clone());
-        let sender = self.sender.clone();
-        let agent = agent.to_string();
-        let finished_session = session.clone();
-        let mut events = client.subscribe();
-        tokio::spawn(async move {
-            let turn = client.prompt(&session, prompt);
-            tokio::pin!(turn);
-            let mut transcript = String::new();
-            let result = loop {
-                tokio::select! {
-                    result = &mut turn => break result,
-                    event = events.recv() => match event {
-                        Ok(AcpEvent::Update(update)) => {
-                            if let Some(file) = transcript_file.as_mut() {
-                                file.write(&update);
-                            }
-                            push_agent_text(&mut transcript, &update);
-                        }
-                        Ok(_) | Err(RecvError::Lagged(_)) => {}
-                        // The connection ended; the prompt future already owns
-                        // the matching error and resolves right away.
-                        Err(RecvError::Closed) => break turn.as_mut().await,
-                    },
-                }
-            };
-            // The response is read after every update, but the broadcast
-            // subscriber may still have messages queued: drain them so the
-            // closing note includes the agent's complete last message.
-            while let Ok(event) = events.try_recv() {
-                if let AcpEvent::Update(update) = event {
-                    if let Some(file) = transcript_file.as_mut() {
-                        file.write(&update);
-                    }
-                    push_agent_text(&mut transcript, &update);
-                }
-            }
-            let outcome = match result {
-                Ok(stop_reason) => AgentRunOutcome::finished(stop_reason.as_str()),
-                Err(error) => AgentRunOutcome::failed(error.user_message()),
-            };
-            let _ = sender.send(TuiEvent::AgentFinished(Box::new(AgentFinished {
-                session: finished_session,
-                agent,
-                task_id,
-                run_id,
-                outcome,
-                transcript,
-            })));
+        let ctx = Arc::new(SessionContext {
+            agent: agent.to_string(),
+            session: session.clone(),
+            task_id,
+            run_id,
+            sender: self.sender.clone(),
+            repo,
+            client: client.clone(),
+            transcript_path,
+            secrets,
+            state: StdMutex::new(TurnState::default()),
         });
+        self.install(ctx.clone(), client);
+        start_turn(ctx, prompt, Actor::Pmp);
         Ok(())
     }
 
-    /// Asks one session to stop its turn. A session that already ended is not
-    /// an error: the loop may have seen `Ctrl+x` a moment after the agent
-    /// finished.
-    pub async fn cancel(&self, session: &SessionId) -> Result<(), AppError> {
-        match self.sessions.get(session) {
-            Some(handle) => handle.client.cancel(session).await,
-            None => Ok(()),
+    fn install(&mut self, ctx: Arc<SessionContext>, client: AcpClient) {
+        let agent = ctx.agent.clone();
+        let session = ctx.session.clone();
+        let bridge = bridge(&agent, &session, client.clone(), &self.sender);
+        self.sessions.insert(
+            session,
+            Session {
+                agent,
+                client,
+                bridge,
+                ctx: Some(ctx),
+            },
+        );
+    }
+
+    /// Sends a follow-up to a live session: started now when the agent is
+    /// idle, queued until the current turn ends otherwise.
+    pub fn send_follow_up(
+        &self,
+        session: &SessionId,
+        text: impl Into<String>,
+    ) -> Result<FollowUp, AppError> {
+        let Some(handle) = self.sessions.get(session) else {
+            return Err(AppError::Validation(
+                "the agent session is no longer open".to_string(),
+            ));
+        };
+        let Some(ctx) = &handle.ctx else {
+            return Err(AppError::Validation(
+                "the agent session is no longer open".to_string(),
+            ));
+        };
+        let text = text.into().trim().to_string();
+        if text.is_empty() {
+            return Err(AppError::Validation(
+                "a follow-up cannot be empty".to_string(),
+            ));
         }
+        let active = {
+            let mut state = lock(&ctx.state);
+            if state.closing || state.finished {
+                return Err(AppError::Validation(
+                    "the agent session is closed".to_string(),
+                ));
+            }
+            if state.active {
+                state.queue.push_back(text.clone());
+                return Ok(FollowUp::Queued);
+            }
+            state.active = true;
+            state.turn += 1;
+            state.turn
+        };
+        // `active` is the new turn number here; `start_turn` expects to own the
+        // counter, so hand it the already-reserved turn.
+        start_reserved_turn(ctx.clone(), text, Actor::User, active);
+        Ok(FollowUp::Sent)
+    }
+
+    /// Asks one session to stop its current turn. The session stays alive: the
+    /// user can still send a follow-up afterwards.
+    pub async fn cancel(&self, session: &SessionId) -> Result<(), AppError> {
+        let Some(handle) = self.sessions.get(session) else {
+            return Ok(());
+        };
+        if let Some(ctx) = &handle.ctx {
+            lock(&ctx.state).cancel_requested = true;
+        }
+        handle.client.cancel(session).await
     }
 
     pub fn is_empty(&self) -> bool {
@@ -318,21 +503,112 @@ impl AgentSessions {
         self.sessions.len()
     }
 
-    /// Cancels every turn and shuts each agent down.
+    /// Closes one session: stops its turn, shuts the process down and finishes
+    /// its single run row with a closing note built from the agent's text.
     ///
-    /// Called once when the TUI exits, whatever the reason. Cancelling is best
-    /// effort — the agent may already be gone — but shutting the client down
-    /// is not: it closes stdin, waits briefly and then kills the process.
-    pub async fn cancel_all(&mut self) {
-        let sessions = std::mem::take(&mut self.sessions);
-        for (session, handle) in sessions {
-            handle.bridge.abort();
-            if let Err(error) = handle.client.cancel(&session).await {
-                tracing::debug!(%error, session = %session, "cannot cancel the agent turn");
-            }
+    /// It is safe to call more than once for the same session: the second call
+    /// finds nothing and returns `None`. `runs::finish` is idempotent too, so a
+    /// race with a failing turn never duplicates the note.
+    pub async fn close(&mut self, session: &SessionId) -> Option<AgentSessionClosed> {
+        let handle = self.sessions.remove(session)?;
+        handle.bridge.abort();
+        let Some(ctx) = handle.ctx else {
+            let _ = handle.client.cancel(session).await;
             handle.client.shutdown().await;
+            return None;
+        };
+        let (status, stop_reason, summary, note, turns, was_active) = {
+            let mut state = lock(&ctx.state);
+            state.closing = true;
+            state.queue.clear();
+            let was_active = state.active;
+            let cancel = state.cancel_requested || was_active;
+            let outcome = close_outcome(state.last_outcome.as_ref());
+            let (status, stop_reason) = runs::closing_status(&outcome, cancel);
+            let stop_reason = if status == AgentRunStatus::Cancelled {
+                Some("cancelled".to_string())
+            } else {
+                stop_reason
+            };
+            let mut summary = runs::closing_summary(&ctx.agent, &outcome, cancel);
+            let turns = state.turn;
+            if turns > 1 {
+                summary = format!("{summary} Turns: {turns}.");
+            }
+            let note = runs::closing_note(&ctx.agent, &outcome, &state.agent_text, cancel);
+            state.finished = true;
+            (status, stop_reason, summary, note, turns, was_active)
+        };
+        if was_active || turns > 0 {
+            let _ = handle.client.cancel(&ctx.session).await;
+        }
+        handle.client.shutdown().await;
+        if let Some(path) = &ctx.transcript_path
+            && let Ok(mut writer) = transcript::Writer::open(path, ctx.run_id, ctx.secrets.clone())
+        {
+            writer.append(
+                turns.max(1),
+                Actor::System,
+                EntryType::SessionClose,
+                json!({
+                    "status": status.as_str(),
+                    "stop_reason": stop_reason,
+                    "summary": summary,
+                    "turns": turns,
+                }),
+            );
+        }
+        if let Err(error) = runs::finish(
+            ctx.repo.as_ref(),
+            ctx.run_id,
+            status,
+            stop_reason.as_deref(),
+            &summary,
+            &note,
+        ) {
+            tracing::warn!(%error, run = ctx.run_id, "cannot finish the agent run");
+        }
+        Some(AgentSessionClosed {
+            session: ctx.session.clone(),
+            task_id: ctx.task_id,
+            status,
+            summary,
+            turns,
+        })
+    }
+
+    /// Closes every session, writing each closing note once and shutting each
+    /// agent down. Called once when the TUI or the CLI exits, whatever the
+    /// reason.
+    pub async fn cancel_all(&mut self) {
+        let sessions: Vec<SessionId> = self.sessions.keys().cloned().collect();
+        for session in sessions {
+            let _ = self.close(&session).await;
         }
     }
+}
+
+/// The outcome a closing session reports. A session closed while its turn was
+/// running counts as cancelled, even if the agent never answered.
+fn close_outcome(outcome: Option<&RunOutcome>) -> RunOutcome {
+    match outcome {
+        Some(RunOutcome::Failed(message)) => RunOutcome::failed(message.clone()),
+        Some(RunOutcome::Finished(reason)) => RunOutcome::finished(reason.clone()),
+        None => RunOutcome::finished("cancelled"),
+    }
+}
+
+/// Records a launch that never reached the prompt, without touching the task.
+fn record_failure(repo: &dyn Repository, task_id: i64, agent: &str, message: &str) {
+    if let Err(error) = runs::record_launch_failure(repo, task_id, agent, message) {
+        tracing::warn!(%error, task_id, "cannot record the failed agent launch");
+    }
+}
+
+fn client_shutdown_on_error(client: &AcpClient) {
+    tracing::warn!("closing an agent connection after a failed setup");
+    let client = client.clone();
+    tokio::spawn(async move { client.shutdown().await });
 }
 
 /// Negociates the protocol and creates a session in `cwd`, injecting the MCP
@@ -350,6 +626,172 @@ async fn open_session(
             mcp_servers,
         })
         .await
+}
+
+/// Starts a turn, reserving the next turn number.
+fn start_turn(ctx: Arc<SessionContext>, prompt: String, actor: Actor) {
+    let turn = {
+        let mut state = lock(&ctx.state);
+        if state.closing || state.finished {
+            return;
+        }
+        // A concurrent follow-up already started a turn: the queued prompt
+        // waits for it instead of running a second prompt in parallel.
+        if state.active {
+            state.queue.push_front(prompt);
+            return;
+        }
+        state.turn += 1;
+        state.active = true;
+        state.cancel_requested = false;
+        state.turn
+    };
+    start_reserved_turn(ctx, prompt, actor, turn);
+}
+
+/// Starts a turn whose number the caller already reserved.
+fn start_reserved_turn(ctx: Arc<SessionContext>, prompt: String, actor: Actor, turn: u32) {
+    {
+        let mut state = lock(&ctx.state);
+        if state.closing || state.finished {
+            return;
+        }
+        state.active = true;
+        state.cancel_requested = false;
+    }
+    write_entry(
+        &ctx,
+        turn,
+        actor,
+        if actor == Actor::Pmp {
+            EntryType::Prompt
+        } else {
+            EntryType::FollowUp
+        },
+        json!({ "text": prompt }),
+    );
+    let _ = ctx
+        .sender
+        .send(TuiEvent::AgentTurnStarted(Box::new(AgentTurnStarted {
+            session: ctx.session.clone(),
+            agent: ctx.agent.clone(),
+            task_id: ctx.task_id,
+            turn,
+        })));
+    tokio::spawn(run_turn(ctx, prompt, turn));
+}
+
+/// Runs one prompt turn, forwarding updates and reporting its end.
+async fn run_turn(ctx: Arc<SessionContext>, prompt: String, turn: u32) {
+    let mut writer = ctx
+        .transcript_path
+        .as_ref()
+        .and_then(|path| transcript::Writer::open(path, ctx.run_id, ctx.secrets.clone()).ok());
+    let mut events = ctx.client.subscribe();
+    let mut transcript = String::new();
+    let turn_future = ctx.client.prompt(&ctx.session, prompt);
+    tokio::pin!(turn_future);
+    let result = loop {
+        tokio::select! {
+            result = &mut turn_future => break result,
+            event = events.recv() => match event {
+                Ok(AcpEvent::Update(update)) => {
+                    if let Some(file) = writer.as_mut() {
+                        file.append_update(turn, &update);
+                    }
+                    push_agent_text(&mut transcript, &update);
+                    record_agent_text(&ctx, &update);
+                }
+                Ok(_) | Err(RecvError::Lagged(_)) => {}
+                // The connection ended; the prompt future already owns the
+                // matching error and resolves right away.
+                Err(RecvError::Closed) => break turn_future.as_mut().await,
+            },
+        }
+    };
+    // The response is read after every update, but the broadcast subscriber
+    // may still have messages queued: drain them so the closing note includes
+    // the agent's complete last message.
+    while let Ok(event) = events.try_recv() {
+        if let AcpEvent::Update(update) = event {
+            if let Some(file) = writer.as_mut() {
+                file.append_update(turn, &update);
+            }
+            push_agent_text(&mut transcript, &update);
+            record_agent_text(&ctx, &update);
+        }
+    }
+    let outcome = match result {
+        Ok(stop_reason) => RunOutcome::finished(stop_reason.as_str()),
+        Err(error) => RunOutcome::failed(error.user_message()),
+    };
+    let session_closed = matches!(outcome, RunOutcome::Failed(_)) || ctx.client.is_closed();
+    if let Some(file) = writer.as_mut() {
+        let (kind, stop_reason, message) = match &outcome {
+            RunOutcome::Finished(reason) => ("finished", Some(reason.as_str()), None),
+            RunOutcome::Failed(message) => ("failed", None, Some(message.as_str())),
+        };
+        file.append(
+            turn,
+            Actor::System,
+            EntryType::TurnEnd,
+            json!({ "outcome": kind, "stop_reason": stop_reason, "message": message }),
+        );
+    }
+
+    let (already_closing, queued) = {
+        let mut state = lock(&ctx.state);
+        let already_closing = state.closing;
+        state.active = false;
+        state.last_outcome = Some(outcome.clone());
+        if session_closed {
+            state.closing = true;
+        }
+        (already_closing, state.queue.len())
+    };
+    if already_closing {
+        return;
+    }
+    let _ = ctx
+        .sender
+        .send(TuiEvent::AgentFinished(Box::new(AgentTurnFinished {
+            session: ctx.session.clone(),
+            agent: ctx.agent.clone(),
+            task_id: ctx.task_id,
+            run_id: ctx.run_id,
+            turn,
+            outcome,
+            transcript,
+            session_closed,
+            queued,
+        })));
+    if !session_closed {
+        let next = {
+            let mut state = lock(&ctx.state);
+            if state.closing || state.finished {
+                None
+            } else {
+                state.queue.pop_front()
+            }
+        };
+        if let Some(next) = next {
+            start_turn(ctx.clone(), next, Actor::User);
+        }
+    }
+}
+
+fn write_entry(
+    ctx: &SessionContext,
+    turn: u32,
+    actor: Actor,
+    entry_type: EntryType,
+    payload: serde_json::Value,
+) {
+    if let Some(path) = &ctx.transcript_path
+        && let Ok(mut writer) = transcript::Writer::open(path, ctx.run_id, ctx.secrets.clone())
+    {
+        writer.append(turn, actor, entry_type, payload);
+    }
 }
 
 /// Routes an agent's permission request to the loop and waits for the answer.
@@ -384,64 +826,16 @@ fn permission_handler(
     })
 }
 
-/// Creates the JSONL transcript for `run_id` and links it in the store.
-///
-/// A failure here never aborts the turn: the agent is already about to run and
-/// the note still preserves its output, so the transcript is best effort. The
-/// file is opened before the row is updated so the stored path always exists.
-fn open_transcript(repo: &dyn Repository, run_id: i64, dir: &Path) -> Option<Transcript> {
-    let path = dir.join(format!("{run_id}.jsonl"));
-    let writer = match Transcript::create(&path) {
-        Ok(writer) => writer,
-        Err(error) => {
-            tracing::warn!(%error, path = %path.display(), "cannot create the agent run transcript");
-            return None;
-        }
+/// Keeps the session-wide agent text current while the turn runs, so closing
+/// in the middle of one still writes the partial output to the note.
+fn record_agent_text(ctx: &SessionContext, notification: &SessionUpdateNotification) {
+    let SessionUpdate::AgentMessageChunk { content, .. } = &notification.update else {
+        return;
     };
-    if let Err(error) = runs::attach_transcript(repo, run_id, &path.to_string_lossy()) {
-        tracing::warn!(%error, path = %path.display(), "cannot link the agent run transcript");
-        let _ = std::fs::remove_file(&path);
-        return None;
-    }
-    Some(writer)
-}
-
-/// The JSONL file that receives one `session/update` per line.
-struct Transcript {
-    file: BufWriter<std::fs::File>,
-}
-
-impl Transcript {
-    fn create(path: &Path) -> std::io::Result<Self> {
-        if let Some(parent) = path.parent() {
-            std::fs::create_dir_all(parent)?;
-            #[cfg(unix)]
-            {
-                use std::os::unix::fs::PermissionsExt;
-                let _ = std::fs::set_permissions(parent, std::fs::Permissions::from_mode(0o700));
-            }
-        }
-        let mut options = std::fs::OpenOptions::new();
-        options.create(true).truncate(true).write(true);
-        #[cfg(unix)]
-        {
-            use std::os::unix::fs::OpenOptionsExt;
-            options.mode(0o600);
-        }
-        Ok(Self {
-            file: BufWriter::new(options.open(path)?),
-        })
-    }
-
-    /// Writes one update and flushes it, so a crash keeps everything the agent
-    /// already streamed. Serialization cannot fail for the modelled updates;
-    /// if it ever does, the turn continues without that line.
-    fn write(&mut self, update: &SessionUpdateNotification) {
-        if serde_json::to_writer(&mut self.file, update).is_ok() {
-            let _ = self.file.write_all(b"\n");
-            let _ = self.file.flush();
-        }
-    }
+    let Some(text) = content.as_text() else {
+        return;
+    };
+    lock(&ctx.state).push_agent_text(text);
 }
 
 /// Appends one agent message chunk to the turn transcript, keeping the most
@@ -514,6 +908,12 @@ fn bridge(
     })
 }
 
+/// Locks the turn state, recovering from a poisoned lock: the guarded data
+/// stays consistent even if a holder panicked.
+fn lock<T>(mutex: &StdMutex<T>) -> MutexGuard<'_, T> {
+    mutex.lock().unwrap_or_else(PoisonError::into_inner)
+}
+
 #[cfg(test)]
 mod tests {
     use std::time::Duration;
@@ -522,7 +922,7 @@ mod tests {
 
     use crate::acp::sim::{self, SimOptions};
     use crate::db::repository::{
-        ProjectRepository, RepositoryPolicy, RunRepository, TaskRepository,
+        NoteRepository, ProjectRepository, RepositoryPolicy, RunRepository, TaskRepository,
     };
     use crate::db::stub::StubRepository;
     use crate::domain::agent_run::AgentRunStatus;
@@ -559,6 +959,30 @@ mod tests {
         (client, session, workspace, agent)
     }
 
+    async fn next_event(events: &mut TuiEvents) -> TuiEvent {
+        tokio::time::timeout(Duration::from_secs(5), events.next_event())
+            .await
+            .expect("an event arrives")
+            .expect("the channel is open")
+    }
+
+    fn turn_of(event: &TuiEvent) -> Option<u32> {
+        match event {
+            TuiEvent::AgentTurnStarted(started) => Some(started.turn),
+            _ => None,
+        }
+    }
+
+    async fn next_finished(events: &mut TuiEvents) -> AgentTurnFinished {
+        loop {
+            match next_event(events).await {
+                TuiEvent::AgentFinished(finished) => return *finished,
+                TuiEvent::Agent(_) | TuiEvent::Tick | TuiEvent::AgentTurnStarted(_) => {}
+                other => panic!("unexpected TUI event: {other:?}"),
+            }
+        }
+    }
+
     #[tokio::test]
     async fn agent_progress_reaches_the_tui_channel() {
         let (client, session, _workspace, _agent) = session_with(one_update()).await;
@@ -573,10 +997,7 @@ mod tests {
             let session = session.clone();
             async move { client.prompt(&session, "go").await }
         });
-        let event = tokio::time::timeout(Duration::from_secs(5), events.next_event())
-            .await
-            .expect("an event arrives")
-            .expect("the channel is open");
+        let event = next_event(&mut events).await;
         match event {
             TuiEvent::Agent(event) => {
                 assert_eq!(event.session, session);
@@ -612,21 +1033,15 @@ mod tests {
         });
         // The agent streams one update before waiting for the cancel, so the
         // turn is really in flight when the TUI closes.
-        let _ = tokio::time::timeout(Duration::from_secs(5), events.next_event())
-            .await
-            .expect("the turn started")
-            .expect("the channel is open");
+        let _ = next_event(&mut events).await;
 
         sessions.cancel_all().await;
 
         assert!(sessions.is_empty());
         assert!(!sessions.contains(&session));
         assert!(client.is_closed(), "the connection is closed");
-        // Waiting for the agent task also proves the cancel was written first:
-        // the pipe delivers `session/cancel` before the end of the stream.
         assert!(agent.finished().await, "the agent process ended");
         assert!(agent.was_cancelled(), "the agent was asked to stop");
-        // The turn ends however the pipe reports it; the TUI no longer cares.
         let _ = turn.await;
     }
 
@@ -658,10 +1073,7 @@ mod tests {
         let mut sessions = AgentSessions::new(events.sender());
         sessions.register("claude", session.clone(), client.clone());
 
-        let event = tokio::time::timeout(Duration::from_secs(5), events.next_event())
-            .await
-            .expect("the closure arrives")
-            .expect("the channel is open");
+        let event = next_event(&mut events).await;
         match event {
             TuiEvent::Agent(event) => {
                 assert_eq!(event.session, session);
@@ -673,13 +1085,14 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn cancelling_an_empty_registry_is_harmless() {
+    async fn closing_an_empty_registry_is_harmless() {
         let events = TuiEvents::detached(None, deadline());
         let mut sessions = AgentSessions::new(events.sender());
         sessions.cancel_all().await;
         assert!(sessions.is_empty());
         assert_eq!(sessions.len(), 0);
         assert!(sessions.remove(&SessionId::new("nope")).is_none());
+        assert!(sessions.close(&SessionId::new("nope")).await.is_none());
     }
 
     fn workspace_task() -> (Arc<StubRepository>, i64, tempfile::TempDir) {
@@ -705,22 +1118,8 @@ mod tests {
         (repo, task_id, workspace)
     }
 
-    async fn next_until_finished(events: &mut TuiEvents) -> crate::tui::events::AgentFinished {
-        loop {
-            let event = tokio::time::timeout(Duration::from_secs(5), events.next_event())
-                .await
-                .expect("an event arrives")
-                .expect("the channel is open");
-            match event {
-                TuiEvent::AgentFinished(finished) => return *finished,
-                TuiEvent::Agent(_) | TuiEvent::Tick => {}
-                other => panic!("unexpected TUI event: {other:?}"),
-            }
-        }
-    }
-
     #[tokio::test]
-    async fn start_prompt_marks_in_progress_and_reports_the_accumulated_turn() {
+    async fn start_prompt_marks_in_progress_and_records_a_versioned_transcript() {
         let (repo, task_id, workspace) = workspace_task();
         let (client, mut agent) = sim::spawn(SimOptions {
             updates: vec![
@@ -753,16 +1152,20 @@ mod tests {
             )
             .expect("the turn starts");
 
-        let finished = next_until_finished(&mut events).await;
+        let started = next_event(&mut events).await;
+        assert_eq!(turn_of(&started), Some(1), "{started:?}");
+        let finished = next_finished(&mut events).await;
         assert_eq!(finished.session, session);
         assert_eq!(finished.task_id, task_id);
+        assert_eq!(finished.turn, 1);
         assert_eq!(finished.transcript, "Implemented and tested.");
+        assert!(!finished.session_closed);
+        assert_eq!(finished.queued, 0);
 
         let history = repo.list_agent_runs(task_id).unwrap();
         assert_eq!(history.len(), 1);
         assert_eq!(history[0].id, Some(finished.run_id));
         assert_eq!(history[0].status, AgentRunStatus::Running);
-        assert_eq!(history[0].session_id, session.as_str());
         let transcript_path = history[0]
             .transcript_path
             .as_deref()
@@ -772,24 +1175,244 @@ mod tests {
             runs_dir.path().join(format!("{}.jsonl", finished.run_id))
         );
         let transcript = std::fs::read_to_string(transcript_path).unwrap();
-        let lines: Vec<&str> = transcript.lines().collect();
-        assert_eq!(lines.len(), 2, "{transcript}");
-        assert!(lines[0].contains("agent_message_chunk"), "{transcript}");
-        assert!(lines[0].contains("Implemented"), "{transcript}");
-        assert!(lines[1].contains("and tested."), "{transcript}");
-        assert_eq!(
-            finished.outcome,
-            crate::tui::events::AgentRunOutcome::finished("end_turn")
-        );
+        for expected in [
+            "\"type\":\"session_open\"",
+            "\"type\":\"prompt\"",
+            "\"actor\":\"agent\"",
+            "\"type\":\"turn_end\"",
+        ] {
+            assert!(
+                transcript.contains(expected),
+                "missing {expected}: {transcript}"
+            );
+        }
         assert_eq!(
             repo.get_task(task_id).unwrap().status,
             crate::domain::task::Status::InProgress
         );
         let prompt = agent.prompt_params().expect("session/prompt was sent");
         assert_eq!(prompt["prompt"][0]["text"], "implement it");
-        assert_eq!(prompt["sessionId"], "sess-sim");
 
-        sessions.cancel_all().await;
+        let closed = sessions.close(&session).await.expect("the run closes");
+        assert_eq!(closed.turns, 1);
+        assert_eq!(closed.status, AgentRunStatus::Finished);
+        assert_eq!(
+            repo.list_agent_runs(task_id).unwrap()[0].status,
+            AgentRunStatus::Finished
+        );
+        let notes = repo.list_task_notes(task_id).unwrap();
+        assert_eq!(notes.len(), 1, "{notes:?}");
+        assert!(notes[0].content.contains("Implemented and tested."));
+        assert!(
+            !notes[0].content.contains("implement it"),
+            "the prompt is not agent text"
+        );
+        assert!(agent.finished().await);
+    }
+
+    #[tokio::test]
+    async fn follow_ups_keep_the_session_and_run_a_new_turn() {
+        let (repo, task_id, workspace) = workspace_task();
+        let (client, mut agent) = sim::spawn(SimOptions {
+            updates: vec![json!({
+                "sessionUpdate": "agent_message_chunk",
+                "content": { "type": "text", "text": "first" },
+            })],
+            ..SimOptions::default()
+        })
+        .await;
+        client.initialize().await.unwrap();
+        let session = client.new_session(workspace.path()).await.unwrap();
+        let runs_dir = tempfile::tempdir().unwrap();
+        let mut events = TuiEvents::detached(None, deadline());
+        let mut sessions = AgentSessions::new(events.sender()).with_runs_dir(runs_dir.path());
+        sessions
+            .start_prompt(
+                client.clone(),
+                session.clone(),
+                "claude",
+                task_id,
+                "implement it".to_string(),
+                repo.clone(),
+            )
+            .unwrap();
+        let _ = next_event(&mut events).await; // turn started
+        let first = next_finished(&mut events).await;
+        assert_eq!(first.turn, 1);
+
+        assert_eq!(
+            sessions
+                .send_follow_up(&session, "also run the tests")
+                .unwrap(),
+            FollowUp::Sent
+        );
+        let started = next_event(&mut events).await;
+        assert_eq!(turn_of(&started), Some(2), "{started:?}");
+        let second = next_finished(&mut events).await;
+        assert_eq!(second.turn, 2);
+        assert_eq!(second.run_id, first.run_id);
+        assert_eq!(
+            agent.prompt_params().unwrap()["prompt"][0]["text"],
+            "also run the tests"
+        );
+
+        let transcript = std::fs::read_to_string(
+            repo.list_agent_runs(task_id).unwrap()[0]
+                .transcript_path
+                .clone()
+                .unwrap(),
+        )
+        .unwrap();
+        assert!(
+            transcript.contains("\"type\":\"follow_up\""),
+            "{transcript}"
+        );
+        assert!(transcript.contains("\"turn\":2"), "{transcript}");
+
+        // One run row for the whole session, finished once at close.
+        let history = repo.list_agent_runs(task_id).unwrap();
+        assert_eq!(history.len(), 1);
+        assert_eq!(history[0].status, AgentRunStatus::Running);
+        let closed = sessions.close(&session).await.unwrap();
+        assert!(closed.summary.contains("Turns: 2"), "{}", closed.summary);
+        let notes = repo.list_task_notes(task_id).unwrap();
+        assert_eq!(notes.len(), 1);
+        assert!(notes[0].content.contains("first"), "{notes:?}");
+        assert!(
+            !notes[0].content.contains("also run the tests"),
+            "the closing note keeps only the agent's text: {notes:?}"
+        );
+        assert!(agent.finished().await);
+    }
+
+    #[tokio::test]
+    async fn a_follow_up_written_while_the_agent_works_is_queued_and_sent_after() {
+        let (repo, task_id, workspace) = workspace_task();
+        let (client, mut agent) = sim::spawn(SimOptions {
+            updates: vec![json!({
+                "sessionUpdate": "agent_message_chunk",
+                "content": { "type": "text", "text": "working" },
+            })],
+            ..SimOptions::default()
+        })
+        .await;
+        client.initialize().await.unwrap();
+        let session = client.new_session(workspace.path()).await.unwrap();
+        let mut events = TuiEvents::detached(None, deadline());
+        let mut sessions = AgentSessions::new(events.sender());
+        sessions
+            .start_prompt(
+                client.clone(),
+                session.clone(),
+                "claude",
+                task_id,
+                "implement it".to_string(),
+                repo.clone(),
+            )
+            .unwrap();
+
+        assert_eq!(
+            sessions.send_follow_up(&session, "and test it").unwrap(),
+            FollowUp::Queued
+        );
+        // The first turn ends, the queued one starts on its own.
+        let first = next_finished(&mut events).await;
+        assert_eq!(first.queued, 1);
+        let started = next_event(&mut events).await;
+        assert_eq!(turn_of(&started), Some(2), "{started:?}");
+        let second = next_finished(&mut events).await;
+        assert_eq!(second.turn, 2);
+        assert_eq!(
+            agent.prompt_params().unwrap()["prompt"][0]["text"],
+            "and test it"
+        );
+        sessions.close(&session).await.unwrap();
+        assert!(agent.finished().await);
+    }
+
+    #[tokio::test]
+    async fn closing_before_the_first_turn_ends_cancels_and_keeps_the_partial_output() {
+        let (repo, task_id, workspace) = workspace_task();
+        let (client, mut agent) = sim::spawn(SimOptions {
+            updates: vec![json!({
+                "sessionUpdate": "agent_message_chunk",
+                "content": { "type": "text", "text": "working" },
+            })],
+            wait_for_cancel: true,
+            ..SimOptions::default()
+        })
+        .await;
+        client.initialize().await.unwrap();
+        let session = client.new_session(workspace.path()).await.unwrap();
+        let mut events = TuiEvents::detached(None, deadline());
+        let mut sessions = AgentSessions::new(events.sender());
+        sessions
+            .start_prompt(
+                client.clone(),
+                session.clone(),
+                "claude",
+                task_id,
+                "implement it".to_string(),
+                repo.clone(),
+            )
+            .unwrap();
+        // Wait for the first update: the turn is really in flight.
+        loop {
+            if let TuiEvent::Agent(event) = next_event(&mut events).await {
+                assert!(matches!(event.event, crate::acp::AcpEvent::Update(_)));
+                break;
+            }
+        }
+
+        let closed = sessions.close(&session).await.expect("the session closes");
+        assert_eq!(closed.status, AgentRunStatus::Cancelled);
+        assert!(closed.summary.contains("cancelled"));
+        assert!(agent.finished().await, "agent task ended");
+        assert!(agent.was_cancelled());
+        let run = repo.list_agent_runs(task_id).unwrap().remove(0);
+        assert_eq!(run.status, AgentRunStatus::Cancelled);
+        let notes = repo.list_task_notes(task_id).unwrap();
+        assert_eq!(notes.len(), 1);
+        assert!(notes[0].content.contains("working"), "{notes:?}");
+        assert_eq!(repo.get_task(task_id).unwrap().status, Status::InProgress);
+    }
+
+    #[tokio::test]
+    async fn a_failed_connection_closes_the_session_and_finishes_the_run_once() {
+        let (repo, task_id, workspace) = workspace_task();
+        let (client, mut agent) = sim::spawn(SimOptions {
+            die_on_prompt: true,
+            ..SimOptions::default()
+        })
+        .await;
+        client.initialize().await.unwrap();
+        let session = client.new_session(workspace.path()).await.unwrap();
+        let mut events = TuiEvents::detached(None, deadline());
+        let mut sessions = AgentSessions::new(events.sender());
+        sessions
+            .start_prompt(
+                client.clone(),
+                session.clone(),
+                "claude",
+                task_id,
+                "implement it".to_string(),
+                repo.clone(),
+            )
+            .unwrap();
+
+        let finished = next_finished(&mut events).await;
+        assert!(finished.session_closed);
+        assert!(matches!(
+            finished.outcome,
+            crate::tui::events::AgentRunOutcome::Failed(_)
+        ));
+        let closed = sessions.close(&session).await.expect("the session closes");
+        assert_eq!(closed.status, AgentRunStatus::Failed);
+        assert_eq!(sessions.len(), 0);
+        assert!(sessions.close(&session).await.is_none());
+        // The note is written once even if finish is retried.
+        let notes = repo.list_task_notes(task_id).unwrap();
+        assert_eq!(notes.len(), 1, "{notes:?}");
         assert!(agent.finished().await);
     }
 
@@ -822,59 +1445,5 @@ mod tests {
         );
         assert!(sessions.is_empty());
         drop(workspace);
-    }
-
-    #[tokio::test]
-    async fn cancel_stops_a_waiting_turn_and_reports_the_partial_output() {
-        let (repo, task_id, workspace) = workspace_task();
-        let (client, mut agent) = sim::spawn(SimOptions {
-            updates: vec![json!({
-                "sessionUpdate": "agent_message_chunk",
-                "content": { "type": "text", "text": "working" },
-            })],
-            wait_for_cancel: true,
-            ..SimOptions::default()
-        })
-        .await;
-        client.initialize().await.unwrap();
-        let session = client.new_session(workspace.path()).await.unwrap();
-        let mut events = TuiEvents::detached(None, deadline());
-        let mut sessions = AgentSessions::new(events.sender());
-
-        sessions
-            .start_prompt(
-                client.clone(),
-                session.clone(),
-                "claude",
-                task_id,
-                "implement it".to_string(),
-                repo.clone(),
-            )
-            .expect("the turn starts");
-
-        // Wait for the agent's first update: it proves `session/prompt` was
-        // read, so the cancel below cannot overtake it on the pipe.
-        loop {
-            let event = tokio::time::timeout(Duration::from_secs(5), events.next_event())
-                .await
-                .expect("the turn starts")
-                .expect("the channel is open");
-            if matches!(event, TuiEvent::Agent(_)) {
-                break;
-            }
-        }
-
-        sessions.cancel(&session).await.expect("the cancel is sent");
-        let finished = next_until_finished(&mut events).await;
-
-        assert!(matches!(
-            finished.outcome,
-            crate::tui::events::AgentRunOutcome::Finished(reason) if reason == "cancelled"
-        ));
-        assert_eq!(finished.transcript, "working");
-        assert!(agent.was_cancelled());
-
-        sessions.cancel_all().await;
-        assert!(agent.finished().await);
     }
 }

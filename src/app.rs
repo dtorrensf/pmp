@@ -74,6 +74,10 @@ pub struct App {
     pending_agent_request: Option<AgentRequest>,
     /// Session the loop must ask to stop.
     pending_cancel: Option<SessionId>,
+    /// Follow-up the loop must send to the live session.
+    pending_follow_up: Option<(SessionId, String)>,
+    /// Session the loop must close explicitly.
+    pending_session_close: Option<SessionId>,
     /// Permission requests waiting for the user, oldest first. The front one is
     /// the open dialog.
     permission_queue: VecDeque<PermissionAsk>,
@@ -124,6 +128,8 @@ impl App {
             agent_panel: None,
             pending_agent_request: None,
             pending_cancel: None,
+            pending_follow_up: None,
+            pending_session_close: None,
             permission_queue: VecDeque::new(),
             permission_selected: 0,
             allowlist: Allowlist::default(),

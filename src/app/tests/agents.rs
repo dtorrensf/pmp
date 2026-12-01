@@ -162,8 +162,32 @@ fn finished(task_id: i64, session: &SessionId, run_id: i64, text: &str) -> Agent
         agent: "claude".to_string(),
         task_id,
         run_id,
+        turn: 1,
         outcome: AgentRunOutcome::finished("end_turn"),
         transcript: text.to_string(),
+        session_closed: false,
+        queued: 0,
+    }
+}
+
+fn turn(
+    task_id: i64,
+    session: &SessionId,
+    run_id: i64,
+    turn: u32,
+    outcome: AgentRunOutcome,
+    session_closed: bool,
+) -> AgentFinished {
+    AgentFinished {
+        session: session.clone(),
+        agent: "claude".to_string(),
+        task_id,
+        run_id,
+        turn,
+        outcome,
+        transcript: String::new(),
+        session_closed,
+        queued: 0,
     }
 }
 
@@ -210,7 +234,7 @@ fn launching_a_run_opens_the_panel_and_follows_live_output() {
     app.record_agent_event(chunk(session.as_str(), "first line\n"));
     assert_eq!(
         app.agent_panel_view().unwrap().active.unwrap().output,
-        "first line\n"
+        "[agent] first line\n"
     );
 
     // Manual scrolling pauses the tail; new output does not drag it back.
@@ -285,7 +309,7 @@ fn the_panel_loads_saved_transcripts_and_opens_the_selected_run() {
     let view = app.agent_panel_view().unwrap();
     assert!(!view.show_live);
     assert_eq!(view.history.len(), 2);
-    assert_eq!(view.transcript, Some("Second run output."));
+    assert_eq!(view.transcript, Some("[agent] Second run output."));
 
     assert!(app.handle_agent_key(KeyCode::Char('4'), KeyModifiers::NONE));
     assert!(app.handle_agent_key(KeyCode::Down, KeyModifiers::NONE));
@@ -297,7 +321,7 @@ fn the_panel_loads_saved_transcripts_and_opens_the_selected_run() {
         view.tab,
         crate::screens::components::agent::AgentPanelTab::Output
     );
-    assert_eq!(view.transcript, Some("First run output."));
+    assert_eq!(view.transcript, Some("[agent] First run output."));
     assert_eq!(view.selected_run, 1);
 }
 
@@ -424,7 +448,7 @@ fn cancelling_while_starting_waits_for_the_session() {
 }
 
 #[test]
-fn finishing_a_run_writes_a_note_and_keeps_the_task_in_progress() {
+fn a_finished_turn_keeps_the_session_open_and_defers_the_note() {
     let (repo, mut app, task_id, _workspace) = ready_app(&[("claude", "unused")]);
     app.dispatch(Action::ImplementTask { task_id });
     let session = SessionId::new("sess-1");
@@ -434,84 +458,69 @@ fn finishing_a_run_writes_a_note_and_keeps_the_task_in_progress() {
 
     let run = crate::application::runs::begin(repo.as_ref(), task_id, "claude", session.as_str())
         .unwrap();
-    app.finish_agent_run(&finished(
+    app.finish_agent_turn(&finished(
         task_id,
         &session,
         run.id.unwrap(),
         "Implemented and tested.",
     ));
 
-    assert!(app.agent_run().is_none());
+    let active = app.agent_run().expect("the session stays open");
+    assert_eq!(active.state, AgentRunState::WaitingReply);
+    assert_eq!(active.turn, 1);
     assert_eq!(repo.get_task(task_id).unwrap().status, Status::InProgress);
-    let notes = repo.list_task_notes(task_id).unwrap();
-    assert_eq!(notes.len(), 1);
-    assert!(notes[0].content.contains("end_turn"));
-    assert!(notes[0].content.contains("Implemented and tested."));
+    assert!(
+        repo.list_task_notes(task_id).unwrap().is_empty(),
+        "the note is written when the session closes, not per turn"
+    );
     let runs = repo.list_agent_runs(task_id).unwrap();
     assert_eq!(runs.len(), 1);
-    assert_eq!(runs[0].status, AgentRunStatus::Finished);
-    assert_eq!(runs[0].stop_reason.as_deref(), Some("end_turn"));
-    assert!(runs[0].summary.as_deref().unwrap().contains("end_turn"));
-    assert_eq!(runs[0].agent_profile, "claude");
+    assert_eq!(
+        runs[0].status,
+        AgentRunStatus::Running,
+        "the registry finishes the row on close"
+    );
+}
+
+#[test]
+fn a_failed_turn_closes_the_session_and_clears_the_run() {
+    let (_repo, mut app, task_id, _workspace) = ready_app(&[("claude", "unused")]);
+    app.dispatch(Action::ImplementTask { task_id });
+    let session = SessionId::new("sess-1");
+    app.agent_session_started(session.clone());
+
+    app.finish_agent_turn(&turn(
+        task_id,
+        &session,
+        7,
+        1,
+        AgentRunOutcome::failed("the agent exited"),
+        true,
+    ));
+
+    assert!(app.agent_run().is_none());
     assert!(app.agent_activity().is_empty());
 }
 
 #[test]
-fn a_failed_turn_closes_the_run_as_failed() {
-    let (repo, mut app, task_id, _workspace) = ready_app(&[("claude", "unused")]);
+fn a_cancelled_turn_keeps_the_session_alive_for_a_follow_up() {
+    let (_repo, mut app, task_id, _workspace) = ready_app(&[("claude", "unused")]);
     app.dispatch(Action::ImplementTask { task_id });
     let session = SessionId::new("sess-1");
     app.agent_session_started(session.clone());
-    repo.update_task_status(task_id, Status::InProgress)
-        .unwrap();
-    let run = crate::application::runs::begin(repo.as_ref(), task_id, "claude", session.as_str())
-        .unwrap();
-
-    app.finish_agent_run(&AgentFinished {
-        session: session.clone(),
-        agent: "claude".to_string(),
-        task_id,
-        run_id: run.id.unwrap(),
-        outcome: AgentRunOutcome::failed("the agent exited"),
-        transcript: "partial output".to_string(),
-    });
-
-    let runs = repo.list_agent_runs(task_id).unwrap();
-    assert_eq!(runs.len(), 1);
-    assert_eq!(runs[0].status, AgentRunStatus::Failed);
-    assert!(runs[0].stop_reason.is_none());
-    let notes = repo.list_task_notes(task_id).unwrap();
-    assert!(notes[0].content.contains("the agent exited"));
-    assert!(notes[0].content.contains("partial output"));
-}
-
-#[test]
-fn a_cancelled_turn_closes_the_run_as_cancelled() {
-    let (repo, mut app, task_id, _workspace) = ready_app(&[("claude", "unused")]);
-    app.dispatch(Action::ImplementTask { task_id });
-    let session = SessionId::new("sess-1");
-    app.agent_session_started(session.clone());
-    repo.update_task_status(task_id, Status::InProgress)
-        .unwrap();
-    let run = crate::application::runs::begin(repo.as_ref(), task_id, "claude", session.as_str())
-        .unwrap();
     assert!(app.handle_agent_key(KeyCode::Char('x'), KeyModifiers::CONTROL));
 
-    app.finish_agent_run(&finished(
+    app.finish_agent_turn(&turn(
         task_id,
         &session,
-        run.id.unwrap(),
-        "stopped early",
+        7,
+        1,
+        AgentRunOutcome::finished("cancelled"),
+        false,
     ));
 
-    let runs = repo.list_agent_runs(task_id).unwrap();
-    assert_eq!(runs[0].status, AgentRunStatus::Cancelled);
-    assert!(runs[0].summary.as_deref().unwrap().contains("cancelled"));
-    assert!(
-        repo.list_task_notes(task_id).unwrap()[0]
-            .content
-            .contains("cancelled")
-    );
+    let active = app.agent_run().expect("the session stays open");
+    assert_eq!(active.state, AgentRunState::WaitingReply);
 }
 
 #[test]
@@ -520,7 +529,7 @@ fn a_late_finish_for_another_session_is_ignored() {
     app.dispatch(Action::ImplementTask { task_id });
     app.agent_session_started(SessionId::new("sess-1"));
 
-    app.finish_agent_run(&finished(
+    app.finish_agent_turn(&finished(
         task_id,
         &SessionId::new("sess-old"),
         0,
@@ -647,7 +656,7 @@ fn the_agent_panel_tracks_plan_tools_output_and_scroll() {
 }
 
 #[test]
-fn finishing_a_run_refreshes_an_open_panel() {
+fn closing_a_session_refreshes_an_open_panel() {
     let (repo, mut app, task_id, _workspace) = ready_app(&[("claude", "unused")]);
     app.dispatch(Action::ImplementTask { task_id });
     let session = SessionId::new("sess-1");
@@ -657,18 +666,28 @@ fn finishing_a_run_refreshes_an_open_panel() {
     let run = repo
         .begin_agent_run(task_id, "claude", session.as_str())
         .unwrap();
-
-    app.finish_agent_run(&finished(
-        task_id,
-        &session,
+    repo.finish_agent_run(
         run.id.unwrap(),
-        "Implemented.",
-    ));
+        AgentRunStatus::Finished,
+        Some("end_turn"),
+        "done",
+        "done",
+    )
+    .unwrap();
+
+    app.agent_session_closed(&crate::tui::events::AgentSessionClosed {
+        session: session.clone(),
+        task_id,
+        status: AgentRunStatus::Finished,
+        summary: "Agent run finished with claude (end_turn).".to_string(),
+        turns: 1,
+    });
 
     let view = app.agent_panel_view().expect("the panel stays open");
     assert_eq!(view.history.len(), 1);
     assert_eq!(view.history[0].status, AgentRunStatus::Finished);
     assert!(view.active.is_none(), "the session closed");
+    assert!(view.follow_up.is_none());
 }
 
 /// A permission request from `session` for `task_id`, and the receiver that
@@ -832,4 +851,110 @@ fn ctrl_x_cancels_the_run_and_the_agent_gets_no_answer() {
         answer.try_recv(),
         Err(tokio::sync::oneshot::error::TryRecvError::Closed)
     ));
+}
+
+#[test]
+fn the_follow_up_box_edits_and_queues_while_the_agent_works() {
+    let (_repo, mut app, task_id, _workspace) = ready_app(&[("claude", "unused")]);
+    app.dispatch(Action::ImplementTask { task_id });
+    let session = SessionId::new("sess-1");
+    app.agent_session_started(session.clone());
+
+    assert!(app.handle_agent_key(KeyCode::Char('i'), KeyModifiers::NONE));
+    assert!(app.agent_panel_view().unwrap().follow_up.unwrap().focused);
+    for character in "add tests".chars() {
+        assert!(app.handle_agent_key(KeyCode::Char(character), KeyModifiers::NONE));
+    }
+    assert_eq!(
+        app.agent_panel_view().unwrap().follow_up.unwrap().text,
+        "add tests"
+    );
+    assert!(app.handle_agent_key(KeyCode::Left, KeyModifiers::NONE));
+    assert!(app.handle_agent_key(KeyCode::Backspace, KeyModifiers::NONE));
+    assert_eq!(
+        app.agent_panel_view().unwrap().follow_up.unwrap().text,
+        "add tess"
+    );
+
+    assert!(app.handle_agent_key(KeyCode::Enter, KeyModifiers::NONE));
+
+    assert_eq!(
+        app.take_follow_up(),
+        Some((session.clone(), "add tess".to_string()))
+    );
+    assert!(app.take_follow_up().is_none());
+    let run = app.agent_run().unwrap();
+    assert_eq!(run.queued, 1);
+    assert_eq!(run.state, AgentRunState::Running);
+    let output = app.agent_panel_view().unwrap().active.unwrap().output;
+    assert!(output.contains("[user] add tess"), "{output}");
+
+    // The queued follow-up starts a new turn: the queue drains.
+    app.agent_turn_started(&crate::tui::events::AgentTurnStarted {
+        session: session.clone(),
+        agent: "claude".to_string(),
+        task_id,
+        turn: 2,
+    });
+    assert_eq!(app.agent_run().unwrap().turn, 2);
+    assert_eq!(app.agent_run().unwrap().queued, 0);
+}
+
+#[test]
+fn a_follow_up_sent_after_a_turn_starts_the_next_one_immediately() {
+    let (_repo, mut app, task_id, _workspace) = ready_app(&[("claude", "unused")]);
+    app.dispatch(Action::ImplementTask { task_id });
+    let session = SessionId::new("sess-1");
+    app.agent_session_started(session.clone());
+    app.finish_agent_turn(&finished(task_id, &session, 7, "first turn"));
+    assert_eq!(app.agent_run().unwrap().state, AgentRunState::WaitingReply);
+
+    assert!(app.handle_agent_key(KeyCode::Char('i'), KeyModifiers::NONE));
+    for character in "why?".chars() {
+        app.handle_agent_key(KeyCode::Char(character), KeyModifiers::NONE);
+    }
+    assert!(app.handle_agent_key(KeyCode::Enter, KeyModifiers::NONE));
+
+    assert_eq!(app.take_follow_up(), Some((session, "why?".to_string())));
+    let run = app.agent_run().unwrap();
+    assert_eq!(run.state, AgentRunState::Running);
+    assert_eq!(run.queued, 0, "an idle session sends immediately");
+}
+
+#[test]
+fn ctrl_d_asks_the_loop_to_close_the_session_and_esc_keeps_it() {
+    let (_repo, mut app, task_id, _workspace) = ready_app(&[("claude", "unused")]);
+    app.dispatch(Action::ImplementTask { task_id });
+    let session = SessionId::new("sess-1");
+    app.agent_session_started(session.clone());
+
+    assert!(app.handle_agent_key(KeyCode::Char('i'), KeyModifiers::NONE));
+    assert!(app.handle_agent_key(KeyCode::Esc, KeyModifiers::NONE));
+    assert!(!app.agent_panel_view().unwrap().follow_up.unwrap().focused);
+    assert!(app.is_agent_panel_open());
+
+    assert!(app.handle_agent_key(KeyCode::Char('d'), KeyModifiers::CONTROL));
+    assert_eq!(app.take_session_close(), Some(session));
+    assert!(app.take_session_close().is_none());
+
+    assert!(app.handle_agent_key(KeyCode::Esc, KeyModifiers::NONE));
+    assert!(!app.is_agent_panel_open());
+    assert!(
+        app.agent_run().is_some(),
+        "hiding the panel keeps the session"
+    );
+}
+
+#[test]
+fn a_follow_up_that_cannot_be_sent_clears_the_closed_run() {
+    let (_repo, mut app, task_id, _workspace) = ready_app(&[("claude", "unused")]);
+    app.dispatch(Action::ImplementTask { task_id });
+    app.agent_session_started(SessionId::new("sess-1"));
+    app.open_agent_panel(task_id);
+
+    app.agent_follow_up_failed("the agent session is closed");
+
+    assert!(app.agent_run().is_none());
+    assert!(app.agent_panel_view().unwrap().active.is_none());
+    assert_eq!(app.error(), Some("The agent session is closed"));
 }

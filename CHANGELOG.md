@@ -16,6 +16,11 @@
 
 ## [Unreleased]
 
+### Features
+
+* Keep ACP sessions open between turns: follow-ups from the agent panel (**i** + **Enter**) start a new turn or queue while the agent works, the panel distinguishes starting, running, waiting permission, waiting reply, cancelling and closed, **Ctrl+x** cancels only the current turn and **Ctrl+d** closes the session. One `agent_runs` row now covers the whole session and its closing note is written once.
+* Version the agent transcripts as JSONL v2: every line records the run id, turn, UTC timestamp, actor (`pmp`, `user`, `agent`, `system`), type and payload, with the profile's secret `env` values redacted. Older bare `session/update` transcripts remain readable, notes keep only the agent's text and the panel labels the participants.
+
 ### Documentation
 
 * Document the public **MCP 1.0 contract** (tools, resources, prompts, error codes) in `docs/MCP-1.0.md`.

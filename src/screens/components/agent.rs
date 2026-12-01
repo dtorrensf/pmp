@@ -25,8 +25,15 @@ pub enum AgentRunState {
     Starting,
     /// The prompt is running and updates are streaming.
     Running,
+    /// The agent asked for a permission and the dialog is waiting.
+    WaitingPermission,
+    /// The turn ended and the session waits for a follow-up.
+    WaitingReply,
     /// `Ctrl+x` asked the agent to stop; the turn is still winding down.
     Cancelling,
+    /// The session is closed; kept for the short window before the panel
+    /// reloads its history.
+    Finished,
 }
 
 impl AgentRunState {
@@ -34,8 +41,20 @@ impl AgentRunState {
         match self {
             Self::Starting => "starting",
             Self::Running => "running",
+            Self::WaitingPermission => "waiting permission",
+            Self::WaitingReply => "waiting reply",
             Self::Cancelling => "cancelling",
+            Self::Finished => "finished",
         }
+    }
+
+    /// Whether the agent is in the middle of something and a follow-up must
+    /// wait its turn.
+    pub fn is_busy(self) -> bool {
+        matches!(
+            self,
+            Self::Starting | Self::Running | Self::WaitingPermission | Self::Cancelling
+        )
     }
 }
 
@@ -122,9 +141,26 @@ pub struct ActiveSession<'a> {
     pub updates: usize,
     /// Whether the transport closed before the turn was reported as finished.
     pub closed: bool,
+    /// 1-based turn of the session.
+    pub turn: u32,
+    /// Follow-ups waiting for the current turn to end.
+    pub queued: usize,
     pub plan: &'a [PlanStep],
     pub tools: &'a [ToolCallView],
     pub output: &'a str,
+}
+
+/// The follow-up box under the live output.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct FollowUpView<'a> {
+    pub text: &'a str,
+    /// Cursor position, counted in characters.
+    pub cursor: usize,
+    pub focused: bool,
+    pub queued: usize,
+    pub turn: u32,
+    /// The session is idle: Enter starts a turn instead of queueing.
+    pub idle: bool,
 }
 
 /// Everything the session panel renders. The history is the persisted
@@ -144,6 +180,8 @@ pub struct AgentPanelView<'a> {
     pub tab: AgentPanelTab,
     /// Lines scrolled up from the newest output; `0` follows the tail.
     pub scroll: usize,
+    /// The follow-up box, present while the session is open.
+    pub follow_up: Option<FollowUpView<'a>>,
 }
 
 /// Height the strip reserves in the frame. Zero when no run is active.
@@ -156,12 +194,19 @@ pub fn render_status(frame: &mut Frame, area: Rect, status: &AgentStatus<'_>, ui
     }
     let (glyph, style) = match status.state {
         AgentRunState::Cancelling => (ui.glyphs().warning, ui.warning_style()),
-        AgentRunState::Starting | AgentRunState::Running => (ui.spinner_glyph(), ui.accent_style()),
+        AgentRunState::WaitingReply => (ui.glyphs().status_done, ui.success_style()),
+        AgentRunState::Finished => (ui.glyphs().success, ui.success_style()),
+        AgentRunState::Starting | AgentRunState::Running | AgentRunState::WaitingPermission => {
+            (ui.spinner_glyph(), ui.accent_style())
+        }
     };
     let hint = match status.state {
         AgentRunState::Starting => "a details · please wait".to_string(),
         AgentRunState::Running => "a details · Ctrl+x cancel".to_string(),
+        AgentRunState::WaitingPermission => "a details · permission asked".to_string(),
+        AgentRunState::WaitingReply => "a details · i reply".to_string(),
         AgentRunState::Cancelling => "a details · stopping…".to_string(),
+        AgentRunState::Finished => "a details · session closed".to_string(),
     };
     let first = Line::from(vec![
         Span::styled(format!("{glyph} "), style),
@@ -207,17 +252,19 @@ pub fn render_panel(frame: &mut Frame, area: Rect, panel: &AgentPanelView<'_>, u
         return;
     }
 
+    let input_height = u16::from(panel.follow_up.is_some()) * 3;
     let chunks = Layout::default()
         .direction(Direction::Vertical)
         .constraints([
             Constraint::Length(2),
             Constraint::Length(1),
             Constraint::Min(3),
+            Constraint::Length(input_height),
             Constraint::Length(1),
         ])
         .split(inner);
-    let (header_area, tabs_area, content_area, footer_area) =
-        (chunks[0], chunks[1], chunks[2], chunks[3]);
+    let (header_area, tabs_area, content_area, input_area, footer_area) =
+        (chunks[0], chunks[1], chunks[2], chunks[3], chunks[4]);
 
     render_panel_header(frame, header_area, panel, ui);
     render_tabs(frame, tabs_area, panel, ui);
@@ -226,6 +273,9 @@ pub fn render_panel(frame: &mut Frame, area: Rect, panel: &AgentPanelView<'_>, u
         AgentPanelTab::Plan => render_plan(frame, content_area, panel, ui),
         AgentPanelTab::Tools => render_tools(frame, content_area, panel, ui),
         AgentPanelTab::History => render_history(frame, content_area, panel, ui),
+    }
+    if let Some(follow_up) = &panel.follow_up {
+        render_follow_up(frame, input_area, follow_up, ui);
     }
     render_panel_footer(frame, footer_area, panel, ui);
 }
@@ -236,23 +286,32 @@ fn render_panel_header(frame: &mut Frame, area: Rect, panel: &AgentPanelView<'_>
             Some(active) => {
                 let (glyph, style) = match active.state {
                     AgentRunState::Cancelling => (ui.glyphs().warning, ui.warning_style()),
-                    AgentRunState::Starting | AgentRunState::Running => {
-                        (ui.spinner_glyph(), ui.accent_style())
+                    AgentRunState::WaitingReply | AgentRunState::Finished => {
+                        (ui.glyphs().status_done, ui.success_style())
                     }
+                    AgentRunState::Starting
+                    | AgentRunState::Running
+                    | AgentRunState::WaitingPermission => (ui.spinner_glyph(), ui.accent_style()),
                 };
                 let closed = if active.closed {
                     " · connection closed"
                 } else {
                     ""
                 };
+                let queued = if active.queued > 0 {
+                    format!(" · {} queued", active.queued)
+                } else {
+                    String::new()
+                };
                 vec![
                     Line::from(vec![
                         Span::styled(format!("{glyph} "), style),
                         Span::styled(
                             format!(
-                                "{} · {} · {} update{}{closed}",
+                                "{} · {} · turn {} · {} update{}{queued}{closed}",
                                 active.agent,
                                 active.state.label(),
+                                active.turn,
                                 active.updates,
                                 if active.updates == 1 { "" } else { "s" }
                             ),
@@ -330,20 +389,33 @@ fn render_tabs(frame: &mut Frame, area: Rect, panel: &AgentPanelView<'_>, ui: &U
 }
 
 fn render_panel_footer(frame: &mut Frame, area: Rect, panel: &AgentPanelView<'_>, ui: &UiContext) {
-    let mut hints = vec!["Tab switch", "1-4 tab", "Esc close"];
-    match panel.tab {
-        AgentPanelTab::Output => hints.push("↑↓ scroll"),
-        AgentPanelTab::History => hints.push("↑↓ select · Enter open"),
-        AgentPanelTab::Plan | AgentPanelTab::Tools => hints.push("↑↓ scroll"),
-    }
+    let focused = panel.follow_up.is_some_and(|input| input.focused);
+    let mut hints = if focused {
+        vec!["Enter send/queue", "Esc leave input"]
+    } else {
+        let mut hints = vec!["Tab switch", "1-4 tab", "Esc close"];
+        match panel.tab {
+            AgentPanelTab::Output => hints.push("↑↓ scroll"),
+            AgentPanelTab::History => hints.push("↑↓ select · Enter open"),
+            AgentPanelTab::Plan | AgentPanelTab::Tools => hints.push("↑↓ scroll"),
+        }
+        hints
+    };
     if panel.scroll > 0 {
         hints.push("End follow");
     }
     if panel.active.is_some() && !panel.show_live {
         hints.push("l live");
     }
+    if panel.follow_up.is_some() && !focused {
+        hints.push("i reply");
+    }
+    if panel.active.is_some() {
+        hints.push("Ctrl+d close");
+    }
     if let Some(active) = panel.active
         && active.state != AgentRunState::Cancelling
+        && active.state != AgentRunState::WaitingReply
     {
         hints.push("Ctrl+x cancel");
     }
@@ -353,6 +425,89 @@ fn render_panel_footer(frame: &mut Frame, area: Rect, panel: &AgentPanelView<'_>
             .alignment(Alignment::Center),
         area,
     );
+}
+
+/// Draws the follow-up box: the draft, the cursor while it has focus and the
+/// state of the queue. Sending is allowed while the agent works (it queues) or
+/// right after a turn ends (it starts a new one).
+fn render_follow_up(frame: &mut Frame, area: Rect, input: &FollowUpView<'_>, ui: &UiContext) {
+    if area.height == 0 {
+        return;
+    }
+    let (title, title_style) = if input.focused {
+        (" write a follow-up ", ui.accent_style())
+    } else {
+        (" follow-up (i) ", ui.muted_style())
+    };
+    let block = ratatui::widgets::Block::default()
+        .title(ratatui::text::Span::styled(title, title_style))
+        .borders(ratatui::widgets::Borders::TOP)
+        .border_style(if input.focused {
+            ui.border_focus_style()
+        } else {
+            ui.muted_style()
+        });
+    let text = if input.text.is_empty() {
+        if input.focused {
+            "".to_string()
+        } else {
+            "Press i to write a follow-up; Enter queues it while the agent works.".to_string()
+        }
+    } else {
+        input.text.to_string()
+    };
+    let prefix = "[user] ";
+    let line_style = if input.text.is_empty() && !input.focused {
+        ui.muted_style()
+    } else {
+        ui.text_style()
+    };
+    frame.render_widget(
+        Paragraph::new(Line::from(vec![Span::styled(
+            format!("{prefix}{text}"),
+            line_style,
+        )]))
+        .block(block)
+        .wrap(Wrap { trim: false }),
+        area,
+    );
+    if input.focused {
+        let before = format!("{prefix}{}", chars_before(input.text, input.cursor));
+        let x = area
+            .x
+            .saturating_add(unicode_width::UnicodeWidthStr::width(before.as_str()) as u16);
+        let y = area.y.saturating_add(1);
+        if x < area.right() {
+            frame.set_cursor_position((x, y));
+        }
+    }
+    let queued = if input.queued > 0 {
+        format!(" · {} queued", input.queued)
+    } else {
+        String::new()
+    };
+    let hint = if input.idle {
+        format!(
+            "Enter send (starts turn {}){queued} · Esc leave input",
+            input.turn + 1
+        )
+    } else {
+        format!("Enter queue while the agent works{queued} · Esc leave input")
+    };
+    let hint_area = Rect {
+        y: area.y.saturating_add(2),
+        height: 1,
+        ..area
+    };
+    frame.render_widget(Paragraph::new(hint).style(ui.muted_style()), hint_area);
+}
+
+fn chars_before(text: &str, cursor: usize) -> &str {
+    let end = text
+        .char_indices()
+        .nth(cursor)
+        .map_or(text.len(), |(index, _)| index);
+    &text[..end]
 }
 
 fn render_plan(frame: &mut Frame, area: Rect, panel: &AgentPanelView<'_>, ui: &UiContext) {
@@ -824,6 +979,8 @@ mod tests {
             state: AgentRunState::Running,
             updates: 12,
             closed: false,
+            turn: 1,
+            queued: 0,
             plan: &plan,
             tools: &tools,
             output,
@@ -835,6 +992,7 @@ mod tests {
             history: &history,
             selected_run: 0,
             transcript: None,
+            follow_up: None,
             show_live: true,
             tab: AgentPanelTab::Output,
             scroll: 0,
@@ -864,6 +1022,7 @@ mod tests {
             history: &history,
             selected_run: 0,
             transcript: Some("Implemented the panel.\nAll tests pass."),
+            follow_up: None,
             show_live: false,
             tab: AgentPanelTab::Output,
             scroll: 0,
@@ -893,6 +1052,7 @@ mod tests {
             history: &history,
             selected_run: 1,
             transcript: Some("partial output"),
+            follow_up: None,
             show_live: false,
             tab: AgentPanelTab::History,
             scroll: 0,
@@ -913,6 +1073,8 @@ mod tests {
             state: AgentRunState::Running,
             updates: 1,
             closed: false,
+            turn: 1,
+            queued: 0,
             plan: &[],
             tools: &[],
             output: &output,
@@ -924,6 +1086,7 @@ mod tests {
             history: &history,
             selected_run: 0,
             transcript: None,
+            follow_up: None,
             show_live: true,
             tab: AgentPanelTab::Output,
             scroll: 0,
@@ -943,6 +1106,8 @@ mod tests {
             state: AgentRunState::Running,
             updates: 1,
             closed: false,
+            turn: 1,
+            queued: 0,
             plan: &[],
             tools: &[],
             output: &output,
@@ -954,6 +1119,7 @@ mod tests {
             history: &history,
             selected_run: 0,
             transcript: None,
+            follow_up: None,
             show_live: true,
             tab: AgentPanelTab::Output,
             scroll: 0,
@@ -991,6 +1157,8 @@ mod tests {
             state: AgentRunState::Running,
             updates: 1,
             closed: false,
+            turn: 1,
+            queued: 0,
             plan: &plan,
             tools: &tools,
             output: &output,
@@ -1002,6 +1170,7 @@ mod tests {
             history: &history,
             selected_run: 0,
             transcript: None,
+            follow_up: None,
             show_live: true,
             tab: AgentPanelTab::Output,
             scroll: 3,
@@ -1043,5 +1212,110 @@ mod tests {
         assert!(text.contains("claude"), "{text}");
         assert!(text.contains("gemini"), "{text}");
         assert!(text.contains("Enter start"), "{text}");
+    }
+}
+
+#[cfg(test)]
+mod follow_up_tests {
+    use ratatui::{Terminal, backend::TestBackend};
+
+    use crate::screens::UiContext;
+    use crate::screens::test_utils::buffer_to_string;
+
+    use super::*;
+
+    fn live_panel<'a>(output: &'a str, follow_up: Option<FollowUpView<'a>>) -> AgentPanelView<'a> {
+        AgentPanelView {
+            task_id: 256,
+            task_name: "Multi-turn session",
+            active: Some(ActiveSession {
+                agent: "claude",
+                state: AgentRunState::Running,
+                updates: 4,
+                closed: false,
+                turn: 2,
+                queued: 1,
+                plan: &[],
+                tools: &[],
+                output,
+            }),
+            history: &[],
+            selected_run: 0,
+            transcript: None,
+            show_live: true,
+            tab: AgentPanelTab::Output,
+            scroll: 0,
+            follow_up,
+        }
+    }
+
+    fn render(panel: &AgentPanelView<'_>) -> String {
+        let backend = TestBackend::new(90, 30);
+        let mut terminal = Terminal::new(backend).unwrap();
+        terminal
+            .draw(|frame| render_panel(frame, frame.area(), panel, &UiContext::default()))
+            .unwrap();
+        buffer_to_string(terminal.backend().buffer())
+    }
+
+    #[test]
+    fn focused_box_queues_a_follow_up_and_shows_the_pending_count() {
+        let text = render(&live_panel(
+            "working",
+            Some(FollowUpView {
+                text: "add tests",
+                cursor: 9,
+                focused: true,
+                queued: 1,
+                turn: 2,
+                idle: false,
+            }),
+        ));
+
+        assert!(text.contains("[user] add tests"), "{text}");
+        assert!(text.contains("Enter queue while the agent works"), "{text}");
+        assert!(text.contains("Esc leave input"), "{text}");
+        assert!(text.contains("turn 2"), "{text}");
+        assert!(text.contains("1 queued"), "{text}");
+    }
+
+    #[test]
+    fn idle_box_announces_the_next_turn_and_the_footer_invites_a_reply() {
+        let text = render(&live_panel(
+            "done",
+            Some(FollowUpView {
+                text: "",
+                cursor: 0,
+                focused: false,
+                queued: 0,
+                turn: 2,
+                idle: true,
+            }),
+        ));
+
+        assert!(text.contains("i reply"), "{text}");
+        assert!(text.contains("Enter send (starts turn 3)"), "{text}");
+    }
+
+    #[test]
+    fn waiting_reply_strip_and_panel_report_the_idle_session() {
+        let status = AgentStatus {
+            agent: "claude",
+            task_id: 256,
+            task_name: "Multi-turn session",
+            state: AgentRunState::WaitingReply,
+            updates: 9,
+            last_text: Some("What should I test?"),
+        };
+        let backend = TestBackend::new(80, 4);
+        let mut terminal = Terminal::new(backend).unwrap();
+        terminal
+            .draw(|frame| render_status(frame, frame.area(), &status, &UiContext::default()))
+            .unwrap();
+        let text = buffer_to_string(terminal.backend().buffer());
+
+        assert!(text.contains("waiting reply"), "{text}");
+        assert!(text.contains("i reply"), "{text}");
+        assert!(text.contains("What should I test?"), "{text}");
     }
 }

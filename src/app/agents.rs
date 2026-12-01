@@ -18,14 +18,16 @@ use crossterm::event::{KeyCode, KeyModifiers};
 use crate::acp::{AcpEvent, Decision, Rule, SessionId, SessionUpdate};
 use crate::app::App;
 use crate::application::notes;
-use crate::application::runs::{self, PreparedRun, closing_note, closing_status, closing_summary};
+use crate::application::runs::{self, PreparedRun};
 use crate::config::AgentProfile;
 use crate::domain::agent_run::AgentRun as RunRecord;
 use crate::screens::components::agent::{
-    ActiveSession, AgentPanelTab, AgentPanelView, AgentRunState, AgentStatus, PERMISSION_CHOICES,
-    PermissionDialog, PlanStep, ToolCallView,
+    ActiveSession, AgentPanelTab, AgentPanelView, AgentRunState, AgentStatus, FollowUpView,
+    PERMISSION_CHOICES, PermissionDialog, PlanStep, ToolCallView,
 };
-use crate::tui::events::{AgentEvent, AgentFinished, PermissionAsk};
+use crate::tui::events::{
+    AgentEvent, AgentSessionClosed, AgentTurnFinished, AgentTurnStarted, PermissionAsk,
+};
 use crate::tui::transcript;
 
 /// The decision behind each choice of the permission dialog, in the order of
@@ -68,6 +70,12 @@ pub struct AgentPanel {
     pub transcript: Option<String>,
     /// Whether the output tab follows the live session.
     pub show_live: bool,
+    /// Draft of the follow-up box.
+    pub input: String,
+    /// Cursor of the draft, counted in characters.
+    pub input_cursor: usize,
+    /// Whether the follow-up box takes the keys.
+    pub input_focused: bool,
 }
 
 /// One task sent to an agent, from validation to the closing note.
@@ -79,6 +87,12 @@ pub struct AgentRun {
     pub agent: String,
     /// `None` while the process and the session are being created.
     pub session: Option<SessionId>,
+    /// The persisted run, known once the session sent its first prompt.
+    pub run_id: Option<i64>,
+    /// 1-based turn the session is in.
+    pub turn: u32,
+    /// Follow-ups waiting for the current turn to end.
+    pub queued: usize,
     pub state: AgentRunState,
     /// The user asked to cancel before the session existed.
     pub cancel_requested: bool,
@@ -170,6 +184,9 @@ impl App {
             selected_run: 0,
             transcript: None,
             show_live,
+            input: String::new(),
+            input_cursor: 0,
+            input_focused: false,
         });
         if !show_live {
             self.load_selected_transcript();
@@ -231,11 +248,21 @@ impl App {
                     state: run.state,
                     updates: activity.map_or(0, |activity| activity.updates),
                     closed: activity.is_some_and(|activity| activity.closed),
+                    turn: run.turn,
+                    queued: run.queued,
                     plan: activity.map_or(&[], |activity| activity.plan.as_slice()),
                     tools: activity.map_or(&[], |activity| activity.tools.as_slice()),
                     output: activity.map_or("", |activity| activity.output.as_str()),
                 }
             });
+        let follow_up = active.as_ref().map(|active| FollowUpView {
+            text: &panel.input,
+            cursor: panel.input_cursor,
+            focused: panel.input_focused,
+            queued: active.queued,
+            turn: active.turn,
+            idle: active.state == AgentRunState::WaitingReply,
+        });
         Some(AgentPanelView {
             task_id: panel.task_id,
             task_name: &panel.task_name,
@@ -246,6 +273,7 @@ impl App {
             show_live: panel.show_live,
             tab: panel.tab,
             scroll: panel.scroll,
+            follow_up,
         })
     }
 
@@ -332,6 +360,9 @@ impl App {
             version_id: prepared.version_id,
             agent: agent.clone(),
             session: None,
+            run_id: None,
+            turn: 0,
+            queued: 0,
             state: AgentRunState::Starting,
             cancel_requested: false,
         });
@@ -378,6 +409,182 @@ impl App {
         self.push_error(message.into());
     }
 
+    /// The session started a turn, either the first one or a follow-up.
+    pub fn agent_turn_started(&mut self, started: &AgentTurnStarted) {
+        let Some(run) = self.active_run.as_mut() else {
+            return;
+        };
+        if run.session.as_ref() != Some(&started.session) {
+            return;
+        }
+        run.turn = started.turn;
+        run.state = AgentRunState::Running;
+        run.cancel_requested = false;
+        if started.turn > 1 {
+            // The queue drains one follow-up per turn.
+            run.queued = run.queued.saturating_sub(1);
+        }
+    }
+
+    /// Whether the live session accepts a follow-up now.
+    pub fn can_reply(&self) -> bool {
+        self.active_run
+            .as_ref()
+            .is_some_and(|run| run.session.is_some() && run.state != AgentRunState::Finished)
+    }
+
+    /// Handles the keys of the focused follow-up box. Returns `true` when the
+    /// key was consumed.
+    fn handle_follow_up_input(&mut self, code: KeyCode, modifiers: KeyModifiers) -> bool {
+        if modifiers != KeyModifiers::NONE && modifiers != KeyModifiers::SHIFT {
+            return false;
+        }
+        let Some(panel) = self.agent_panel.as_mut() else {
+            return false;
+        };
+        match code {
+            KeyCode::Esc => {
+                panel.input_focused = false;
+            }
+            KeyCode::Enter => {
+                self.submit_follow_up();
+            }
+            KeyCode::Backspace => {
+                if panel.input_cursor > 0 {
+                    let start = byte_index(&panel.input, panel.input_cursor - 1);
+                    let end = byte_index(&panel.input, panel.input_cursor);
+                    panel.input.replace_range(start..end, "");
+                    panel.input_cursor -= 1;
+                }
+            }
+            KeyCode::Delete => {
+                if panel.input_cursor < panel.input.chars().count() {
+                    let start = byte_index(&panel.input, panel.input_cursor);
+                    let end = byte_index(&panel.input, panel.input_cursor + 1);
+                    panel.input.replace_range(start..end, "");
+                }
+            }
+            KeyCode::Left => panel.input_cursor = panel.input_cursor.saturating_sub(1),
+            KeyCode::Right => {
+                panel.input_cursor = (panel.input_cursor + 1).min(panel.input.chars().count());
+            }
+            KeyCode::Home => panel.input_cursor = 0,
+            KeyCode::End => panel.input_cursor = panel.input.chars().count(),
+            KeyCode::Char(character) => {
+                let at = byte_index(&panel.input, panel.input_cursor);
+                panel.input.insert(at, character);
+                panel.input_cursor += 1;
+            }
+            _ => {}
+        }
+        true
+    }
+
+    /// Takes the draft of the follow-up box and asks the loop to send it. It is
+    /// queued while the agent works and starts a turn when the session is idle.
+    fn submit_follow_up(&mut self) {
+        let Some(panel) = self.agent_panel.as_mut() else {
+            return;
+        };
+        let text = panel.input.trim().to_string();
+        if text.is_empty() {
+            return;
+        }
+        let Some(run) = self.active_run.as_ref() else {
+            return;
+        };
+        let Some(session) = run.session.clone() else {
+            return;
+        };
+        let busy = run.state.is_busy();
+        let agent = run.agent.clone();
+        panel.input.clear();
+        panel.input_cursor = 0;
+        panel.input_focused = false;
+        self.push_user_message(&session, &agent, &text);
+        if let Some(run) = self.active_run.as_mut() {
+            run.cancel_requested = false;
+            if busy {
+                run.queued += 1;
+            } else {
+                run.state = AgentRunState::Running;
+            }
+        }
+        self.pending_follow_up = Some((session, text));
+    }
+
+    /// Adds the user's message to the live output so the conversation shows
+    /// who said what.
+    fn push_user_message(&mut self, session: &SessionId, agent: &str, text: &str) {
+        let activity = self
+            .agents
+            .entry(session.clone())
+            .or_insert_with(|| AgentActivity {
+                agent: agent.to_string(),
+                output: "[agent] ".to_string(),
+                ..AgentActivity::default()
+            });
+        append_output(activity, &format!("\n\n[user] {text}\n\n[agent] "));
+    }
+
+    /// The follow-up the loop must send, exactly once.
+    pub fn take_follow_up(&mut self) -> Option<(SessionId, String)> {
+        self.pending_follow_up.take()
+    }
+
+    /// Asks the loop to close the live session without closing the panel.
+    fn request_session_close(&mut self) {
+        let Some(session) = self.active_run.as_ref().and_then(|run| run.session.clone()) else {
+            return;
+        };
+        self.pending_session_close = Some(session);
+    }
+
+    /// The session the loop must close, exactly once.
+    pub fn take_session_close(&mut self) -> Option<SessionId> {
+        self.pending_session_close.take()
+    }
+
+    /// The follow-up could not be sent: the session is gone or closed, so the
+    /// run is cleared and the panel reloads its history.
+    pub fn agent_follow_up_failed(&mut self, message: impl Into<String>) {
+        self.push_error(message.into());
+        let Some(run) = self.active_run.take() else {
+            return;
+        };
+        if let Some(session) = run.session.clone() {
+            self.drop_permissions_for(&session);
+            self.agents.remove(&session);
+        }
+        self.refresh_agent_panel(run.task_id);
+        if let Some(panel) = self.agent_panel.as_mut() {
+            panel.input.clear();
+            panel.input_cursor = 0;
+            panel.input_focused = false;
+        }
+    }
+
+    /// The loop closed the session after the user asked for it.
+    pub fn agent_session_closed(&mut self, closed: &AgentSessionClosed) {
+        if self
+            .active_run
+            .as_ref()
+            .is_some_and(|run| run.task_id != closed.task_id)
+        {
+            return;
+        }
+        self.active_run = None;
+        self.drop_permissions_for(&closed.session);
+        self.agents.remove(&closed.session);
+        self.refresh_agent_panel(closed.task_id);
+        if let Some(panel) = self.agent_panel.as_mut() {
+            panel.input.clear();
+            panel.input_cursor = 0;
+            panel.input_focused = false;
+        }
+        self.push_success(closed.summary.clone());
+    }
+
     /// Handles the picker and the global cancel shortcut. Returns `true` when
     /// the key was consumed and must not reach the screen.
     pub fn handle_agent_key(&mut self, code: KeyCode, modifiers: KeyModifiers) -> bool {
@@ -395,6 +602,29 @@ impl App {
         if self.agent_panel.is_some() {
             let cancel_run = code == KeyCode::Char('x') && modifiers == KeyModifiers::CONTROL;
             if !cancel_run {
+                if self
+                    .agent_panel
+                    .as_ref()
+                    .is_some_and(|panel| panel.input_focused)
+                    && self.handle_follow_up_input(code, modifiers)
+                {
+                    return true;
+                }
+                if code == KeyCode::Char('d') && modifiers == KeyModifiers::CONTROL {
+                    self.request_session_close();
+                    return true;
+                }
+                if code == KeyCode::Char('i')
+                    && modifiers == KeyModifiers::NONE
+                    && self.can_reply()
+                    && let Some(panel) = self.agent_panel.as_mut()
+                {
+                    panel.input_focused = true;
+                    panel.tab = AgentPanelTab::Output;
+                    panel.show_live = true;
+                    panel.scroll = 0;
+                    return true;
+                }
                 if matches!(code, KeyCode::Esc | KeyCode::Char('a')) {
                     self.agent_panel = None;
                     return true;
@@ -511,6 +741,11 @@ impl App {
             self.resolve_permission(ask, Decision::AllowOnce, "an always-allow rule");
             return;
         }
+        if let Some(run) = self.active_run.as_mut()
+            && run.session.as_ref() == Some(&ask.session)
+        {
+            run.state = AgentRunState::WaitingPermission;
+        }
         self.permission_queue.push_back(ask);
     }
 
@@ -588,6 +823,23 @@ impl App {
             Decision::Deny => "denied",
         };
         ask.reply.send(Some(decision));
+        if self
+            .active_run
+            .as_ref()
+            .is_some_and(|run| run.session.as_ref() == Some(&ask.session))
+        {
+            let waiting = self
+                .permission_queue
+                .iter()
+                .any(|queued| queued.session == ask.session);
+            if let Some(run) = self.active_run.as_mut() {
+                run.state = if waiting {
+                    AgentRunState::WaitingPermission
+                } else {
+                    AgentRunState::Running
+                };
+            }
+        }
         let note = format!(
             "Permission for {} ({}) \"{}\": {verdict} ({source})",
             ask.agent, ask.request.tool_kind, ask.request.title
@@ -604,6 +856,12 @@ impl App {
         self.permission_queue.retain(|ask| &ask.session != session);
         if self.permission_queue.len() != before {
             self.permission_selected = 0;
+            if let Some(run) = self.active_run.as_mut()
+                && run.session.as_ref() == Some(session)
+                && run.state == AgentRunState::WaitingPermission
+            {
+                run.state = AgentRunState::Running;
+            }
         }
     }
 
@@ -644,6 +902,7 @@ impl App {
         } = event;
         let activity = self.agents.entry(session).or_insert_with(|| AgentActivity {
             agent,
+            output: "[agent] ".to_string(),
             ..AgentActivity::default()
         });
         match event {
@@ -699,7 +958,10 @@ impl App {
 
     /// Closes the run: records the agent's text as a note and leaves the task
     /// `in_progress`. The user decides when the verification is complete.
-    pub fn finish_agent_run(&mut self, finished: &AgentFinished) {
+    /// One turn ended. The session stays open for a follow-up unless the
+    /// connection is gone, in which case the run is already finished by the
+    /// session registry.
+    pub fn finish_agent_turn(&mut self, finished: &AgentTurnFinished) {
         self.drop_permissions_for(&finished.session);
         // A late event from a run that is no longer active must not clear the
         // live one.
@@ -710,35 +972,34 @@ impl App {
         {
             return;
         }
-        let Some(run) = self.active_run.take() else {
-            return;
-        };
-        let summary = closing_summary(&run.agent, &finished.outcome, run.cancel_requested);
-        let note = closing_note(
-            &run.agent,
-            &finished.outcome,
-            &finished.transcript,
-            run.cancel_requested,
-        );
-        let (status, stop_reason) = closing_status(&finished.outcome, run.cancel_requested);
-        match runs::finish(
-            self.repo.as_ref(),
-            finished.run_id,
-            status,
-            stop_reason.as_deref(),
-            &summary,
-            &note,
-        ) {
-            Ok(_) => {
-                self.refresh_agent_panel(finished.task_id);
-                self.push_success(format!(
-                    "Agent {} finished; note added to task #{}",
-                    run.agent, run.task_id
-                ))
+        if finished.session_closed {
+            self.active_run = None;
+            self.agents.remove(&finished.session);
+            self.refresh_agent_panel(finished.task_id);
+            if let Some(panel) = self.agent_panel.as_mut() {
+                panel.input.clear();
+                panel.input_cursor = 0;
+                panel.input_focused = false;
             }
-            Err(error) => self.push_error(error.user_message()),
+            match &finished.outcome {
+                crate::tui::events::AgentRunOutcome::Failed(message) => {
+                    self.push_error(message.clone());
+                }
+                _ => self.push_success(format!("Agent {} closed its session", finished.agent)),
+            }
+            return;
         }
-        self.agents.remove(&finished.session);
+        if let Some(run) = self.active_run.as_mut() {
+            run.turn = finished.turn;
+            run.queued = finished.queued;
+            run.cancel_requested = false;
+            run.state = AgentRunState::WaitingReply;
+        }
+        self.refresh_agent_panel(finished.task_id);
+        self.push_success(format!(
+            "Agent {} finished turn {}; reply or close the session",
+            finished.agent, finished.turn
+        ));
     }
 
     /// The live agent activity, keyed by session.
@@ -776,6 +1037,13 @@ fn upsert_tool(
     if activity.tools.len() > MAX_TOOLS {
         activity.tools.remove(0);
     }
+}
+
+/// Byte offset of a character index, clamped to the end of the string.
+fn byte_index(text: &str, char_index: usize) -> usize {
+    text.char_indices()
+        .nth(char_index)
+        .map_or(text.len(), |(index, _)| index)
 }
 
 /// Appends streamed text to the panel output, dropping the oldest bytes when

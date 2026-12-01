@@ -38,7 +38,7 @@ See also: [MCP contract](MCP-1.0.md) · [Migration from 0.6.x](MIGRATION-1.0.md)
 | `~/.local/share/pmp/` | data dir; `$XDG_DATA_HOME/pmp`. Holds `pmp.db`, `backups/`, `exports/`, `runs/`, `logs/`. |
 | `~/.local/share/pmp/pmp.db` | shared SQLite store (WAL). Never edit directly; use MCP/tools. |
 | `~/.local/share/pmp/backups/` | automatic pre-migration backups; snapshot default output is `exports/`. |
-| `~/.local/share/pmp/runs/` | per-agent-run JSONL transcripts (`<run id>.jsonl`), restrictive permissions. |
+| `~/.local/share/pmp/runs/` | per-session JSONL transcripts (`<run id>.jsonl`, versioned envelopes), restrictive permissions. |
 | `~/.local/share/pmp/logs/` | `pmp.log` (+ `pmp.log.1`, rotates at 4 MiB). |
 
 Paths are resolved once at startup from XDG; components never re-read the
@@ -337,14 +337,25 @@ waiting; only chooses an `optionId` the agent offered (never invents ids):
 Every attempt (including launch failures, `session_id = "unstarted"`) is a
 row in `agent_runs` (`id, task_id, agent_profile, session_id, status
 running|finished|failed|cancelled, started_at, finished_at, stop_reason,
-summary, transcript_path`), cascade-deleted with its task. A run is started
-as `running`, marked `in_progress` on the task once before the prompt, closed
-atomically with a **closing note** on the task in the same transaction;
-**closing a run never changes task status**; retrying `finish` is safe.
-Detailed `session/update` JSONL → `<data dir>/runs/<run id>.jsonl`. Inspect:
-**a** (TUI agent panel: Output/Plan/Tools/History tabs, wrapped scrollable
-output, saved transcripts, `Tab`/`1-4`, `↑/↓`, `PgUp/PgDn`, `End`, `l`,
-`Ctrl+x`, `Esc`),
+summary, transcript_path`), cascade-deleted with its task. A row covers one
+**session**, not one turn: it is created before the first prompt, stays
+`running` across follow-ups while the TUI keeps the session open, and closes
+once (explicit **Ctrl+d**, a failed connection or leaving the TUI) with a single
+**closing note** on the task in the same transaction;
+**closing a run never changes task status**; retrying `finish` is safe, so the
+note is never duplicated. `pmp task run` is single-turn and closes the session
+when its turn ends or on Ctrl+C.
+
+The transcript at `<data dir>/runs/<run id>.jsonl` is versioned JSONL. Each
+line is `{ v: 2, run_id, turn, ts, actor: pmp|user|agent|system, type:
+session_open|prompt|follow_up|session_update|turn_end|session_close, payload }`,
+with the profile's secret `env` values redacted and the file/directory created
+with restrictive permissions. Older bare `session/update` transcripts are
+still readable. The note keeps only the agent's text (never the prompts).
+
+Inspect with **a** (TUI agent panel: Output/Plan/Tools/History tabs, wrapped
+scrollable output, saved transcripts, `Tab`/`1-4`, `↑/↓`, `PgUp/PgDn`, `End`,
+`l`, `i` + **Enter** for a follow-up, `Ctrl+x`, `Ctrl+d`, `Esc`),
 `list_agent_runs` (MCP), `pmp task` output, `pmp doctor`. See
 [Sending a task to an agent](../README.md#sending-a-task-to-an-agent).
 

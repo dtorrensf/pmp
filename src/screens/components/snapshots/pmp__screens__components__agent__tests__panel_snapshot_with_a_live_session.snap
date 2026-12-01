@@ -4,7 +4,7 @@ expression: "render_panel_text(&panel, 90, 28, &UiContext::default())"
 ---
 
   ┌Agent · task #208───────────────────────────────────────────────────────────────────┐
-  │⠋ claude · running · 12 updates                                                     │
+  │⠋ claude · running · turn 1 · 12 updates                                            │
   │Persistir historial de ejecuciones                                                  │
   │ 1 Output    2 Plan    3 Tools    4 History   ◐ live                                │
   │Reading the current agent state.                                                    │
@@ -27,5 +27,5 @@ expression: "render_panel_text(&panel, 90, 28, &UiContext::default())"
   │                                                                                    │
   │                                                                                    │
   │                                                                                    │
-  │              Tab switch  1-4 tab  Esc close  ↑↓ scroll  Ctrl+x cancel              │
+  │       Tab switch  1-4 tab  Esc close  ↑↓ scroll  Ctrl+d close  Ctrl+x cancel       │
   └────────────────────────────────────────────────────────────────────────────────────┘

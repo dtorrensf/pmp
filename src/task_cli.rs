@@ -33,7 +33,7 @@ use crate::db::sqlite::SqliteRepository;
 use crate::domain::agent_run::AgentRunStatus;
 use crate::domain::error::AppError;
 use crate::paths::Paths;
-use crate::tui::events::{AgentFinished, PermissionAsk, TuiEvent};
+use crate::tui::events::{AgentTurnFinished, PermissionAsk, TuiEvent};
 use crate::tui::sessions::AgentSessions;
 
 /// Help printed by `pmp task`, `pmp task -h` and unknown subcommands.
@@ -224,7 +224,7 @@ where
     tokio::pin!(signal);
     let mut signals_available = true;
     let mut cancel_requested = false;
-    let mut finished: Option<AgentFinished> = None;
+    let mut finished: Option<AgentTurnFinished> = None;
 
     while finished.is_none() {
         tokio::select! {
@@ -254,6 +254,7 @@ where
                     Some(TuiEvent::AgentFinished(agent)) => {
                         finished = Some(*agent);
                     }
+                    Some(TuiEvent::AgentTurnStarted(_)) => {}
                     // The channel carries only agent events in this mode.
                     Some(TuiEvent::Tick | TuiEvent::Input(_) | TuiEvent::Update(_)) => {}
                     None => {
@@ -269,24 +270,27 @@ where
         }
     }
 
-    let finished = finished.expect("the loop only ends with a finished run");
-    let status = finish_run(
-        repo.as_ref(),
-        &finished,
-        cancel_requested,
-        out,
-        err,
-        options.json,
-    );
-    if let Some(client) = sessions.remove(&finished.session) {
-        client.shutdown().await;
-    }
+    let finished = finished.expect("the loop only ends with a finished turn");
+    // A headless run is single-turn: closing the session finishes its run and
+    // writes the closing note exactly once.
+    let closed = sessions.close(&finished.session).await;
     sessions.cancel_all().await;
+    let Some(closed) = closed else {
+        let error = AppError::Internal;
+        report_error(out, err, options.json, &error);
+        return 1;
+    };
+    tracing::debug!(
+        cancel_requested,
+        turns = closed.turns,
+        "closing the headless agent session"
+    );
+    report_finish(out, options.json, &finished, &closed);
 
-    match status {
-        Ok(AgentRunStatus::Finished) => 0,
-        Ok(AgentRunStatus::Cancelled | AgentRunStatus::Failed) | Err(_) => 1,
-        Ok(AgentRunStatus::Running) => {
+    match closed.status {
+        AgentRunStatus::Finished => 0,
+        AgentRunStatus::Cancelled | AgentRunStatus::Failed => 1,
+        AgentRunStatus::Running => {
             report_error(out, err, options.json, &AppError::Internal);
             1
         }
@@ -301,45 +305,6 @@ fn prepare_run(
 ) -> Result<PreparedRun, AppError> {
     let _profile = profiles::resolve(config, &options.agent)?;
     runs::prepare(repo, options.task_id)
-}
-
-/// Closes the persisted run with the same rules as the TUI, then reports it.
-fn finish_run<W: Write, E: Write>(
-    repo: &dyn Repository,
-    finished: &AgentFinished,
-    cancel_requested: bool,
-    out: &mut W,
-    err: &mut E,
-    json: bool,
-) -> Result<AgentRunStatus, AppError> {
-    let (status, stop_reason) = runs::closing_status(&finished.outcome, cancel_requested);
-    let summary = runs::closing_summary(&finished.agent, &finished.outcome, cancel_requested);
-    let note = runs::closing_note(
-        &finished.agent,
-        &finished.outcome,
-        &finished.transcript,
-        cancel_requested,
-    );
-    if let Err(error) = runs::finish(
-        repo,
-        finished.run_id,
-        status,
-        stop_reason.as_deref(),
-        &summary,
-        &note,
-    ) {
-        report_error(out, err, json, &error);
-        return Err(error);
-    }
-    report_finish(
-        out,
-        json,
-        finished,
-        status,
-        stop_reason.as_deref(),
-        &summary,
-    );
-    Ok(status)
 }
 
 fn answer_permission<W: Write>(out: &mut W, json: bool, ask: &PermissionAsk, allow: bool) {
@@ -501,10 +466,8 @@ fn report_update<W: Write>(out: &mut W, json: bool, event: &crate::acp::AcpEvent
 fn report_finish<W: Write>(
     out: &mut W,
     json: bool,
-    finished: &AgentFinished,
-    status: AgentRunStatus,
-    stop_reason: Option<&str>,
-    summary: &str,
+    finished: &AgentTurnFinished,
+    closed: &crate::tui::events::AgentSessionClosed,
 ) {
     if json {
         emit(
@@ -513,19 +476,21 @@ fn report_finish<W: Write>(
                 "event": "finish",
                 "task_id": finished.task_id,
                 "run_id": finished.run_id,
-                "status": status.as_str(),
-                "stop_reason": stop_reason,
-                "summary": summary,
+                "status": closed.status.as_str(),
+                "stop_reason": finished.outcome.stop_reason(),
+                "summary": closed.summary,
+                "turns": closed.turns,
             }),
         );
     } else {
-        let _ = writeln!(out, "\n{summary}");
+        let _ = writeln!(out, "\n{}", closed.summary);
         let _ = writeln!(
             out,
-            "run #{}: {} ({})",
+            "run #{}: {} ({} turn{})",
             finished.run_id,
-            status.as_str(),
-            stop_reason.unwrap_or("no stop reason")
+            closed.status.as_str(),
+            closed.turns,
+            if closed.turns == 1 { "" } else { "s" }
         );
         let _ = out.flush();
     }

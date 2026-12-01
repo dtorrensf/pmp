@@ -34,8 +34,11 @@ Sending a task to an agent:
        must be done; PMP marks it in_progress, injects a project-scoped `pmp`
        MCP server and opens the agent panel (Output/Plan/Tools/History tabs;
        Tab or 1-4 switch, ↑/↓ scroll wrapped output, End follows, Enter loads a
-       saved transcript, l returns live); Ctrl+x cancels; Esc closes; PMP adds
-       a closing note and does NOT mark the task done.
+       saved transcript, l returns live); i + Enter sends a follow-up (queued
+       while the agent works), Ctrl+x cancels the turn, Ctrl+d closes the
+       session, Esc hides the panel. The session stays open between turns; PMP
+       writes one closing note from the agent's text and does NOT mark the task
+       done.
   CLI: pmp task run <task_id> --agent <profile> [--json] [--allow-permissions]
        same validation, prompt, project-scoped pmp MCP, closing note, and an
        agent_runs record + JSONL transcript; headless runs DENY permission

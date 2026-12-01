@@ -292,15 +292,16 @@ where
                 }
             }
             TuiEvent::Permission(ask) => app.record_permission_ask(*ask),
+            TuiEvent::AgentTurnStarted(started) => app.agent_turn_started(&started),
             TuiEvent::AgentFinished(finished) => {
-                app.finish_agent_run(&finished);
+                // A failed turn ends the session: finish its single run here,
+                // before the panel reloads its history.
+                if finished.session_closed {
+                    sessions.close(&finished.session).await;
+                }
+                app.finish_agent_turn(&finished);
                 if app.active_component().auto_refresh_interval().is_some() {
                     app.dispatch(Action::Refresh);
-                }
-                if let Some(client) = sessions.remove(&finished.session) {
-                    // Closing stdin and reaping the child can take a moment;
-                    // the turn is over, so it must not stall the interface.
-                    tokio::spawn(async move { client.shutdown().await });
                 }
             }
         }
@@ -308,6 +309,16 @@ where
             && let Err(error) = sessions.cancel(&session).await
         {
             app.agent_cancel_failed(error.user_message());
+        }
+        if let Some((session, text)) = app.take_follow_up()
+            && let Err(error) = sessions.send_follow_up(&session, text)
+        {
+            app.agent_follow_up_failed(error.user_message());
+        }
+        if let Some(session) = app.take_session_close()
+            && let Some(closed) = sessions.close(&session).await
+        {
+            app.agent_session_closed(&closed);
         }
         if let Some(request) = app.take_agent_request() {
             start_agent_run(app, sessions, request).await;
@@ -1489,7 +1500,7 @@ mod tests {
     async fn c3_sends_a_task_to_a_simulated_agent_and_records_the_result() {
         let (repo, mut app, workspace, task_id) = agent_app();
         let (sender, receiver, mut sessions) = channel_sessions();
-        let (_session, mut agent, expected_prompt) = start_simulated_turn(
+        let (session, mut agent, expected_prompt) = start_simulated_turn(
             &mut app,
             &mut sessions,
             repo.clone(),
@@ -1530,6 +1541,11 @@ mod tests {
         .await
         .unwrap();
 
+        // The turn ended and the session stayed open; closing it finishes the
+        // single run row and writes the closing note.
+        let closed = sessions.close(&session).await.expect("the session closes");
+        app.agent_session_closed(&closed);
+        assert_eq!(closed.status, AgentRunStatus::Finished);
         assert_eq!(
             repo.get_task(task_id).unwrap().status,
             Status::InProgress,
@@ -1556,7 +1572,7 @@ mod tests {
     async fn c3_ctrl_x_cancels_the_running_turn_and_notes_the_partial_output() {
         let (repo, mut app, workspace, task_id) = agent_app();
         let (sender, receiver, mut sessions) = channel_sessions();
-        let (_session, mut agent, _prompt) = start_simulated_turn(
+        let (session, mut agent, _prompt) = start_simulated_turn(
             &mut app,
             &mut sessions,
             repo.clone(),
@@ -1592,6 +1608,10 @@ mod tests {
         .await
         .unwrap();
 
+        // Ctrl+x cancelled the turn but kept the session; closing it finishes
+        // the run as cancelled and keeps the partial output in the note.
+        let closed = sessions.close(&session).await.expect("the session closes");
+        assert_eq!(closed.status, AgentRunStatus::Cancelled);
         let notes = repo.list_task_notes(task_id).unwrap();
         assert_eq!(notes.len(), 1);
         assert!(notes[0].content.contains("cancelled"), "{notes:?}");
