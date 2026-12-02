@@ -20,6 +20,7 @@
 
 * Keep ACP sessions open between turns: follow-ups from the agent panel (**i** + **Enter**) start a new turn or queue while the agent works, the panel distinguishes starting, running, waiting permission, waiting reply, cancelling and closed, **Ctrl+x** cancels only the current turn and **Ctrl+d** closes the session. One `agent_runs` row now covers the whole session and its closing note is written once.
 * Version the agent transcripts as JSONL v2: every line records the run id, turn, UTC timestamp, actor (`pmp`, `user`, `agent`, `system`), type and payload, with the profile's secret `env` values redacted. Older bare `session/update` transcripts remain readable, notes keep only the agent's text and the panel labels the participants.
+* Keep ACP task notes short and clean: the closing note is compacted to at most 2 KiB under `Result`/`Changes`/`Verification`/`Next` from the `pmp-summary` block the prompt asks for (deterministic parsing plus a bounded fallback, no extra LLM call), references the run and transcript, and permission decisions are recorded in the transcript instead of as task notes. The implementation prompt now asks `add_task_note` only for milestones, decisions and verification, never to repeat the closing summary.
 
 ### Documentation
 

@@ -8,7 +8,9 @@
 //!
 //! Recording an update never touches the repository: an agent writes to PMP
 //! through the MCP tools, not through the TUI. Only the end of a turn writes
-//! one closing note, so the user keeps the final verification.
+//! one closing note, so the user keeps the final verification. Permission
+//! decisions are operational detail: the session transcript records them and
+//! the task history stays clean.
 
 use std::collections::BTreeMap;
 use std::path::Path;
@@ -17,7 +19,6 @@ use crossterm::event::{KeyCode, KeyModifiers};
 
 use crate::acp::{AcpEvent, Decision, Rule, SessionId, SessionUpdate};
 use crate::app::App;
-use crate::application::notes;
 use crate::application::runs::{self, CleanupOptions, PreparedRun};
 use crate::config::AgentProfile;
 use crate::domain::agent_run::{AgentRun as RunRecord, AgentRunStatus, CleanupState};
@@ -914,7 +915,7 @@ impl App {
             .allowlist
             .allows(ask.project_id, &ask.agent, &ask.request.tool_kind)
         {
-            self.resolve_permission(ask, Decision::AllowOnce, "an always-allow rule");
+            self.resolve_permission(ask, Decision::AllowOnce);
             return;
         }
         if let Some(run) = self.active_run.as_mut()
@@ -971,7 +972,7 @@ impl App {
             return;
         };
         self.permission_selected = 0;
-        let (decision, source) = match decision {
+        let decision = match decision {
             Decision::AllowAlways => {
                 let rule = Rule {
                     project_id: ask.project_id,
@@ -979,25 +980,21 @@ impl App {
                     tool_kind: ask.request.tool_kind.clone(),
                 };
                 match self.allowlist.allow_always(rule) {
-                    Ok(()) => (Decision::AllowAlways, "always for this project"),
+                    Ok(()) => Decision::AllowAlways,
                     Err(error) => {
                         self.push_error(error.user_message());
-                        (Decision::AllowOnce, "allowlist full")
+                        Decision::AllowOnce
                     }
                 }
             }
-            other => (other, "chosen by the user"),
+            other => other,
         };
-        self.resolve_permission(ask, decision, source);
+        self.resolve_permission(ask, decision);
     }
 
-    /// Sends the answer to the waiting agent and records it on the task.
-    fn resolve_permission(&mut self, ask: PermissionAsk, decision: Decision, source: &str) {
-        let verdict = match decision {
-            Decision::AllowOnce => "allowed once",
-            Decision::AllowAlways => "allowed always",
-            Decision::Deny => "denied",
-        };
+    /// Sends the answer to the waiting agent. The session transcript records
+    /// the decision; the task notes stay free of operational noise.
+    fn resolve_permission(&mut self, ask: PermissionAsk, decision: Decision) {
         ask.reply.send(Some(decision));
         if self
             .active_run
@@ -1015,13 +1012,6 @@ impl App {
                     AgentRunState::Running
                 };
             }
-        }
-        let note = format!(
-            "Permission for {} ({}) \"{}\": {verdict} ({source})",
-            ask.agent, ask.request.tool_kind, ask.request.title
-        );
-        if let Err(error) = notes::add(self.repo.as_ref(), ask.task_id, &note) {
-            self.push_error(error.user_message());
         }
     }
 

@@ -29,8 +29,8 @@ use tokio::sync::mpsc::UnboundedSender;
 use tokio::task::JoinHandle;
 
 use crate::acp::{
-    AcpClient, AcpEvent, McpServer, NewSessionRequest, PermissionHandler, PermissionRequest,
-    SessionId, SessionUpdate, SessionUpdateNotification, pmp_mcp_server,
+    AcpClient, AcpEvent, Decision, McpServer, NewSessionRequest, PermissionHandler,
+    PermissionRequest, SessionId, SessionUpdate, SessionUpdateNotification, pmp_mcp_server,
 };
 use crate::application::runs::{self, PreparedRun};
 use crate::config::AgentProfile;
@@ -81,6 +81,7 @@ struct SessionContext {
     agent: String,
     session: SessionId,
     task_id: i64,
+    project_id: i64,
     run_id: i64,
     sender: UnboundedSender<TuiEvent>,
     repo: Arc<dyn Repository>,
@@ -360,6 +361,7 @@ impl AgentSessions {
             agent: agent.to_string(),
             session: session.clone(),
             task_id: prepared.task_id,
+            project_id: prepared.project_id,
             run_id,
             sender: self.sender.clone(),
             repo: repo.clone(),
@@ -368,12 +370,7 @@ impl AgentSessions {
             secrets,
             state: StdMutex::new(TurnState::default()),
         });
-        client.on_permission_request(permission_handler(
-            self.sender.clone(),
-            agent.to_string(),
-            prepared.task_id,
-            prepared.project_id,
-        ));
+        client.on_permission_request(permission_handler(ctx.clone()));
         self.install(ctx.clone(), client);
         start_turn(ctx, prepared.prompt.clone(), Actor::Pmp);
         Ok(())
@@ -414,16 +411,11 @@ impl AgentSessions {
             let _ = runs::attach_transcript(repo.as_ref(), run_id, &path.to_string_lossy());
         }
         runs::mark_started(repo.as_ref(), task_id)?;
-        client.on_permission_request(permission_handler(
-            self.sender.clone(),
-            agent.to_string(),
-            task_id,
-            task.project_id,
-        ));
         let ctx = Arc::new(SessionContext {
             agent: agent.to_string(),
             session: session.clone(),
             task_id,
+            project_id: task.project_id,
             run_id,
             sender: self.sender.clone(),
             repo,
@@ -432,6 +424,7 @@ impl AgentSessions {
             secrets,
             state: StdMutex::new(TurnState::default()),
         });
+        client.on_permission_request(permission_handler(ctx.clone()));
         self.install(ctx.clone(), client);
         start_turn(ctx, prompt, Actor::Pmp);
         Ok(())
@@ -548,7 +541,16 @@ impl AgentSessions {
             if turns > 1 {
                 summary = format!("{summary} Turns: {turns}.");
             }
-            let note = runs::closing_note(&ctx.agent, &outcome, &state.agent_text, cancel);
+            let note = runs::closing_note(
+                &ctx.agent,
+                &outcome,
+                &state.agent_text,
+                cancel,
+                ctx.run_id,
+                ctx.transcript_path
+                    .as_deref()
+                    .and_then(|path| path.to_str()),
+            );
             state.finished = true;
             (status, stop_reason, summary, note, turns, was_active)
         };
@@ -806,33 +808,71 @@ fn write_entry(
 /// Routes an agent's permission request to the loop and waits for the answer.
 ///
 /// The loop owns the allowlist and the dialog, so this handler only forwards
-/// the request. If the loop is gone, or the answer channel is dropped (the
-/// turn was cancelled or finished), the request is cancelled.
-fn permission_handler(
-    sender: UnboundedSender<TuiEvent>,
-    agent: String,
-    task_id: i64,
-    project_id: i64,
-) -> PermissionHandler {
+/// the request and records the outcome in the session transcript. Permissions
+/// are operational detail: they belong to the run history, not to the task's
+/// notes, which C19 keeps for milestones, decisions and verification. If the
+/// loop is gone, or the answer channel is dropped (the turn was cancelled or
+/// finished), the request is cancelled and that is recorded too.
+fn permission_handler(ctx: Arc<SessionContext>) -> PermissionHandler {
     Arc::new(move |request: PermissionRequest| {
-        let sender = sender.clone();
-        let agent = agent.clone();
+        let ctx = ctx.clone();
         Box::pin(async move {
+            let tool_kind = request.tool_kind.clone();
+            let title = request.title.clone();
             let (reply, answer) = PermissionReply::new();
             let ask = PermissionAsk {
-                session: request.session_id.clone(),
-                agent,
-                task_id,
-                project_id,
+                session: ctx.session.clone(),
+                agent: ctx.agent.clone(),
+                task_id: ctx.task_id,
+                project_id: ctx.project_id,
                 request,
                 reply,
             };
-            if sender.send(TuiEvent::Permission(Box::new(ask))).is_err() {
+            if ctx
+                .sender
+                .send(TuiEvent::Permission(Box::new(ask)))
+                .is_err()
+            {
+                record_permission(ctx.as_ref(), &tool_kind, &title, None);
                 return None;
             }
-            answer.await.ok().flatten()
+            let decision = answer.await.ok().flatten();
+            record_permission(ctx.as_ref(), &tool_kind, &title, decision);
+            decision
         })
     })
+}
+
+/// Appends one permission decision to the transcript. Transcripts are best
+/// effort: a run without one keeps going and the decision still reaches the
+/// agent.
+fn record_permission(
+    ctx: &SessionContext,
+    tool_kind: &str,
+    title: &str,
+    decision: Option<Decision>,
+) {
+    if ctx.transcript_path.is_none() {
+        return;
+    }
+    let turn = lock(&ctx.state).turn.max(1);
+    let decision = match decision {
+        Some(Decision::AllowOnce) => "allowed once",
+        Some(Decision::AllowAlways) => "allowed always",
+        Some(Decision::Deny) => "denied",
+        None => "cancelled",
+    };
+    write_entry(
+        ctx,
+        turn,
+        Actor::System,
+        EntryType::Permission,
+        json!({
+            "tool_kind": tool_kind,
+            "title": title,
+            "decision": decision,
+        }),
+    );
 }
 
 /// Keeps the session-wide agent text current while the turn runs, so closing
@@ -1466,5 +1506,132 @@ mod tests {
         );
         assert!(!worktrees.path().join("run-1").exists());
         drop(workspace);
+    }
+
+    #[tokio::test]
+    async fn closure_writes_a_short_structured_note_with_a_run_reference() {
+        let (repo, task_id, workspace) = workspace_task();
+        let (client, mut agent) = sim::spawn(SimOptions {
+            updates: vec![
+                json!({
+                    "sessionUpdate": "agent_message_chunk",
+                    "content": { "type": "text", "text": "Worked on it.\n\n```pmp-summary\nresult: Done\nchanges:\n" },
+                }),
+                json!({
+                    "sessionUpdate": "agent_message_chunk",
+                    "content": { "type": "text", "text": "- Added the parser\n- Bounded the note\nverification: cargo test\nnext: none\n```" },
+                }),
+            ],
+            ..SimOptions::default()
+        })
+        .await;
+        client.initialize().await.unwrap();
+        let session = client.new_session(workspace.path()).await.unwrap();
+        let runs_dir = tempfile::tempdir().expect("a runs directory");
+        let mut events = TuiEvents::detached(None, deadline());
+        let mut sessions = AgentSessions::new(events.sender()).with_runs_dir(runs_dir.path());
+        sessions
+            .start_prompt(
+                client.clone(),
+                session.clone(),
+                "claude",
+                task_id,
+                "implement it".to_string(),
+                repo.clone(),
+            )
+            .unwrap();
+        let _ = next_event(&mut events).await; // turn started
+        let finished = next_finished(&mut events).await;
+        sessions.close(&session).await.expect("the session closes");
+
+        let notes = repo.list_task_notes(task_id).unwrap();
+        assert_eq!(notes.len(), 1, "{notes:?}");
+        let note = &notes[0].content;
+        assert!(note.contains("## Result\n\nDone"), "{note}");
+        assert!(note.contains("- Added the parser"), "{note}");
+        assert!(note.contains("## Verification\n\ncargo test"), "{note}");
+        assert!(note.contains("## Next\n\nnone"), "{note}");
+        assert!(
+            note.contains(&format!(
+                "Run #{} · transcript: {}",
+                finished.run_id,
+                runs_dir
+                    .path()
+                    .join(format!("{}.jsonl", finished.run_id))
+                    .display()
+            )),
+            "{note}"
+        );
+        assert!(
+            note.len() <= crate::application::runs::MAX_NOTE_BYTES,
+            "the note is {} bytes",
+            note.len()
+        );
+        assert!(!note.contains("pmp-summary"), "{note}");
+        assert!(agent.finished().await);
+    }
+
+    #[tokio::test]
+    async fn permission_decisions_go_to_the_transcript_not_the_task_notes() {
+        let (repo, task_id, workspace) = workspace_task();
+        let session_id = SessionId::new("sess-sim");
+        let (client, mut agent) = sim::spawn(SimOptions {
+            updates: vec![json!({
+                "sessionUpdate": "agent_message_chunk",
+                "content": { "type": "text", "text": "Ran the tests." },
+            })],
+            ask: Some(sim::AgentAsk::permission(&session_id)),
+            ..SimOptions::default()
+        })
+        .await;
+        client.initialize().await.unwrap();
+        let session = client.new_session(workspace.path()).await.unwrap();
+        let runs_dir = tempfile::tempdir().expect("a runs directory");
+        let mut events = TuiEvents::detached(None, deadline());
+        let mut sessions = AgentSessions::new(events.sender()).with_runs_dir(runs_dir.path());
+        sessions
+            .start_prompt(
+                client.clone(),
+                session.clone(),
+                "claude",
+                task_id,
+                "implement it".to_string(),
+                repo.clone(),
+            )
+            .unwrap();
+
+        let finished = loop {
+            match next_event(&mut events).await {
+                TuiEvent::Permission(ask) => {
+                    assert!(ask.reply.send(Some(Decision::AllowOnce)));
+                }
+                TuiEvent::AgentFinished(finished) => break *finished,
+                TuiEvent::Tick | TuiEvent::AgentTurnStarted(_) | TuiEvent::Agent(_) => {}
+                other => panic!("unexpected TUI event: {other:?}"),
+            }
+        };
+        sessions.close(&session).await.expect("the session closes");
+
+        let notes = repo.list_task_notes(task_id).unwrap();
+        assert_eq!(notes.len(), 1, "only the closing note: {notes:?}");
+        assert!(
+            !notes[0].content.contains("Permission for"),
+            "permissions are not task notes: {notes:?}"
+        );
+        let transcript_path = repo.list_agent_runs(task_id).unwrap()[0]
+            .transcript_path
+            .clone()
+            .expect("the transcript is linked");
+        let transcript = std::fs::read_to_string(transcript_path).unwrap();
+        assert!(
+            transcript.contains("\"type\":\"permission\""),
+            "{transcript}"
+        );
+        assert!(transcript.contains("allowed once"), "{transcript}");
+        assert!(transcript.contains("Run the test suite"), "{transcript}");
+        let note = &repo.list_task_notes(task_id).unwrap()[0].content;
+        assert!(note.contains("Ran the tests."), "{note}");
+        assert_eq!(finished.turn, 1);
+        assert!(agent.finished().await);
     }
 }

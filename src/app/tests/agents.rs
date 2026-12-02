@@ -750,7 +750,7 @@ fn an_open_permission_dialog_takes_keys_until_answered() {
 }
 
 #[test]
-fn allow_once_and_deny_answer_the_agent_and_are_noted_on_the_task() {
+fn allow_once_and_deny_answer_the_agent_without_writing_task_notes() {
     let (repo, mut app, task_id, _workspace) = ready_app(&[("claude", "unused")]);
     let (first, mut first_answer) = permission("sess-1", task_id, 1, "execute");
     let (second, mut second_answer) = permission("sess-1", task_id, 1, "edit");
@@ -772,13 +772,10 @@ fn allow_once_and_deny_answer_the_agent_and_are_noted_on_the_task() {
         Some(crate::acp::Decision::Deny)
     );
 
+    // Permission decisions are operational detail: they belong to the run
+    // transcript, never to the task notes.
     let notes = crate::application::notes::list(repo.as_ref(), task_id).unwrap();
-    let text: Vec<&str> = notes.iter().map(|note| note.content.as_str()).collect();
-    assert!(
-        text.iter().any(|note| note.contains("allowed once")),
-        "{text:?}"
-    );
-    assert!(text.iter().any(|note| note.contains("denied")), "{text:?}");
+    assert!(notes.is_empty(), "{notes:?}");
 }
 
 #[test]

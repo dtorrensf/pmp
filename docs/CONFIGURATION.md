@@ -344,8 +344,13 @@ summary, transcript_path`), cascade-deleted with its task. A row covers one
 once (explicit **Ctrl+d**, a failed connection or leaving the TUI) with a single
 **closing note** on the task in the same transaction;
 **closing a run never changes task status**; retrying `finish` is safe, so the
-note is never duplicated. `pmp task run` is single-turn and closes the session
-when its turn ends or on Ctrl+C.
+note is never duplicated. The note is deterministic and brief (at most 2 KiB):
+it prefers the `pmp-summary` block the implementation prompt asks the agent to
+end with, renders it as `Result`, `Changes` (up to five bullets), `Verification`
+and `Next`, and references the run and its transcript. Without that block it
+falls back to the last paragraph of the agent's text. No second LLM call is
+made. `pmp task run` is single-turn and closes the session when its turn ends or
+on Ctrl+C.
 
 **Git requirement (C22).** Before every TUI or `pmp task run` launch, the
 project's `working_dir` must be inside a Git repository that has at least one
@@ -367,10 +372,15 @@ checkout or with `--discard-commits`. The review flow is described in
 
 The transcript at `<data dir>/runs/<run id>.jsonl` is versioned JSONL. Each
 line is `{ v: 2, run_id, turn, ts, actor: pmp|user|agent|system, type:
-session_open|prompt|follow_up|session_update|turn_end|session_close, payload }`,
-with the profile's secret `env` values redacted and the file/directory created
+session_open|prompt|follow_up|session_update|turn_end|permission|session_close,
+payload }`, with the profile's secret `env` values redacted and the file/directory created
 with restrictive permissions. Older bare `session/update` transcripts are
 still readable. The note keeps only the agent's text (never the prompts).
+Permission decisions (`permission` entries, with tool kind, title and
+`allowed once`/`allowed always`/`denied`/`cancelled`) live in the transcript,
+not in task notes; the implementation prompt also asks the agent to use
+`add_task_note` only for milestones, decisions and verification, never to repeat
+the closing summary.
 
 Inspect with **a** (TUI agent panel: Output/Plan/Tools/History tabs, wrapped
 scrollable output, saved transcripts, `Tab`/`1-4`, `↑/↓`, `PgUp/PgDn`, `End`,

@@ -68,6 +68,8 @@ pub enum EntryType {
     SessionUpdate,
     /// One turn ended.
     TurnEnd,
+    /// A permission request was answered (or cancelled) by PMP.
+    Permission,
     /// The session was closed and the run finished.
     SessionClose,
 }
@@ -80,6 +82,7 @@ impl EntryType {
             Self::FollowUp => "follow_up",
             Self::SessionUpdate => "session_update",
             Self::TurnEnd => "turn_end",
+            Self::Permission => "permission",
             Self::SessionClose => "session_close",
         }
     }
@@ -281,6 +284,15 @@ pub fn conversation(jsonl: &str) -> String {
                         };
                         ("system", format!("turn {} {detail}\n", entry.turn))
                     }
+                    EntryType::Permission => {
+                        let kind = text_of(payload, "tool_kind");
+                        let title = text_of(payload, "title");
+                        let decision = text_of(payload, "decision");
+                        (
+                            "system",
+                            format!("permission {kind} \"{title}\": {decision}\n"),
+                        )
+                    }
                     EntryType::SessionClose => (
                         "system",
                         format!("session closed ({})\n", text_of(payload, "status")),
@@ -423,6 +435,40 @@ mod tests {
         let rendered = read(&path).unwrap();
         assert!(rendered.contains("[pmp] Implement it"), "{rendered}");
         assert!(rendered.contains("[user] Also test"), "{rendered}");
+    }
+
+    #[test]
+    fn permission_entries_are_ignored_by_extract_and_shown_in_the_conversation() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("1.jsonl");
+        {
+            let mut writer = Writer::open(&path, 7, Vec::new()).unwrap();
+            writer.append(
+                1,
+                Actor::System,
+                EntryType::Permission,
+                json!({
+                    "tool_kind": "execute",
+                    "title": "Run the test suite",
+                    "decision": "allowed once",
+                }),
+            );
+            writer.append_update(
+                1,
+                &SessionUpdateNotification {
+                    session_id: SessionId::new("sess-1"),
+                    update: text_update("Done."),
+                },
+            );
+        }
+        let content = std::fs::read_to_string(&path).unwrap();
+        assert_eq!(extract(&content), "Done.");
+        let rendered = conversation(&content);
+        assert!(
+            rendered.contains("permission execute \"Run the test suite\": allowed once"),
+            "{rendered}"
+        );
+        assert!(rendered.contains("[system]"), "{rendered}");
     }
 
     #[test]

@@ -179,7 +179,13 @@ reply*, *cancelling* and the closed session.
 PMP does not change the task status again: the agent may have marked the task
 done through MCP after its own verification, and the final review stays with
 you. The closing note is written **once, when the session closes**, and keeps
-only the agent's text, never your prompts. The agent profiles come from
+only the agent's text, never your prompts. It is compacted to **1–2 KiB** under
+predictable headings (`Result`, `Changes`, `Verification`, `Next`) from the
+`pmp-summary` block the prompt asks the agent to end with, and it names the run
+and its transcript. If the agent does not send that block, PMP falls back to
+its last paragraph. The full conversation stays in the JSONL transcript, and
+permission decisions are recorded there instead of as task notes. The agent
+profiles come from
 `[agents.<name>]`; with more than one configured, a picker asks which one to
 use. `pmp agents setup` creates a profile and `pmp agents test` verifies it;
 see [Configuring ACP agents](#configuring-acp-agents).
@@ -206,7 +212,8 @@ to `<data dir>/runs/<run id>.jsonl` (the directory is created with restrictive
 permissions), so SQLite stays small. Every line carries `v`, `run_id`, `turn`,
 `ts`, `actor` (`pmp`, `user`, `agent` or `system`), `type` and its `payload`:
 the initial prompt, your follow-ups, the agent's `session/update`
-notifications, turn boundaries and the session close all live in one file,
+notifications, permission decisions, turn boundaries and the session close all
+live in one file,
 with the profile's secret `env` values redacted. Transcripts written by older
 releases (bare `session/update` lines) are still read. The closing note is added
 to the task in the same transaction that closes the run, and the history is

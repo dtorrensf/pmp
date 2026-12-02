@@ -144,7 +144,7 @@ pub fn fail_run(
 ) -> Result<AgentRun, AppError> {
     let outcome = RunOutcome::failed(message);
     let summary = closing_summary(agent, &outcome, false);
-    let note = closing_note(agent, &outcome, "", false);
+    let note = closing_note(agent, &outcome, "", false, run_id, None);
     let run = repo.finish_agent_run(run_id, AgentRunStatus::Failed, None, &summary, &note)?;
     release_workspace(repo, &run)
 }
@@ -334,21 +334,244 @@ pub fn closing_status(
     }
 }
 
-/// The note written when a turn ends. The header names the agent and the stop
-/// reason; the body is whatever the agent streamed, capped by the caller.
+/// Fence tag the implementation prompt asks the agent to use for its closing
+/// summary. The block is parsed deterministically, never by another LLM call.
+pub const SUMMARY_FENCE: &str = "pmp-summary";
+
+/// The opening fence searched in the agent text.
+const SUMMARY_OPEN: &str = "```pmp-summary";
+
+/// Largest closing note, in bytes. The full detail stays in the transcript.
+pub const MAX_NOTE_BYTES: usize = 2 * 1024;
+
+/// At most this many changes are kept in the structured summary.
+const MAX_CHANGES: usize = 5;
+
+/// The note written when a turn ends.
+///
+/// The header names the agent and the stop reason and the reference points to
+/// the run and its transcript. The body prefers the structured `pmp-summary`
+/// block the prompt asks for, rendered under predictable headings; otherwise
+/// the last paragraph the agent wrote is kept. Either way the note stays under
+/// [`MAX_NOTE_BYTES`], cut on a UTF-8 boundary, so a long session never floods
+/// the task history that the transcript already preserves in full.
 pub fn closing_note(
     agent: &str,
     outcome: &RunOutcome,
     transcript: &str,
     cancel_requested: bool,
+    run_id: i64,
+    transcript_path: Option<&str>,
 ) -> String {
     let header = closing_summary(agent, outcome, cancel_requested);
-    let body = transcript.trim();
-    if body.is_empty() {
-        format!("{header}\n\nThe agent produced no output.")
-    } else {
-        format!("{header}\n\n{body}")
+    let reference = match transcript_path {
+        Some(path) => format!("Run #{run_id} · transcript: {path}"),
+        None => format!("Run #{run_id}"),
+    };
+    let Some(body) = summarize_output(transcript) else {
+        return format!("{header}\n\n{reference}\n\nThe agent produced no output.");
+    };
+    let prefix = format!("{header}\n\n{reference}\n\n");
+    let available = MAX_NOTE_BYTES.saturating_sub(prefix.len());
+    let body = truncate_note(&body, available);
+    format!("{prefix}{body}")
+}
+
+/// What the agent's structured closing summary holds.
+#[derive(Debug, Default, PartialEq, Eq)]
+struct Summary {
+    result: String,
+    changes: Vec<String>,
+    verification: String,
+    next: String,
+}
+
+/// Renders the compact body of a closing note, or `None` when the agent wrote
+/// nothing at all.
+fn summarize_output(transcript: &str) -> Option<String> {
+    let text = transcript.trim();
+    if text.is_empty() {
+        return None;
     }
+    if let Some(summary) = parse_summary(text) {
+        return Some(render_summary(&summary));
+    }
+    Some(render_fallback(text))
+}
+
+/// Parses the last ```` ```pmp-summary ```` block of the text. A missing or
+/// malformed block returns `None` so the caller falls back to the last
+/// paragraph; parsing never fails the run.
+fn parse_summary(text: &str) -> Option<Summary> {
+    let start = text.rfind(SUMMARY_OPEN)? + SUMMARY_OPEN.len();
+    let after = text[start..].strip_prefix("\r\n").unwrap_or(&text[start..]);
+    let after = after.strip_prefix('\n').unwrap_or(after);
+    let end = after.find("```")?;
+    let block = &after[..end];
+
+    let mut summary = Summary::default();
+    let mut field: Option<Field> = None;
+    for raw in block.lines() {
+        let line = raw.trim();
+        if line.is_empty() {
+            continue;
+        }
+        if let Some((key, value)) = line.split_once(':')
+            && let Some(next) = Field::parse(key)
+        {
+            field = Some(next);
+            append_field(&mut summary, next, value.trim());
+            continue;
+        }
+        match field {
+            Some(Field::Result) => append_text(&mut summary.result, line),
+            Some(Field::Verification) => append_text(&mut summary.verification, line),
+            Some(Field::Next) => append_text(&mut summary.next, line),
+            Some(Field::Changes) => {
+                let bullet = line.trim_start_matches(['-', '*']).trim();
+                if bullet.is_empty() {
+                    continue;
+                }
+                if line.starts_with('-') || line.starts_with('*') {
+                    summary.changes.push(bullet.to_string());
+                } else if let Some(last) = summary.changes.last_mut() {
+                    append_text(last, bullet);
+                } else {
+                    summary.changes.push(bullet.to_string());
+                }
+            }
+            None => {}
+        }
+    }
+    if summary == Summary::default() {
+        None
+    } else {
+        Some(summary)
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Field {
+    Result,
+    Changes,
+    Verification,
+    Next,
+}
+
+impl Field {
+    fn parse(key: &str) -> Option<Self> {
+        match key.trim().to_ascii_lowercase().as_str() {
+            "result" | "resultado" | "summary" | "resumen" => Some(Self::Result),
+            "changes" | "cambios" => Some(Self::Changes),
+            "verification" | "verificación" | "verified" | "verificado" => {
+                Some(Self::Verification)
+            }
+            "next" | "siguiente" | "pending" | "pendiente" | "blockers" | "bloqueos" => {
+                Some(Self::Next)
+            }
+            _ => None,
+        }
+    }
+}
+
+fn append_field(summary: &mut Summary, field: Field, value: &str) {
+    match field {
+        Field::Result => append_text(&mut summary.result, value),
+        Field::Changes => {
+            if !value.is_empty() {
+                let bullet = value.trim_start_matches(['-', '*']).trim();
+                if !bullet.is_empty() {
+                    summary.changes.push(bullet.to_string());
+                }
+            }
+        }
+        Field::Verification => append_text(&mut summary.verification, value),
+        Field::Next => append_text(&mut summary.next, value),
+    }
+}
+
+fn append_text(target: &mut String, text: &str) {
+    let text = text.trim();
+    if text.is_empty() {
+        return;
+    }
+    if !target.is_empty() {
+        target.push(' ');
+    }
+    target.push_str(text);
+}
+
+/// Renders a parsed summary under stable headings. Changes keep at most
+/// [`MAX_CHANGES`] bullets; the rest is reported as a count.
+fn render_summary(summary: &Summary) -> String {
+    let mut out = String::new();
+    if !summary.result.is_empty() {
+        out.push_str("## Result\n\n");
+        out.push_str(&summary.result);
+        out.push_str("\n\n");
+    }
+    if !summary.changes.is_empty() {
+        out.push_str("## Changes\n\n");
+        for change in summary.changes.iter().take(MAX_CHANGES) {
+            out.push_str("- ");
+            out.push_str(change);
+            out.push('\n');
+        }
+        if summary.changes.len() > MAX_CHANGES {
+            out.push_str(&format!(
+                "- (+{} more)\n",
+                summary.changes.len() - MAX_CHANGES
+            ));
+        }
+        out.push('\n');
+    }
+    if !summary.verification.is_empty() {
+        out.push_str("## Verification\n\n");
+        out.push_str(&summary.verification);
+        out.push_str("\n\n");
+    }
+    if !summary.next.is_empty() {
+        out.push_str("## Next\n\n");
+        out.push_str(&summary.next);
+        out.push('\n');
+    }
+    out.trim_end().to_string()
+}
+
+/// Bounded fallback used by agents that did not send the structured block:
+/// the last paragraph of the conversation, without the marker or its opening
+/// fence. A partial block still yields readable text instead of being lost.
+fn render_fallback(text: &str) -> String {
+    let body = match text.rfind(SUMMARY_OPEN) {
+        Some(start) => &text[start + SUMMARY_OPEN.len()..],
+        None => text,
+    };
+    let body = body.trim_matches(|character: char| character == '`' || character.is_whitespace());
+    let paragraph = body
+        .rsplit("\n\n")
+        .find(|paragraph| !paragraph.trim().is_empty())
+        .unwrap_or(body)
+        .trim();
+    if paragraph.is_empty() {
+        return "The agent produced no output.".to_string();
+    }
+    format!("## Last message\n\n{paragraph}")
+}
+
+/// Cuts `text` to at most `max` bytes without splitting a UTF-8 character,
+/// adding an ellipsis when something was dropped.
+fn truncate_note(text: &str, max: usize) -> String {
+    if text.len() <= max {
+        return text.to_string();
+    }
+    let limit = max.saturating_sub('…'.len_utf8());
+    let mut end = limit.min(text.len());
+    while end > 0 && !text.is_char_boundary(end) {
+        end -= 1;
+    }
+    let mut out = text[..end].trim_end().to_string();
+    out.push('…');
+    out
 }
 
 /// Session id stored when an attempt fails before ACP creates a session.
@@ -394,7 +617,8 @@ pub fn record_result(
 #[cfg(test)]
 mod tests {
     use crate::db::repository::{
-        DependencyRepository, NoteRepository, ProjectRepository, RepositoryPolicy, TaskRepository,
+        DependencyRepository, NoteRepository, ProjectRepository, RepositoryPolicy, RunRepository,
+        TaskRepository,
     };
     use crate::db::stub::StubRepository;
     use crate::domain::agent_run::AgentRunStatus;
@@ -451,6 +675,40 @@ mod tests {
         assert_eq!(history[0].status, AgentRunStatus::Finished);
         assert_eq!(history[0].transcript_path.as_deref(), Some("/tmp/1.jsonl"));
         assert_eq!(repo.list_task_notes(task_id).unwrap().len(), 1);
+    }
+
+    #[test]
+    fn finishing_twice_does_not_duplicate_the_closing_note() {
+        let (repo, _workspace, project_id, version_id) = project_with_working_dir();
+        let task_id = task(&repo, project_id, version_id);
+        let run = super::begin(&repo, task_id, "claude", "sess-1").unwrap();
+        let run_id = run.id.unwrap();
+        let outcome = super::RunOutcome::finished("end_turn");
+        let note = super::closing_note("claude", &outcome, "done", false, run_id, None);
+
+        super::finish(
+            &repo,
+            run_id,
+            AgentRunStatus::Finished,
+            Some("end_turn"),
+            "summary",
+            &note,
+        )
+        .unwrap();
+        super::finish(
+            &repo,
+            run_id,
+            AgentRunStatus::Finished,
+            Some("end_turn"),
+            "summary",
+            "a second note must be ignored",
+        )
+        .unwrap();
+
+        let notes = repo.list_task_notes(task_id).unwrap();
+        assert_eq!(notes.len(), 1, "{notes:?}");
+        assert_eq!(notes[0].content, note);
+        assert_eq!(repo.list_agent_runs(task_id).unwrap().len(), 1);
     }
 
     #[test]
@@ -628,13 +886,31 @@ mod tests {
 mod closing_tests {
     use crate::domain::agent_run::{AgentRunStatus, RunOutcome};
 
-    use super::{closing_note, closing_status, closing_summary};
+    use super::{MAX_NOTE_BYTES, SUMMARY_FENCE, closing_note, closing_status, closing_summary};
+
+    const RUN_ID: i64 = 7;
+    const TRANSCRIPT: &str = "/data/runs/7.jsonl";
+
+    fn note(agent: &str, outcome: &RunOutcome, text: &str, cancel: bool) -> String {
+        closing_note(agent, outcome, text, cancel, RUN_ID, Some(TRANSCRIPT))
+    }
+
+    fn structured(result: &str, changes: &[&str], verification: &str, next: &str) -> String {
+        let mut changes_block = String::new();
+        for change in changes {
+            changes_block.push_str(&format!("- {change}\n"));
+        }
+        format!(
+            "Working on it.\n\n```{SUMMARY_FENCE}\nresult: {result}\nchanges:\n{changes_block}verification: {verification}\nnext: {next}\n```"
+        )
+    }
 
     #[test]
-    fn finished_note_names_the_agent_and_the_stop_reason() {
+    fn finished_note_names_the_agent_the_stop_reason_and_the_run() {
         let outcome = RunOutcome::finished("end_turn");
-        let note = closing_note("claude", &outcome, "Implemented the task.", false);
+        let note = note("claude", &outcome, "Implemented the task.", false);
         assert!(note.contains("Agent run finished with claude (end_turn)"));
+        assert!(note.contains("Run #7 · transcript: /data/runs/7.jsonl"));
         assert!(note.contains("Implemented the task."));
         assert_eq!(
             closing_status(&outcome, false),
@@ -645,7 +921,7 @@ mod closing_tests {
     #[test]
     fn cancelled_note_says_so_and_keeps_the_partial_output() {
         let outcome = RunOutcome::finished("cancelled");
-        let note = closing_note("claude", &outcome, "partial", true);
+        let note = note("claude", &outcome, "partial", true);
         assert!(note.contains("cancelled"));
         assert!(note.contains("partial"));
         assert_eq!(
@@ -660,20 +936,137 @@ mod closing_tests {
 
     #[test]
     fn a_cancel_requested_turn_is_noted_as_cancelled_even_if_the_agent_ends_it() {
-        let note = closing_note("claude", &RunOutcome::finished("end_turn"), "", true);
+        let note = note("claude", &RunOutcome::finished("end_turn"), "", true);
         assert!(note.contains("cancelled"));
         assert!(!note.contains("finished"));
     }
 
     #[test]
     fn failed_and_empty_turns_still_produce_a_readable_note() {
-        let failed = closing_note("gemini", &RunOutcome::failed("the agent exited"), "", false);
+        let failed = note("gemini", &RunOutcome::failed("the agent exited"), "", false);
         assert!(failed.contains("Agent run failed with gemini: the agent exited"));
         assert!(failed.contains("no output"));
         assert_eq!(
             closing_status(&RunOutcome::failed("x"), false),
             (AgentRunStatus::Failed, None)
         );
+    }
+
+    #[test]
+    fn a_structured_summary_is_rendered_under_predictable_headings() {
+        let text = format!(
+            "some work\n\n```{SUMMARY_FENCE}\nresult: All checks pass.\nchanges:\n- Added the parser\n- Bounded the note\nverification: cargo test\nnext: none\n```"
+        );
+        let note = note("claude", &RunOutcome::finished("end_turn"), &text, false);
+        assert!(note.contains("## Result\n\nAll checks pass."), "{note}");
+        assert!(
+            note.contains("## Changes\n\n- Added the parser\n- Bounded the note"),
+            "{note}"
+        );
+        assert!(note.contains("## Verification\n\ncargo test"), "{note}");
+        assert!(note.contains("## Next\n\nnone"), "{note}");
+        assert!(!note.contains(SUMMARY_FENCE), "{note}");
+    }
+
+    #[test]
+    fn the_last_structured_block_wins_and_changes_are_capped() {
+        let first = structured("First", &["old"], "old", "old");
+        let last = structured(
+            "Second",
+            ["a", "b", "c", "d", "e", "f", "g"].as_slice(),
+            "cargo test",
+            "none",
+        );
+        let note = note(
+            "claude",
+            &RunOutcome::finished("end_turn"),
+            &format!("{first}\n{last}"),
+            false,
+        );
+        assert!(note.contains("Second"), "{note}");
+        assert!(!note.contains("First"), "{note}");
+        assert!(note.contains("- e"), "{note}");
+        assert!(!note.contains("- f"), "{note}");
+        assert!(note.contains("(+2 more)"), "{note}");
+    }
+
+    #[test]
+    fn spanish_keys_are_accepted_too() {
+        let text = format!(
+            "```{SUMMARY_FENCE}\nresultado: Listo\ncambios:\n- Uno\nverificación: pnpm test\npendiente: nada\n```"
+        );
+        let note = note("claude", &RunOutcome::finished("end_turn"), &text, false);
+        assert!(note.contains("## Result\n\nListo"), "{note}");
+        assert!(note.contains("## Changes\n\n- Uno"), "{note}");
+        assert!(note.contains("## Verification\n\npnpm test"), "{note}");
+        assert!(note.contains("## Next\n\nnada"), "{note}");
+    }
+
+    #[test]
+    fn a_missing_block_falls_back_to_the_last_paragraph() {
+        let text = "first paragraph\n\nsecond paragraph over\nseveral lines\n";
+        let note = note("claude", &RunOutcome::finished("end_turn"), text, false);
+        assert!(note.contains("## Last message"), "{note}");
+        assert!(
+            note.contains("second paragraph over\nseveral lines"),
+            "{note}"
+        );
+        assert!(!note.contains("first paragraph"), "{note}");
+    }
+
+    #[test]
+    fn an_unterminated_block_still_yields_readable_text() {
+        let text = format!("done\n\n```{SUMMARY_FENCE}\nresult: Half written");
+        let note = note("claude", &RunOutcome::finished("end_turn"), &text, false);
+        assert!(note.contains("Half written"), "{note}");
+        assert!(!note.contains(SUMMARY_FENCE), "{note}");
+    }
+
+    #[test]
+    fn the_note_never_exceeds_the_limit_nor_splits_unicode() {
+        let text = "✓ trabajado ".repeat(10_000);
+        let note = note("claude", &RunOutcome::finished("end_turn"), &text, false);
+        assert!(note.len() <= MAX_NOTE_BYTES, "note is {} bytes", note.len());
+        assert!(note.ends_with('…'), "{note}");
+        assert!(note.is_char_boundary(note.len()));
+    }
+
+    #[test]
+    fn a_structured_note_is_brief_for_a_very_long_session() {
+        let changes = (0..40).map(|n| format!("change {n}"));
+        let mut text = String::new();
+        for paragraph in 0..200 {
+            text.push_str(&format!("paragraph {paragraph}\n\n"));
+        }
+        text.push_str(&format!("```{SUMMARY_FENCE}\nresult: ok\nchanges:\n"));
+        for change in changes {
+            text.push_str(&format!("- {change}\n"));
+        }
+        text.push_str("verification: cargo test\nnext: none\n```");
+        let note = note("claude", &RunOutcome::finished("end_turn"), &text, false);
+        assert!(note.len() <= MAX_NOTE_BYTES, "{}", note.len());
+        assert!(note.contains("## Verification"), "{note}");
+    }
+
+    #[test]
+    fn whitespace_only_output_is_reported_as_empty() {
+        let note = note("claude", &RunOutcome::finished("end_turn"), " \n\t ", false);
+        assert!(note.contains("no output"), "{note}");
+        assert!(!note.contains("## Last message"), "{note}");
+    }
+
+    #[test]
+    fn a_note_without_a_transcript_only_names_the_run() {
+        let note = closing_note(
+            "claude",
+            &RunOutcome::finished("end_turn"),
+            "done",
+            false,
+            RUN_ID,
+            None,
+        );
+        assert!(note.contains("Run #7"), "{note}");
+        assert!(!note.contains("transcript"), "{note}");
     }
 }
 

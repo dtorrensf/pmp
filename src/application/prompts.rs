@@ -65,12 +65,27 @@ pub fn implement_task(detail: &TaskDetail, dependencies: &DependencyView) -> Str
         "\n## PMP MCP server\n\n\
          This session has a `pmp` MCP server scoped to project #{}. Use it as the only way to read or change PMP data:\n\
          - `get_task`, `list_tasks`, `list_versions` and `get_task_dependencies` for context.\n\
-         - `add_task_note` for progress, decisions and verification evidence.\n\
+         - `add_task_note` only for milestones, decisions and verification evidence; never repeat progress chatter or the closing summary.\n\
          - `update_task_status` for status changes; `list_agent_runs` for previous attempts.\n\
          Never edit `pmp.db` or call the SQLite file directly. The TUI watches the same store and refreshes as you write.\n\
          PMP records the closing summary when this turn ends, so do not duplicate that summary as a note.\n\n",
         task.project_id
     ));
+    text.push_str(
+        "## Closing note\n\n\
+         End your final message with exactly this block, in this order. PMP turns it into the task\n\
+         note (1–2 KiB, changes capped at five bullets); everything before it stays in the run\n\
+         transcript:\n\n\
+         ```pmp-summary\n\
+         result: one line with the outcome\n\
+         changes:\n\
+         - up to five short bullets with the main changes\n\
+         verification: the tests and checks you ran\n\
+         next: what remains, or none\n\
+         ```\n\n\
+         Do not call `add_task_note` to repeat it, and do not log permission decisions as notes:\n\
+         the transcript already keeps them.\n\n",
+    );
     text.push_str(
         "## Workflow\n\n\
          1. Work only on this task; do not use claim_next_task for a different task.\n\
@@ -78,8 +93,9 @@ pub fn implement_task(detail: &TaskDetail, dependencies: &DependencyView) -> Str
          3. Read the relevant code and tests before changing anything.\n\
          4. Keep the change focused on the Context, Requirements and Benefits above.\n\
          5. Run the relevant tests and checks, including formatting and linting when available.\n\
-         6. Record progress, decisions and verification in a task note.\n\
-         7. Mark the task done only after the verification passes; otherwise leave it in progress and explain what remains.\n\n\
+         6. Record only milestones, decisions and verification evidence with `add_task_note`.\n\
+         7. Mark the task done only after the verification passes; otherwise leave it in progress and explain what remains.\n\
+         8. End the final message with the `pmp-summary` block described above.\n\n\
          Never bypass the PMP MCP server, the repository and its tests, or the user's review.",
     );
     text
@@ -194,9 +210,14 @@ mod tests {
             "`task_id`: 7",
             "pmp` MCP server scoped to project #1",
             "add_task_note",
+            "only for milestones",
             "update_task_status",
             "Never edit `pmp.db`",
             "closing summary",
+            "## Closing note",
+            "pmp-summary",
+            "up to five short bullets",
+            "changes capped at five bullets",
             "The MCP server needs prompts.",
             "Add annotations and output schemas.",
             "Clients can discover the contract.",
