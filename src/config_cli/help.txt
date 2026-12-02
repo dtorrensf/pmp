@@ -24,6 +24,7 @@ Settable keys:
   logging.file                       file name, or "" to disable
   agents.<name>.command              non-empty command
   agents.<name>.args                 TOML array, e.g. '["--stdio"]'
+  agents.<name>.model                model id announced by the agent, or ""
 
 Environment variables win over the file. `list` and `get` show the layer
 that produced each value (default, config.toml, theme.toml or environment).

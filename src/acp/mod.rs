@@ -22,6 +22,7 @@
 pub mod catalog;
 pub mod client;
 pub mod mcp;
+pub mod models;
 pub mod permissions;
 pub mod profiles;
 pub mod protocol;
@@ -34,12 +35,13 @@ pub use client::{
     SHUTDOWN_GRACE,
 };
 pub use mcp::{PMP_MCP_NAME, XDG_DATA_HOME_ENV, pmp_mcp_server};
+pub use models::{ModelChoice, ModelPicker, effective_model, resolve_requested};
 pub use permissions::{Allowlist, Decision, PermissionRequest, Rule};
 pub use protocol::{
     AgentCapabilities, AuthMethod, CancelNotification, ContentBlock, Implementation,
     InitializeResponse, McpCapabilities, McpServer, NewSessionRequest, PROTOCOL_VERSION, PlanEntry,
-    PromptCapabilities, PromptRequest, PromptResponse, SessionId, SessionUpdate,
-    SessionUpdateNotification, StopReason, ToolCallStatus, ToolKind,
+    PromptCapabilities, PromptRequest, PromptResponse, SessionConfigOption, SessionId,
+    SessionUpdate, SessionUpdateNotification, StopReason, ToolCallStatus, ToolKind,
 };
 pub use tasks::send_implement_task;
 pub use transport::{Incoming, RequestId, RpcError, TransportError};

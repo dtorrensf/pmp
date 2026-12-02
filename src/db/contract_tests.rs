@@ -1685,8 +1685,20 @@ fn agent_runs_are_listed_newest_first_and_keep_their_metadata() {
 
         repo.set_agent_run_transcript(first.id.unwrap(), "/tmp/1.jsonl")
             .unwrap();
+        assert!(first.model.is_none(), "{name}");
+        repo.set_agent_run_model(first.id.unwrap(), Some("sonnet"))
+            .unwrap();
         let fetched = repo.get_agent_run(first.id.unwrap()).unwrap();
         assert_eq!(fetched.transcript_path.as_deref(), Some("/tmp/1.jsonl"));
+        assert_eq!(fetched.model.as_deref(), Some("sonnet"), "{name}");
+        repo.set_agent_run_model(first.id.unwrap(), None).unwrap();
+        assert!(
+            repo.get_agent_run(first.id.unwrap())
+                .unwrap()
+                .model
+                .is_none(),
+            "{name}"
+        );
 
         let runs = repo.list_agent_runs(task_id).unwrap();
         assert_eq!(runs.len(), 2, "{name}");

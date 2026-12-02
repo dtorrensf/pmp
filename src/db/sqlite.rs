@@ -1051,6 +1051,21 @@ impl RunRepository for SqliteRepository {
         )
     }
 
+    fn set_agent_run_model(&self, run_id: i64, model: Option<&str>) -> Result<(), AppError> {
+        if let Some(model) = model {
+            if model.trim().is_empty() {
+                return Err(AppError::Validation(
+                    "agent run model cannot be empty".to_string(),
+                ));
+            }
+            validation::validate_text("agent run", "model", model)?;
+        }
+        self.update_agent_run(
+            "UPDATE agent_runs SET model = ?2 WHERE id = ?1",
+            params![run_id, model],
+        )
+    }
+
     fn attach_agent_run_workspace(
         &self,
         run_id: i64,
@@ -1510,25 +1525,26 @@ fn task_note_from_row(row: &Row) -> Result<TaskNote, rusqlite::Error> {
 
 /// Column list read by [`agent_run_from_row`], in the same order.
 const AGENT_RUN_COLUMNS: &str = "id, task_id, agent_profile, session_id, status, started_at,
-    finished_at, stop_reason, summary, transcript_path, repository_path, workspace_path,
+    finished_at, stop_reason, summary, transcript_path, model, repository_path, workspace_path,
     workspace_branch, base_commit, cleanup_state";
 
 fn agent_run_from_row(row: &Row) -> Result<AgentRun, rusqlite::Error> {
     let status: String = row.get(4)?;
     let status = AgentRunStatus::parse(&status)
         .ok_or_else(|| rusqlite::Error::InvalidColumnType(4, "status".to_string(), Type::Text))?;
-    let cleanup_state: Option<String> = row.get(14)?;
+    let model: Option<String> = row.get(10)?;
+    let cleanup_state: Option<String> = row.get(15)?;
     let cleanup_state = match cleanup_state {
         None => None,
         Some(value) => Some(CleanupState::parse(&value).ok_or_else(|| {
-            rusqlite::Error::InvalidColumnType(14, "cleanup_state".to_string(), Type::Text)
+            rusqlite::Error::InvalidColumnType(15, "cleanup_state".to_string(), Type::Text)
         })?),
     };
     let workspace = match (
-        row.get::<_, Option<String>>(10)?,
         row.get::<_, Option<String>>(11)?,
         row.get::<_, Option<String>>(12)?,
         row.get::<_, Option<String>>(13)?,
+        row.get::<_, Option<String>>(14)?,
         cleanup_state,
     ) {
         (Some(repository_path), Some(path), Some(branch), Some(base_commit), Some(state)) => {
@@ -1553,6 +1569,7 @@ fn agent_run_from_row(row: &Row) -> Result<AgentRun, rusqlite::Error> {
         stop_reason: row.get(7)?,
         summary: row.get(8)?,
         transcript_path: row.get(9)?,
+        model,
         workspace,
     })
 }

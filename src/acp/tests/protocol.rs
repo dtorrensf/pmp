@@ -7,9 +7,10 @@ use serde_json::{Value, json};
 
 use crate::acp::protocol::{
     AuthMethod, CLIENT_NAME, CLIENT_TITLE, CLIENT_VERSION, CancelNotification, ContentBlock,
-    InitializeRequest, InitializeResponse, McpServer, NewSessionRequest, PROTOCOL_VERSION,
-    PermissionOutcome, PromptRequest, RequestPermissionResponse, SessionId, SessionUpdate,
-    SessionUpdateNotification, StopReason, ToolCallStatus, ToolKind,
+    InitializeRequest, InitializeResponse, McpServer, NewSessionRequest, NewSessionResponse,
+    PROTOCOL_VERSION, PermissionOutcome, PromptRequest, RequestPermissionResponse, SessionId,
+    SessionUpdate, SessionUpdateNotification, SetSessionConfigOptionRequest, StopReason,
+    ToolCallStatus, ToolKind,
 };
 
 #[test]
@@ -367,4 +368,114 @@ fn session_ids_are_transparent_strings() {
         Value::String("sess_1".to_string())
     );
     assert_eq!(SessionId::from("sess_2"), SessionId::new("sess_2"));
+}
+
+#[test]
+fn new_session_response_parses_model_config_options_and_groups() {
+    let response: NewSessionResponse = serde_json::from_value(json!({
+        "sessionId": "sess-1",
+        "configOptions": [
+            {
+                "id": "mode",
+                "name": "Mode",
+                "category": "mode",
+                "type": "select",
+                "currentValue": "ask",
+                "options": [{ "value": "ask", "name": "Ask" }]
+            },
+            {
+                "id": "model",
+                "name": "Model",
+                "description": "Pick one",
+                "category": "model",
+                "type": "select",
+                "currentValue": "fast",
+                "options": [
+                    { "group": "speed", "name": "Speed", "options": [
+                        { "value": "fast", "name": "Fast", "description": "Quick" }
+                    ]},
+                    { "group": "power", "name": "Power", "options": [
+                        { "value": "strong", "name": "Strong" }
+                    ]}
+                ]
+            },
+            {
+                "configId": "brave",
+                "name": "Brave",
+                "type": "boolean",
+                "currentValue": false
+            }
+        ]
+    }))
+    .unwrap();
+    assert_eq!(response.session_id.as_str(), "sess-1");
+    assert_eq!(response.config_options.len(), 3);
+    let model = crate::acp::protocol::model_option(&response.config_options).unwrap();
+    assert_eq!(model.id, "model");
+    assert_eq!(model.category(), Some("model"));
+    assert_eq!(model.current_text(), Some("fast"));
+    let values = model.selectable_values();
+    assert_eq!(
+        values
+            .iter()
+            .map(|value| value.value.as_str())
+            .collect::<Vec<_>>(),
+        ["fast", "strong"]
+    );
+    assert_eq!(values[0].description.as_deref(), Some("Quick"));
+    assert_eq!(response.config_options[2].id, "brave");
+    assert_eq!(
+        response.config_options[2].current_value,
+        crate::acp::protocol::ConfigValue::Bool(false)
+    );
+}
+
+#[test]
+fn a_session_without_config_options_is_still_valid() {
+    let response: NewSessionResponse =
+        serde_json::from_value(json!({ "sessionId": "sess-1" })).unwrap();
+    assert!(response.config_options.is_empty());
+}
+
+#[test]
+fn set_config_option_uses_the_v1_request_shape() {
+    let value = serde_json::to_value(SetSessionConfigOptionRequest {
+        session_id: SessionId::new("sess-1"),
+        config_id: "model".to_string(),
+        value: "opus".to_string(),
+    })
+    .unwrap();
+    assert_eq!(
+        value,
+        json!({ "sessionId": "sess-1", "configId": "model", "value": "opus" })
+    );
+}
+
+#[test]
+fn config_option_update_is_parsed_from_a_session_update() {
+    let notification: SessionUpdateNotification = serde_json::from_value(json!({
+        "sessionId": "sess-1",
+        "update": {
+            "sessionUpdate": "config_option_update",
+            "configOptions": [{
+                "id": "model",
+                "name": "Model",
+                "category": "model",
+                "type": "select",
+                "currentValue": "opus",
+                "options": [
+                    { "value": "sonnet", "name": "Sonnet" },
+                    { "value": "opus", "name": "Opus" }
+                ]
+            }]
+        }
+    }))
+    .unwrap();
+    match &notification.update {
+        SessionUpdate::ConfigOptionUpdate { config_options } => {
+            assert_eq!(config_options[0].current_text(), Some("opus"));
+        }
+        other => panic!("expected a config option update, got {other:?}"),
+    }
+    assert_eq!(notification.update.kind(), "config_option_update");
 }

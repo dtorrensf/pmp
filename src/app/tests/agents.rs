@@ -9,8 +9,8 @@ use std::sync::Arc;
 use crossterm::event::{KeyCode, KeyModifiers};
 
 use crate::acp::{
-    AcpEvent, ContentBlock, PlanEntry, SessionId, SessionUpdate, SessionUpdateNotification,
-    ToolCallStatus, ToolKind,
+    AcpEvent, ContentBlock, ModelChoice, ModelPicker, PlanEntry, SessionId, SessionUpdate,
+    SessionUpdateNotification, ToolCallStatus, ToolKind,
 };
 use crate::config::AgentProfile;
 use crate::db::repository::{
@@ -122,6 +122,7 @@ fn profile(command: &str) -> AgentProfile {
         command: command.to_string(),
         args: Vec::new(),
         env: BTreeMap::new(),
+        model: None,
     }
 }
 
@@ -231,7 +232,7 @@ fn launching_a_run_opens_the_panel_and_follows_live_output() {
     );
 
     let session = SessionId::new("sess-1");
-    app.agent_session_started(session.clone());
+    app.agent_session_started(session.clone(), None);
     app.record_agent_event(chunk(session.as_str(), "first line\n"));
     assert_eq!(
         app.agent_panel_view().unwrap().active.unwrap().output,
@@ -424,7 +425,7 @@ fn ctrl_x_cancels_a_running_session_once() {
     let (_repo, mut app, task_id, _workspace) = ready_app(&[("claude", "unused")]);
     app.dispatch(Action::ImplementTask { task_id });
     let session = SessionId::new("sess-1");
-    app.agent_session_started(session.clone());
+    app.agent_session_started(session.clone(), None);
 
     assert!(app.handle_agent_key(KeyCode::Char('x'), KeyModifiers::CONTROL));
 
@@ -442,7 +443,7 @@ fn cancelling_while_starting_waits_for_the_session() {
     assert!(app.take_cancel_request().is_none());
 
     let session = SessionId::new("sess-1");
-    app.agent_session_started(session.clone());
+    app.agent_session_started(session.clone(), None);
 
     assert_eq!(app.agent_run().unwrap().state, AgentRunState::Cancelling);
     assert_eq!(app.take_cancel_request(), Some(session));
@@ -453,7 +454,7 @@ fn a_finished_turn_keeps_the_session_open_and_defers_the_note() {
     let (repo, mut app, task_id, _workspace) = ready_app(&[("claude", "unused")]);
     app.dispatch(Action::ImplementTask { task_id });
     let session = SessionId::new("sess-1");
-    app.agent_session_started(session.clone());
+    app.agent_session_started(session.clone(), None);
     repo.update_task_status(task_id, Status::InProgress)
         .unwrap();
 
@@ -488,7 +489,7 @@ fn a_failed_turn_closes_the_session_and_clears_the_run() {
     let (_repo, mut app, task_id, _workspace) = ready_app(&[("claude", "unused")]);
     app.dispatch(Action::ImplementTask { task_id });
     let session = SessionId::new("sess-1");
-    app.agent_session_started(session.clone());
+    app.agent_session_started(session.clone(), None);
 
     app.finish_agent_turn(&turn(
         task_id,
@@ -508,7 +509,7 @@ fn a_cancelled_turn_keeps_the_session_alive_for_a_follow_up() {
     let (_repo, mut app, task_id, _workspace) = ready_app(&[("claude", "unused")]);
     app.dispatch(Action::ImplementTask { task_id });
     let session = SessionId::new("sess-1");
-    app.agent_session_started(session.clone());
+    app.agent_session_started(session.clone(), None);
     assert!(app.handle_agent_key(KeyCode::Char('x'), KeyModifiers::CONTROL));
 
     app.finish_agent_turn(&turn(
@@ -528,7 +529,7 @@ fn a_cancelled_turn_keeps_the_session_alive_for_a_follow_up() {
 fn a_late_finish_for_another_session_is_ignored() {
     let (repo, mut app, task_id, _workspace) = ready_app(&[("claude", "unused")]);
     app.dispatch(Action::ImplementTask { task_id });
-    app.agent_session_started(SessionId::new("sess-1"));
+    app.agent_session_started(SessionId::new("sess-1"), None);
 
     app.finish_agent_turn(&finished(
         task_id,
@@ -583,7 +584,7 @@ fn the_agent_panel_tracks_plan_tools_output_and_scroll() {
     let (_repo, mut app, task_id, _workspace) = ready_app(&[("claude", "unused")]);
     app.dispatch(Action::ImplementTask { task_id });
     let session = SessionId::new("sess-1");
-    app.agent_session_started(session.clone());
+    app.agent_session_started(session.clone(), None);
     app.open_agent_panel(task_id);
 
     let notification = |update| AgentEvent {
@@ -661,7 +662,7 @@ fn closing_a_session_refreshes_an_open_panel() {
     let (repo, mut app, task_id, _workspace) = ready_app(&[("claude", "unused")]);
     app.dispatch(Action::ImplementTask { task_id });
     let session = SessionId::new("sess-1");
-    app.agent_session_started(session.clone());
+    app.agent_session_started(session.clone(), None);
     app.open_agent_panel(task_id);
     assert!(app.agent_panel_view().unwrap().history.is_empty());
     let run = repo
@@ -722,6 +723,71 @@ fn permission(
         reply,
     };
     (ask, answer)
+}
+
+fn model_picker() -> ModelPicker {
+    ModelPicker {
+        config_id: "model".to_string(),
+        current: Some("sonnet".to_string()),
+        choices: vec![
+            ModelChoice {
+                value: None,
+                label: "Agent default (sonnet)".to_string(),
+                description: None,
+            },
+            ModelChoice {
+                value: Some("sonnet".to_string()),
+                label: "Sonnet".to_string(),
+                description: None,
+            },
+            ModelChoice {
+                value: Some("opus".to_string()),
+                label: "Opus".to_string(),
+                description: Some("Most capable".to_string()),
+            },
+        ],
+    }
+}
+
+#[test]
+fn a_model_picker_chooses_a_value_and_hands_it_to_the_loop() {
+    let (_repo, mut app, task_id, _workspace) = ready_app(&[("claude", "unused")]);
+    app.dispatch(Action::ImplementTask { task_id });
+    let session = SessionId::new("sess-1");
+    app.agent_session_started(session.clone(), None);
+    app.request_model_choice(session.clone(), model_picker());
+
+    let picker = app.model_picker().expect("the picker opens");
+    assert_eq!(picker.task_id, task_id);
+    assert_eq!(picker.selected, 0);
+    assert_eq!(app.agent_run().unwrap().state, AgentRunState::ChoosingModel);
+
+    app.handle_agent_key(KeyCode::Down, KeyModifiers::NONE);
+    app.handle_agent_key(KeyCode::Down, KeyModifiers::NONE);
+    assert_eq!(app.model_picker().unwrap().selected, 2);
+    assert!(app.handle_agent_key(KeyCode::Enter, KeyModifiers::NONE));
+
+    assert!(app.model_picker().is_none());
+    assert_eq!(
+        app.take_model_choice(),
+        Some((session.clone(), Some("opus".to_string())))
+    );
+    app.agent_model_selected(&session, Some("opus".to_string()));
+    assert_eq!(app.agent_run().unwrap().model.as_deref(), Some("opus"));
+}
+
+#[test]
+fn cancelling_the_model_picker_closes_the_session_before_the_prompt() {
+    let (_repo, mut app, task_id, _workspace) = ready_app(&[("claude", "unused")]);
+    app.dispatch(Action::ImplementTask { task_id });
+    let session = SessionId::new("sess-1");
+    app.agent_session_started(session.clone(), None);
+    app.request_model_choice(session.clone(), model_picker());
+
+    assert!(app.handle_agent_key(KeyCode::Esc, KeyModifiers::NONE));
+    assert!(app.model_picker().is_none());
+    assert!(app.take_model_choice().is_none(), "nothing is applied");
+    assert_eq!(app.take_session_close(), Some(session));
 }
 
 #[test]
@@ -837,7 +903,7 @@ fn a_full_allowlist_allows_once_and_says_so() {
 fn ctrl_x_cancels_the_run_and_the_agent_gets_no_answer() {
     let (_repo, mut app, task_id, _workspace) = ready_app(&[("claude", "unused")]);
     app.dispatch(Action::ImplementTask { task_id });
-    app.agent_session_started(SessionId::new("sess-1"));
+    app.agent_session_started(SessionId::new("sess-1"), None);
     let (ask, mut answer) = permission("sess-1", task_id, 1, "execute");
     app.record_permission_ask(ask);
 
@@ -856,7 +922,7 @@ fn the_follow_up_box_edits_and_queues_while_the_agent_works() {
     let (_repo, mut app, task_id, _workspace) = ready_app(&[("claude", "unused")]);
     app.dispatch(Action::ImplementTask { task_id });
     let session = SessionId::new("sess-1");
-    app.agent_session_started(session.clone());
+    app.agent_session_started(session.clone(), None);
 
     assert!(app.handle_agent_key(KeyCode::Char('i'), KeyModifiers::NONE));
     assert!(app.agent_panel_view().unwrap().follow_up.unwrap().focused);
@@ -903,7 +969,7 @@ fn a_follow_up_sent_after_a_turn_starts_the_next_one_immediately() {
     let (_repo, mut app, task_id, _workspace) = ready_app(&[("claude", "unused")]);
     app.dispatch(Action::ImplementTask { task_id });
     let session = SessionId::new("sess-1");
-    app.agent_session_started(session.clone());
+    app.agent_session_started(session.clone(), None);
     app.finish_agent_turn(&finished(task_id, &session, 7, "first turn"));
     assert_eq!(app.agent_run().unwrap().state, AgentRunState::WaitingReply);
 
@@ -924,7 +990,7 @@ fn ctrl_d_asks_the_loop_to_close_the_session_and_esc_keeps_it() {
     let (_repo, mut app, task_id, _workspace) = ready_app(&[("claude", "unused")]);
     app.dispatch(Action::ImplementTask { task_id });
     let session = SessionId::new("sess-1");
-    app.agent_session_started(session.clone());
+    app.agent_session_started(session.clone(), None);
 
     assert!(app.handle_agent_key(KeyCode::Char('i'), KeyModifiers::NONE));
     assert!(app.handle_agent_key(KeyCode::Esc, KeyModifiers::NONE));
@@ -947,7 +1013,7 @@ fn ctrl_d_asks_the_loop_to_close_the_session_and_esc_keeps_it() {
 fn a_follow_up_that_cannot_be_sent_clears_the_closed_run() {
     let (_repo, mut app, task_id, _workspace) = ready_app(&[("claude", "unused")]);
     app.dispatch(Action::ImplementTask { task_id });
-    app.agent_session_started(SessionId::new("sess-1"));
+    app.agent_session_started(SessionId::new("sess-1"), None);
     app.open_agent_panel(task_id);
 
     app.agent_follow_up_failed("the agent session is closed");

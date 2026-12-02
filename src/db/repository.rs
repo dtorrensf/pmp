@@ -260,6 +260,10 @@ pub trait RunRepository {
     /// begun before the launch, when the session does not exist yet.
     fn set_agent_run_session(&self, run_id: i64, session_id: &str) -> Result<(), AppError>;
 
+    /// Records the effective model chosen for the session (C21). `None`
+    /// clears it, e.g. when the agent announced no model selector.
+    fn set_agent_run_model(&self, run_id: i64, model: Option<&str>) -> Result<(), AppError>;
+
     /// Records the isolated workspace of a run and marks it `active`.
     fn attach_agent_run_workspace(
         &self,

@@ -68,6 +68,10 @@ pub struct App {
     active_run: Option<AgentRun>,
     /// Profile picker open while choosing the agent for a validated run.
     agent_picker: Option<AgentPicker>,
+    /// Model picker open before the first prompt of a session (C21).
+    model_picker: Option<agents::ModelPickerState>,
+    /// Model choice the loop must apply before starting the first turn.
+    pending_model_choice: Option<(SessionId, Option<String>)>,
     /// Session panel open for one task, with its persisted history.
     agent_panel: Option<agents::AgentPanel>,
     /// Validated run waiting for the loop to launch it.
@@ -127,6 +131,8 @@ impl App {
             agent_profiles: BTreeMap::new(),
             active_run: None,
             agent_picker: None,
+            model_picker: None,
+            pending_model_choice: None,
             agent_panel: None,
             pending_agent_request: None,
             pending_cancel: None,

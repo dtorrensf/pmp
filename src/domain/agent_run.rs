@@ -175,6 +175,9 @@ pub struct AgentRun {
     /// JSONL file with the streamed `session/update` notifications, under
     /// `<data dir>/runs/`. `None` when the transcript could not be written.
     pub transcript_path: Option<String>,
+    /// Effective model selected for the session, when the agent announced a
+    /// model selector. `None` keeps the agent's own default.
+    pub model: Option<String>,
     /// The worktree, branch and base commit the run worked on. `None` for
     /// runs that never got a workspace.
     pub workspace: Option<RunWorkspace>,
@@ -196,6 +199,7 @@ mod tests {
             stop_reason: Some("end_turn".to_string()),
             summary: Some("Agent run finished with claude (end_turn)".to_string()),
             transcript_path: Some("/data/pmp/runs/1.jsonl".to_string()),
+            model: Some("sonnet".to_string()),
             workspace: None,
         }
     }
@@ -239,5 +243,6 @@ mod tests {
         assert_eq!(json["task_id"], 7);
         assert_eq!(json["agent_profile"], "claude");
         assert_eq!(json["transcript_path"], "/data/pmp/runs/1.jsonl");
+        assert_eq!(json["model"], "sonnet");
     }
 }

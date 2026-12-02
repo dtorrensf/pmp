@@ -195,6 +195,126 @@ async fn new_session_rejects_a_working_directory_that_is_not_one() {
 }
 
 #[tokio::test]
+async fn session_response_exposes_the_announced_config_options() {
+    let (client, agent) = sim::spawn(SimOptions {
+        config_options: vec![json!({
+            "id": "model",
+            "name": "Model",
+            "category": "model",
+            "type": "select",
+            "currentValue": "sonnet",
+            "options": [
+                { "value": "sonnet", "name": "Sonnet" },
+                { "value": "opus", "name": "Opus" }
+            ]
+        })],
+        ..SimOptions::default()
+    })
+    .await;
+    client.initialize().await.unwrap();
+    let workspace = workspace();
+    let response = client.new_session_response(workspace.path()).await.unwrap();
+    assert_eq!(response.session_id.as_str(), "sess-sim");
+    let model = crate::acp::protocol::model_option(&response.config_options).unwrap();
+    assert_eq!(model.current_text(), Some("sonnet"));
+    assert_eq!(
+        agent.session_params().unwrap()["cwd"],
+        workspace.path().to_string_lossy().as_ref()
+    );
+    client.shutdown().await;
+}
+
+#[tokio::test]
+async fn set_config_option_sends_the_model_and_returns_the_full_state() {
+    let (client, agent) = sim::spawn(SimOptions {
+        config_options: vec![json!({
+            "id": "model",
+            "name": "Model",
+            "category": "model",
+            "type": "select",
+            "currentValue": "sonnet",
+            "options": [
+                { "value": "sonnet", "name": "Sonnet" },
+                { "value": "opus", "name": "Opus" }
+            ]
+        })],
+        ..SimOptions::default()
+    })
+    .await;
+    client.initialize().await.unwrap();
+    let workspace = workspace();
+    let session = client.new_session(workspace.path()).await.unwrap();
+
+    let options = client
+        .set_config_option(&session, "model", "opus")
+        .await
+        .unwrap();
+    let sent = agent.set_config_params();
+    assert_eq!(sent.len(), 1);
+    assert_eq!(sent[0]["sessionId"], session.as_str());
+    assert_eq!(sent[0]["configId"], "model");
+    assert_eq!(sent[0]["value"], "opus");
+    assert_eq!(
+        crate::acp::protocol::model_option(&options)
+            .unwrap()
+            .current_text(),
+        Some("opus")
+    );
+    client.shutdown().await;
+}
+
+#[tokio::test]
+async fn an_agent_error_setting_the_model_is_reported() {
+    let (client, _agent) = sim::spawn(SimOptions {
+        config_options: vec![json!({
+            "id": "model",
+            "name": "Model",
+            "category": "model",
+            "type": "select",
+            "currentValue": "sonnet",
+            "options": [
+                { "value": "sonnet", "name": "Sonnet" },
+                { "value": "opus", "name": "Opus" }
+            ]
+        })],
+        fail_set_config: Some("unknown model".to_string()),
+        ..SimOptions::default()
+    })
+    .await;
+    client.initialize().await.unwrap();
+    let workspace = workspace();
+    let session = client.new_session(workspace.path()).await.unwrap();
+    let error = client
+        .set_config_option(&session, "model", "opus")
+        .await
+        .expect_err("the agent rejected the change");
+    assert!(error.user_message().contains("unknown model"), "{error:?}");
+    client.shutdown().await;
+}
+
+#[tokio::test]
+async fn set_config_option_rejects_blank_ids_and_values_without_contacting_the_agent() {
+    let (client, agent) = sim::spawn(SimOptions::default()).await;
+    client.initialize().await.unwrap();
+    let workspace = workspace();
+    let session = client.new_session(workspace.path()).await.unwrap();
+    assert!(
+        client
+            .set_config_option(&session, "  ", "opus")
+            .await
+            .is_err()
+    );
+    assert!(
+        client
+            .set_config_option(&session, "model", " ")
+            .await
+            .is_err()
+    );
+    assert!(agent.set_config_params().is_empty());
+    client.shutdown().await;
+}
+
+#[tokio::test]
 async fn prompt_streams_updates_in_order_and_returns_the_stop_reason() {
     let options = SimOptions {
         updates: vec![

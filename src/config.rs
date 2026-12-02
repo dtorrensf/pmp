@@ -343,6 +343,10 @@ pub struct AgentProfile {
     pub args: Vec<String>,
     /// Extra environment variables for the agent process.
     pub env: BTreeMap<String, String>,
+    /// Optional default model, applied to every new session of this profile.
+    /// It must be one of the models the agent announces; otherwise the run is
+    /// refused before the prompt. `None` keeps the agent's own default.
+    pub model: Option<String>,
 }
 
 /// `None` for a missing file, the parsed value for a valid one; a malformed
@@ -422,6 +426,10 @@ fn agent_profiles(raw: BTreeMap<String, RawAgent>) -> BTreeMap<String, AgentProf
                 command,
                 args: raw.args,
                 env: raw.env,
+                model: raw
+                    .model
+                    .map(|model| model.trim().to_string())
+                    .filter(|model| !model.is_empty()),
             },
         );
     }
@@ -476,6 +484,7 @@ struct RawAgent {
     command: Option<String>,
     args: Vec<String>,
     env: BTreeMap<String, String>,
+    model: Option<String>,
 }
 
 #[cfg(test)]
@@ -563,6 +572,7 @@ mod tests {
             command = "claude-code-acp"
             args = ["--stdio"]
             env = { KEY = "value" }
+            model = " sonnet "
         "##;
         let config = Config::from_sources(Some(file), None, no_env);
 
@@ -574,6 +584,7 @@ mod tests {
             config.appearance.tokens.get("accent").map(String::as_str),
             Some("#7aa2f7")
         );
+        assert_eq!(config.agents["claude"].model.as_deref(), Some("sonnet"));
         assert_eq!(
             config.database.busy.busy_timeout,
             Duration::from_millis(1_500)
@@ -742,6 +753,10 @@ mod tests {
             "the profile without a command is skipped"
         );
         assert_eq!(config.agents["good"].command, "agent");
+        assert!(
+            config.agents["good"].model.is_none(),
+            "a missing model keeps the agent default"
+        );
     }
 
     #[test]

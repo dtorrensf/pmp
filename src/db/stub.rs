@@ -990,6 +990,7 @@ impl RunRepository for StubRepository {
             stop_reason: None,
             summary: None,
             transcript_path: None,
+            model: None,
             workspace: None,
         };
         self.agent_runs
@@ -1028,6 +1029,24 @@ impl RunRepository for StubRepository {
             .find(|run| run.id == Some(run_id))
             .ok_or(AppError::NotFound)?;
         run.session_id = session_id.to_string();
+        Ok(())
+    }
+
+    fn set_agent_run_model(&self, run_id: i64, model: Option<&str>) -> Result<(), AppError> {
+        if let Some(model) = model {
+            if model.trim().is_empty() {
+                return Err(AppError::Validation(
+                    "agent run model cannot be empty".to_string(),
+                ));
+            }
+            validation::validate_text("agent run", "model", model)?;
+        }
+        let mut runs = self.agent_runs.lock().unwrap_or_else(|e| e.into_inner());
+        let run = runs
+            .iter_mut()
+            .find(|run| run.id == Some(run_id))
+            .ok_or(AppError::NotFound)?;
+        run.model = model.map(str::to_string);
         Ok(())
     }
 

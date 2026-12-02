@@ -365,6 +365,10 @@ impl crate::db::repository::RunRepository for FailingRepository {
         unimplemented!()
     }
 
+    fn set_agent_run_model(&self, _: i64, _: Option<&str>) -> Result<(), AppError> {
+        unimplemented!()
+    }
+
     fn attach_agent_run_workspace(
         &self,
         _: i64,

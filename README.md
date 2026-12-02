@@ -157,6 +157,12 @@ metadata that no longer match Git.
 PMP runs one agent at a time in the TUI. Each run still gets its own worktree,
 so concurrent runs can be added later without sharing files.
 
+After the session exists, PMP reads the models the agent announces
+(`configOptions`, category `model`). If there is more than one and the profile
+has no `model`, a picker offers **Agent default** and every announced model
+before the first prompt; the choice is kept for follow-ups and recorded in the
+run history. A profile `model` or `pmp task run --model <id>` skips the picker.
+
 The ACP `session/new` request also injects a `pmp` MCP server: the same `pmp`
 executable, the same SQLite database and `--project <id>`, so the agent can
 read dependencies, add progress notes and update the task through the official
@@ -227,6 +233,7 @@ The same implementation flow is available without the TUI:
 pmp task run 42 --agent claude              # readable progress on stdout
 pmp task run 42 --agent codex --json        # one JSON object per line
 pmp task run 42 --agent claude --allow-permissions
+pmp task run 42 --agent claude --model opus     # override the model for this run
 pmp task runs 42                            # runs of a task, with their worktrees
 pmp task cleanup 7                          # remove a finished run's worktree
 pmp task cleanup 7 --delete-branch --discard-commits
@@ -286,6 +293,7 @@ file = "pmp.log"     # relative to the logs directory; empty disables it
 [agents.claude]      # profiles the ACP client can launch
 command = "claude-agent-acp"
 env = { ANTHROPIC_API_KEY = "..." }   # optional; hidden from pmp config
+model = "sonnet-4.5"                  # optional default model
 ```
 
 Precedence, lowest to highest: built-in defaults, the legacy `theme.toml`, this

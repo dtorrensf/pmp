@@ -49,6 +49,8 @@ pub const HELP: &str = include_str!("task_cli/help.txt");
 pub struct Options {
     pub task_id: i64,
     pub agent: String,
+    /// Per-run model override, applied instead of the profile default (C21).
+    pub model: Option<String>,
     pub json: bool,
     pub allow_permissions: bool,
 }
@@ -92,6 +94,7 @@ pub fn parse_args(args: &[String]) -> Result<Invocation, String> {
 
     let mut task_id = None;
     let mut agent = None;
+    let mut model = None;
     let mut json = false;
     let mut allow_permissions = false;
     let mut rest = args[1..].iter();
@@ -110,6 +113,16 @@ pub fn parse_args(args: &[String]) -> Result<Invocation, String> {
             option if option.starts_with("--agent=") => {
                 let value = option.trim_start_matches("--agent=");
                 set_agent(&mut agent, value)?;
+            }
+            "--model" => {
+                let value = rest
+                    .next()
+                    .ok_or_else(|| "--model needs a model id".to_string())?;
+                set_model(&mut model, value)?;
+            }
+            option if option.starts_with("--model=") => {
+                let value = option.trim_start_matches("--model=");
+                set_model(&mut model, value)?;
             }
             option if option.starts_with('-') => {
                 return Err(format!("unknown task run option '{option}'"));
@@ -134,6 +147,7 @@ pub fn parse_args(args: &[String]) -> Result<Invocation, String> {
     Ok(Invocation::Run(Options {
         task_id,
         agent,
+        model,
         json,
         allow_permissions,
     }))
@@ -205,6 +219,21 @@ fn parse_id(value: &str, what: &str) -> Result<i64, String> {
         return Err(format!("the {what} id must be a positive integer"));
     }
     Ok(parsed)
+}
+
+fn set_model(slot: &mut Option<String>, value: &str) -> Result<(), String> {
+    if slot.is_some() {
+        return Err("--model can be given only once".to_string());
+    }
+    let value = value.trim();
+    if value.is_empty() {
+        return Err("--model needs a non-empty model id".to_string());
+    }
+    if value.chars().any(char::is_whitespace) {
+        return Err("--model must be a single value, without spaces".to_string());
+    }
+    *slot = Some(value.to_string());
+    Ok(())
 }
 
 fn set_agent(slot: &mut Option<String>, value: &str) -> Result<(), String> {
@@ -340,11 +369,16 @@ where
             return 2;
         }
     };
-    let profile = config
+    let mut profile = config
         .agents
         .get(&options.agent)
         .cloned()
         .expect("prepare_run resolved the profile");
+    if let Some(model) = &options.model {
+        // A per-run override wins over the profile default; `start_task`
+        // validates it against what the agent announces before any prompt.
+        profile.model = Some(model.clone());
+    }
 
     let (sender, mut receiver) = unbounded_channel();
     let mut sessions = AgentSessions::new(sender)
@@ -352,7 +386,7 @@ where
         .with_worktrees_dir(data_dir.join("worktrees"))
         .with_mcp_data_dir(data_dir.to_path_buf());
 
-    let started = match sessions
+    let mut started = match sessions
         .start_task(&options.agent, &profile, &prepared, repo.clone())
         .await
     {
@@ -364,6 +398,26 @@ where
         }
     };
     let session = started.session.clone();
+    // A headless run has no picker: when the agent announces models and no
+    // default or --model was given, keep the agent's current one and record it
+    // before the first prompt.
+    if started.model_picker.is_some() {
+        match sessions.apply_model(&session, None).await {
+            Ok(model) => started.model = model,
+            Err(error) => {
+                report_error(out, err, options.json, &error);
+                sessions.close(&session).await;
+                sessions.cancel_all().await;
+                return 1;
+            }
+        }
+        if let Err(error) = sessions.begin_prompt(&session) {
+            report_error(out, err, options.json, &error);
+            sessions.close(&session).await;
+            sessions.cancel_all().await;
+            return 1;
+        }
+    }
     report_start(out, options.json, &prepared, &options.agent, &started);
 
     let signal = tokio::signal::ctrl_c();
@@ -502,6 +556,7 @@ fn report_start<W: Write>(
                 "agent": agent,
                 "session": started.session.as_str(),
                 "run_id": started.run_id,
+                "model": started.model,
                 "workspace": workspace_json(workspace),
             }),
         );
@@ -518,6 +573,9 @@ fn report_start<W: Write>(
             workspace.branch,
             short_sha(&workspace.base_commit)
         );
+        if let Some(model) = &started.model {
+            let _ = writeln!(out, "model: {model}");
+        }
         let _ = out.flush();
     }
 }

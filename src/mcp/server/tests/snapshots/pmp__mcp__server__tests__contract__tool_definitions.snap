@@ -1829,6 +1829,13 @@ expression: tools
                 "null"
               ]
             },
+            "model": {
+              "description": "Effective model selected for the session, when the agent announced a\nmodel selector. `None` keeps the agent's own default.",
+              "type": [
+                "string",
+                "null"
+              ]
+            },
             "session_id": {
               "description": "ACP session id reported by the agent.",
               "type": "string"

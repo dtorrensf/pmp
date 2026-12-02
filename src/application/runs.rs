@@ -134,6 +134,16 @@ pub fn attach_session(repo: &dyn Repository, run_id: i64, session: &str) -> Resu
     repo.set_agent_run_session(run_id, session)
 }
 
+/// Records the effective model of a run (C21). `None` clears it when the agent
+/// announced no model selector.
+pub fn attach_model(
+    repo: &dyn Repository,
+    run_id: i64,
+    model: Option<&str>,
+) -> Result<(), AppError> {
+    repo.set_agent_run_model(run_id, model)
+}
+
 /// Closes a run that could not start, with the actionable reason. Its
 /// workspace is released when nothing was done in it, and kept otherwise.
 pub fn fail_run(

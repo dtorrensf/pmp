@@ -55,6 +55,12 @@ pub struct SimOptions {
     pub die_on_prompt: bool,
     /// Never answer anything (an agent that hangs).
     pub hang: bool,
+    /// Configuration options returned by `session/new` (C21). The simulated
+    /// agent applies `session/set_config_option` to this same list.
+    pub config_options: Vec<Value>,
+    /// Answer `session/set_config_option` with this error instead of applying
+    /// the change.
+    pub fail_set_config: Option<String>,
 }
 
 impl Default for SimOptions {
@@ -72,6 +78,8 @@ impl Default for SimOptions {
             garbage_on_prompt: None,
             die_on_prompt: false,
             hang: false,
+            config_options: Vec::new(),
+            fail_set_config: None,
         }
     }
 }
@@ -123,6 +131,7 @@ pub struct SimAgent {
     cancelled: Arc<AtomicBool>,
     session_params: Arc<Mutex<Option<Value>>>,
     prompt_params: Arc<Mutex<Option<Value>>>,
+    set_config_params: Arc<Mutex<Vec<Value>>>,
 }
 
 impl SimAgent {
@@ -151,6 +160,14 @@ impl SimAgent {
     /// Parameters of the last `session/prompt`, including its content blocks.
     pub fn prompt_params(&self) -> Option<Value> {
         self.prompt_params
+            .lock()
+            .unwrap_or_else(|poison| poison.into_inner())
+            .clone()
+    }
+
+    /// Every `session/set_config_option` request the client sent, in order.
+    pub fn set_config_params(&self) -> Vec<Value> {
+        self.set_config_params
             .lock()
             .unwrap_or_else(|poison| poison.into_inner())
             .clone()
@@ -187,38 +204,42 @@ impl SimAgent {
         let cancelled = Arc::new(AtomicBool::new(false));
         let session_params = Arc::new(Mutex::new(None));
         let prompt_params = Arc::new(Mutex::new(None));
-        let handle = tokio::spawn(run(
-            BufReader::new(reader),
-            writer,
-            options,
-            Arc::clone(&answers),
-            Arc::clone(&cancelled),
-            Arc::clone(&session_params),
-            Arc::clone(&prompt_params),
-        ));
+        let set_config_params = Arc::new(Mutex::new(Vec::new()));
+        let observed = Observations {
+            answers: Arc::clone(&answers),
+            cancelled: Arc::clone(&cancelled),
+            session_params: Arc::clone(&session_params),
+            prompt_params: Arc::clone(&prompt_params),
+            set_config_params: Arc::clone(&set_config_params),
+        };
+        let handle = tokio::spawn(run(BufReader::new(reader), writer, options, observed));
         Self {
             handle: Some(handle),
             answers,
             cancelled,
             session_params,
             prompt_params,
+            set_config_params,
         }
     }
 }
 
-async fn run<R, W>(
-    mut reader: R,
-    mut writer: W,
-    options: SimOptions,
+/// What the simulated agent observed, shared with the test handle.
+struct Observations {
     answers: Arc<Mutex<Vec<Answer>>>,
     cancelled: Arc<AtomicBool>,
     session_params: Arc<Mutex<Option<Value>>>,
     prompt_params: Arc<Mutex<Option<Value>>>,
-) where
+    set_config_params: Arc<Mutex<Vec<Value>>>,
+}
+
+async fn run<R, W>(mut reader: R, mut writer: W, options: SimOptions, observed: Observations)
+where
     R: AsyncBufRead + Send + Unpin,
     W: AsyncWrite + Send + Unpin,
 {
     let session_id = SessionId::new(options.session_id.clone());
+    let mut config_options = options.config_options.clone();
     loop {
         let message = match transport::read_message(&mut reader).await {
             Ok(message) => message,
@@ -229,7 +250,7 @@ async fn run<R, W>(
             Incoming::Request { id, method, params } => (id, method, params),
             Incoming::Notification { method, .. } => {
                 if method == "session/cancel" {
-                    cancelled.store(true, Ordering::SeqCst);
+                    observed.cancelled.store(true, Ordering::SeqCst);
                 }
                 continue;
             }
@@ -269,11 +290,42 @@ async fn run<R, W>(
                 .await;
             }
             "session/new" => {
-                store(&session_params, &params);
-                reply(&mut writer, id, json!({ "sessionId": session_id })).await;
+                store(&observed.session_params, &params);
+                reply(
+                    &mut writer,
+                    id,
+                    json!({
+                        "sessionId": session_id,
+                        "configOptions": config_options,
+                    }),
+                )
+                .await;
+            }
+            "session/set_config_option" => {
+                observed
+                    .set_config_params
+                    .lock()
+                    .unwrap_or_else(|poison| poison.into_inner())
+                    .push(params.clone());
+                if let Some(message) = &options.fail_set_config {
+                    reply_error(&mut writer, id, transport::RpcError::INTERNAL, message).await;
+                    continue;
+                }
+                let config_id = params.get("configId").and_then(Value::as_str);
+                let value = params.get("value").and_then(Value::as_str);
+                if let (Some(config_id), Some(value)) = (config_id, value) {
+                    for option in &mut config_options {
+                        if option.get("id").and_then(Value::as_str) == Some(config_id)
+                            || option.get("configId").and_then(Value::as_str) == Some(config_id)
+                        {
+                            option["currentValue"] = Value::String(value.to_string());
+                        }
+                    }
+                }
+                reply(&mut writer, id, json!({ "configOptions": config_options })).await;
             }
             "session/prompt" => {
-                store(&prompt_params, &params);
+                store(&observed.prompt_params, &params);
                 if options.hang {
                     std::future::pending::<()>().await;
                 }
@@ -293,12 +345,12 @@ async fn run<R, W>(
                     .await;
                 }
                 if let Some(ask) = &options.ask
-                    && !ask_client(&mut reader, &mut writer, ask, &answers).await
+                    && !ask_client(&mut reader, &mut writer, ask, &observed.answers).await
                 {
                     return;
                 }
                 if options.wait_for_cancel {
-                    if !wait_for_cancel(&mut reader, &cancelled).await {
+                    if !wait_for_cancel(&mut reader, &observed.cancelled).await {
                         return;
                     }
                     reply(&mut writer, id, json!({ "stopReason": "cancelled" })).await;

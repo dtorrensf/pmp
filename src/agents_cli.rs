@@ -542,6 +542,7 @@ fn agent_profile(draft: &Profile) -> AgentProfile {
         command: draft.command().to_string(),
         args: draft.args().to_vec(),
         env: Default::default(),
+        model: None,
     }
 }
 

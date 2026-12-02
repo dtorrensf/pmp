@@ -17,7 +17,7 @@ use std::path::Path;
 
 use crossterm::event::{KeyCode, KeyModifiers};
 
-use crate::acp::{AcpEvent, Decision, Rule, SessionId, SessionUpdate};
+use crate::acp::{AcpEvent, Decision, ModelChoice, ModelPicker, Rule, SessionId, SessionUpdate};
 use crate::app::App;
 use crate::application::runs::{self, CleanupOptions, PreparedRun};
 use crate::config::AgentProfile;
@@ -113,6 +113,8 @@ pub struct AgentRun {
     /// Follow-ups waiting for the current turn to end.
     pub queued: usize,
     pub state: AgentRunState,
+    /// Effective model of the session, once the agent reported one.
+    pub model: Option<String>,
     /// The user asked to cancel before the session existed.
     pub cancel_requested: bool,
 }
@@ -136,6 +138,16 @@ pub struct AgentRequest {
 pub struct AgentPicker {
     pub prepared: PreparedRun,
     pub agents: Vec<String>,
+    pub selected: usize,
+}
+
+/// Model selection shown after the session exists and before the first prompt.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ModelPickerState {
+    pub session: SessionId,
+    pub agent: String,
+    pub task_id: i64,
+    pub choices: Vec<ModelChoice>,
     pub selected: usize,
 }
 
@@ -169,6 +181,7 @@ impl App {
             state: run.state,
             updates: activity.map_or(0, |activity| activity.updates),
             last_text: activity.and_then(|activity| activity.last_text.as_deref()),
+            model: run.model.as_deref(),
         })
     }
 
@@ -266,6 +279,7 @@ impl App {
                 ActiveSession {
                     agent: &run.agent,
                     state: run.state,
+                    model: run.model.as_deref(),
                     updates: activity.map_or(0, |activity| activity.updates),
                     closed: activity.is_some_and(|activity| activity.closed),
                     turn: run.turn,
@@ -385,6 +399,7 @@ impl App {
             turn: 0,
             queued: 0,
             state: AgentRunState::Starting,
+            model: None,
             cancel_requested: false,
         });
         // Follow the stream from the moment the run is queued. Esc closes the
@@ -405,11 +420,12 @@ impl App {
 
     /// The session exists: the run moves from starting to running, or asks for
     /// the cancellation the user requested while the agent was starting.
-    pub fn agent_session_started(&mut self, session: SessionId) {
+    pub fn agent_session_started(&mut self, session: SessionId, model: Option<String>) {
         let Some(run) = self.active_run.as_mut() else {
             return;
         };
         run.session = Some(session.clone());
+        run.model = model;
         if run.cancel_requested {
             run.state = AgentRunState::Cancelling;
             self.pending_cancel = Some(session);
@@ -418,10 +434,63 @@ impl App {
         }
     }
 
+    /// Opens the model picker for a session that has not sent its prompt yet.
+    pub fn request_model_choice(&mut self, session: SessionId, picker: ModelPicker) {
+        let Some(run) = self.active_run.as_mut() else {
+            return;
+        };
+        run.session = Some(session.clone());
+        run.state = AgentRunState::ChoosingModel;
+        self.model_picker = Some(ModelPickerState {
+            session,
+            agent: run.agent.clone(),
+            task_id: run.task_id,
+            choices: picker.choices,
+            selected: 0,
+        });
+    }
+
+    /// The open model picker, for the render pass.
+    pub fn model_picker(&self) -> Option<&ModelPickerState> {
+        self.model_picker.as_ref()
+    }
+
+    /// The model choice the loop must apply, exactly once.
+    pub fn take_model_choice(&mut self) -> Option<(SessionId, Option<String>)> {
+        self.pending_model_choice.take()
+    }
+
+    /// Choosing or applying a model failed before the prompt: report it and
+    /// leave the panel showing the persisted history.
+    pub fn agent_model_failed(&mut self, message: impl Into<String>) {
+        self.push_error(message.into());
+        self.model_picker = None;
+        self.pending_model_choice = None;
+        let Some(run) = self.active_run.take() else {
+            return;
+        };
+        if let Some(session) = run.session.clone() {
+            self.drop_permissions_for(&session);
+            self.agents.remove(&session);
+        }
+        self.refresh_agent_panel(run.task_id);
+    }
+
+    /// The model was applied and the first turn is starting.
+    pub fn agent_model_selected(&mut self, session: &SessionId, model: Option<String>) {
+        if let Some(run) = self.active_run.as_mut()
+            && run.session.as_ref() == Some(session)
+        {
+            run.model = model;
+            run.state = AgentRunState::Starting;
+        }
+    }
+
     /// The launch failed before a session existed: clear the run and report it.
     pub fn agent_start_failed(&mut self, message: impl Into<String>) {
         self.active_run = None;
         self.pending_agent_request = None;
+        self.model_picker = None;
         self.push_error(message.into());
     }
 
@@ -595,6 +664,7 @@ impl App {
             return;
         }
         self.active_run = None;
+        self.model_picker = None;
         self.drop_permissions_for(&closed.session);
         self.agents.remove(&closed.session);
         self.refresh_agent_panel(closed.task_id);
@@ -754,6 +824,15 @@ impl App {
         let cancel_run = code == KeyCode::Char('x') && modifiers == KeyModifiers::CONTROL;
         if !self.permission_queue.is_empty() && !cancel_run {
             self.handle_permission_key(code);
+            return true;
+        }
+        if self.model_picker.is_some() {
+            if cancel_run {
+                self.model_picker = None;
+                self.request_session_close();
+            } else {
+                self.handle_model_picker_key(code);
+            }
             return true;
         }
         if self.agent_picker.is_some() {
@@ -1027,6 +1106,55 @@ impl App {
                 && run.state == AgentRunState::WaitingPermission
             {
                 run.state = AgentRunState::Running;
+            }
+        }
+    }
+
+    fn handle_model_picker_key(&mut self, code: KeyCode) {
+        enum Choice {
+            None,
+            Pick(usize),
+            Cancel,
+        }
+        let action = {
+            let Some(picker) = self.model_picker.as_mut() else {
+                return;
+            };
+            match code {
+                KeyCode::Up | KeyCode::Char('k') => {
+                    picker.selected = picker.selected.saturating_sub(1);
+                    Choice::None
+                }
+                KeyCode::Down | KeyCode::Char('j') => {
+                    picker.selected =
+                        (picker.selected + 1).min(picker.choices.len().saturating_sub(1));
+                    Choice::None
+                }
+                KeyCode::Enter => Choice::Pick(picker.selected),
+                KeyCode::Esc => Choice::Cancel,
+                _ => Choice::None,
+            }
+        };
+        match action {
+            Choice::None => {}
+            Choice::Pick(selected) => {
+                let Some(picker) = self.model_picker.take() else {
+                    return;
+                };
+                let value = picker
+                    .choices
+                    .get(selected)
+                    .and_then(|choice| choice.value.clone());
+                if let Some(run) = self.active_run.as_mut()
+                    && run.session.as_ref() == Some(&picker.session)
+                {
+                    run.state = AgentRunState::Starting;
+                }
+                self.pending_model_choice = Some((picker.session, value));
+            }
+            Choice::Cancel => {
+                self.model_picker = None;
+                self.request_session_close();
             }
         }
     }

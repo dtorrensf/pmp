@@ -85,6 +85,7 @@ file = "pmp.log"         # relative to logs dir, or absolute; "" disables
 command = "claude-agent-acp"     # required; non-empty; binary or path
 args = []                        # optional TOML array of strings
 env = { ANTHROPIC_API_KEY = "…" } # optional; CREDENTIALS; hidden from pmp config
+model = "sonnet-4.5"             # optional default model
 ```
 
 ### Section reference
@@ -208,10 +209,16 @@ A profile is `[agents.<name>]` in `config.toml`.
 command = "claude-agent-acp"          # REQUIRED: binary in PATH or absolute path
 args = []                             # optional array of strings
 env = { ANTHROPIC_API_KEY = "..." }   # optional table; extra env; SECRET
+model = "sonnet-4.5"                  # optional default model (C21)
 ```
 
 - **`name`**: non-blank; `[A-Za-z0-9_-]`; trimmed. Used to pick the agent
   (`pmp task run --agent <name>`, TUI picker, `pmp agents test <name>`).
+- **`model`**: optional default model, validated against the model values
+  the agent announces in `session/new`; an unavailable value refuses the run
+  before the prompt. Without it, the TUI opens a model picker when the agent
+  announces more than one model, and `pmp task run` keeps the agent default.
+  Set it with `pmp config set agents.<name>.model <id>` (empty removes it).
 - **`command`**: required, non-blank, trimmed; resolved against `PATH`
   (explicit paths with a separator must be executable); **a profile without a
   valid `command`, or with a blank name, is logged and skipped** — other
@@ -313,6 +320,15 @@ PATH" test; `pmp agents test` is the real handshake.
   only after verification; never bypass MCP/tests/review; PMP adds its own
   closing note and doesn't re-mark done. `pmp mcp` inside the agent is
   project-scoped.
+- **Model selection (C21):** PMP keeps the `configOptions` announced in the
+  `session/new` response, offers the option with `category: "model"` (or the
+  conventional `model` id for older agents) and applies the choice with
+  `session/set_config_option` (`{sessionId, configId, value}`, ACP v1). The
+  picker shows `Agent default` plus every announced value, grouped values are
+  flattened, and `Default` keeps the agent's current model. The effective model
+  is stored in `agent_runs.model` and kept for follow-ups. A profile `model`
+  or `pmp task run --model <id>` skips the picker; an unavailable value is a
+  clear error before the prompt. No secrets are ever accepted in these fields.
 - **`session/cancel`** on stop. Request timeout 30 s; prompt timeout 30 min;
   shutdown grace 5 s; orderly kill.
 - **Permissions** (below). **`session/update`** streaming; **plans**,

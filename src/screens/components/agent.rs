@@ -27,6 +27,8 @@ pub enum AgentRunState {
     Running,
     /// The agent asked for a permission and the dialog is waiting.
     WaitingPermission,
+    /// The session exists and the user must choose a model before the prompt.
+    ChoosingModel,
     /// The turn ended and the session waits for a follow-up.
     WaitingReply,
     /// `Ctrl+x` asked the agent to stop; the turn is still winding down.
@@ -41,6 +43,7 @@ impl AgentRunState {
         match self {
             Self::Starting => "starting",
             Self::Running => "running",
+            Self::ChoosingModel => "choosing model",
             Self::WaitingPermission => "waiting permission",
             Self::WaitingReply => "waiting reply",
             Self::Cancelling => "cancelling",
@@ -53,7 +56,11 @@ impl AgentRunState {
     pub fn is_busy(self) -> bool {
         matches!(
             self,
-            Self::Starting | Self::Running | Self::WaitingPermission | Self::Cancelling
+            Self::Starting
+                | Self::Running
+                | Self::ChoosingModel
+                | Self::WaitingPermission
+                | Self::Cancelling
         )
     }
 }
@@ -67,6 +74,8 @@ pub struct AgentStatus<'a> {
     pub state: AgentRunState,
     pub updates: usize,
     pub last_text: Option<&'a str>,
+    /// Effective model of the live session, when the agent announced one.
+    pub model: Option<&'a str>,
 }
 
 /// One step of the plan reported by the agent.
@@ -138,6 +147,8 @@ impl AgentPanelTab {
 pub struct ActiveSession<'a> {
     pub agent: &'a str,
     pub state: AgentRunState,
+    /// Effective model of the session, when known.
+    pub model: Option<&'a str>,
     pub updates: usize,
     /// Whether the transport closed before the turn was reported as finished.
     pub closed: bool,
@@ -198,23 +209,30 @@ pub fn render_status(frame: &mut Frame, area: Rect, status: &AgentStatus<'_>, ui
         AgentRunState::Cancelling => (ui.glyphs().warning, ui.warning_style()),
         AgentRunState::WaitingReply => (ui.glyphs().status_done, ui.success_style()),
         AgentRunState::Finished => (ui.glyphs().success, ui.success_style()),
-        AgentRunState::Starting | AgentRunState::Running | AgentRunState::WaitingPermission => {
-            (ui.spinner_glyph(), ui.accent_style())
-        }
+        AgentRunState::Starting
+        | AgentRunState::Running
+        | AgentRunState::ChoosingModel
+        | AgentRunState::WaitingPermission => (ui.spinner_glyph(), ui.accent_style()),
     };
     let hint = match status.state {
         AgentRunState::Starting => "a details · please wait".to_string(),
         AgentRunState::Running => "a details · Ctrl+x cancel".to_string(),
+        AgentRunState::ChoosingModel => "a details · choose a model".to_string(),
         AgentRunState::WaitingPermission => "a details · permission asked".to_string(),
         AgentRunState::WaitingReply => "a details · i reply".to_string(),
         AgentRunState::Cancelling => "a details · stopping…".to_string(),
         AgentRunState::Finished => "a details · session closed".to_string(),
     };
+    let model = status
+        .model
+        .filter(|model| !model.is_empty())
+        .map(|model| format!(" · {model}"))
+        .unwrap_or_default();
     let first = Line::from(vec![
         Span::styled(format!("{glyph} "), style),
         Span::styled(
             format!(
-                "{} · #{} {} · {} · {} update{}",
+                "{} · #{} {} · {} · {} update{}{model}",
                 status.agent,
                 status.task_id,
                 status.task_name,
@@ -293,6 +311,7 @@ fn render_panel_header(frame: &mut Frame, area: Rect, panel: &AgentPanelView<'_>
                     }
                     AgentRunState::Starting
                     | AgentRunState::Running
+                    | AgentRunState::ChoosingModel
                     | AgentRunState::WaitingPermission => (ui.spinner_glyph(), ui.accent_style()),
                 };
                 let closed = if active.closed {
@@ -305,12 +324,17 @@ fn render_panel_header(frame: &mut Frame, area: Rect, panel: &AgentPanelView<'_>
                 } else {
                     String::new()
                 };
+                let model = active
+                    .model
+                    .filter(|model| !model.is_empty())
+                    .map(|model| format!(" · {model}"))
+                    .unwrap_or_default();
                 vec![
                     Line::from(vec![
                         Span::styled(format!("{glyph} "), style),
                         Span::styled(
                             format!(
-                                "{} · {} · turn {} · {} update{}{queued}{closed}",
+                                "{} · {}{model} · turn {} · {} update{}{queued}{closed}",
                                 active.agent,
                                 active.state.label(),
                                 active.turn,
@@ -727,6 +751,12 @@ fn render_history_list(frame: &mut Frame, area: Rect, panel: &AgentPanelView<'_>
         let worktree = run.workspace.as_ref().map_or(String::new(), |workspace| {
             format!(" · worktree {}", workspace.state.as_str())
         });
+        let model = run
+            .model
+            .as_deref()
+            .filter(|model| !model.is_empty())
+            .map(|model| format!(" · {model}"))
+            .unwrap_or_default();
         let row_style = if index == panel.selected_run {
             Style::default().add_modifier(Modifier::REVERSED)
         } else {
@@ -736,7 +766,7 @@ fn render_history_list(frame: &mut Frame, area: Rect, panel: &AgentPanelView<'_>
             Line::from(vec![
                 Span::styled(format!(" {glyph} "), style),
                 Span::raw(format!(
-                    "{} · {} · {}{worktree}",
+                    "{} · {} · {}{model}{worktree}",
                     run.agent_profile,
                     run.status.label(),
                     run.started_at
@@ -793,6 +823,65 @@ pub fn render_picker(
             .style(ui.muted_style())
             .alignment(Alignment::Center),
         chunks[1],
+    );
+}
+
+/// Renders the model picker shown before the first prompt when the agent
+/// announced selectable models. Deliberately mirrors the profile picker.
+pub fn render_model_picker(
+    frame: &mut Frame,
+    area: Rect,
+    agent: &str,
+    task_id: i64,
+    choices: &[crate::acp::ModelChoice],
+    selected: usize,
+    ui: &UiContext,
+) {
+    let height = (choices.len() as u16).max(1) + 7;
+    let popup_area = centered_rect(64, height.min(area.height), area);
+    let inner = render_popup_scaffold(frame, popup_area, "Choose a model", ui);
+    let chunks = Layout::default()
+        .direction(Direction::Vertical)
+        .margin(1)
+        .constraints([
+            Constraint::Length(2),
+            Constraint::Min(1),
+            Constraint::Length(1),
+        ])
+        .split(inner);
+
+    frame.render_widget(
+        Paragraph::new(format!(
+            "{agent} will run task #{task_id} with the model you choose. \
+             The agent default keeps its current configuration."
+        ))
+        .style(ui.muted_style())
+        .wrap(Wrap { trim: true }),
+        chunks[0],
+    );
+    let lines: Vec<Line> = choices
+        .iter()
+        .enumerate()
+        .map(|(index, choice)| {
+            let style = if index == selected {
+                Style::default().add_modifier(Modifier::REVERSED)
+            } else {
+                Style::default()
+            };
+            let description = choice
+                .description
+                .as_deref()
+                .map(|description| format!(" — {description}"))
+                .unwrap_or_default();
+            Line::styled(format!("{}{description}", choice.label), style)
+        })
+        .collect();
+    frame.render_widget(Paragraph::new(lines), chunks[1]);
+    frame.render_widget(
+        Paragraph::new("↑ ↓ choose  Enter send  Esc cancel")
+            .style(ui.muted_style())
+            .alignment(Alignment::Center),
+        chunks[2],
     );
 }
 
@@ -915,6 +1004,7 @@ mod tests {
             state,
             updates: 3,
             last_text: Some("Reading the repository"),
+            model: Some("sonnet"),
         }
     }
 
@@ -979,6 +1069,7 @@ mod tests {
             stop_reason: Some("end_turn".to_string()),
             summary: Some(summary.to_string()),
             transcript_path: Some("/data/pmp/runs/1.jsonl".to_string()),
+            model: Some("sonnet".to_string()),
             workspace: None,
         }
     }
@@ -1025,6 +1116,7 @@ mod tests {
         let active = ActiveSession {
             agent: "claude",
             state: AgentRunState::Running,
+            model: None,
             updates: 12,
             closed: false,
             turn: 1,
@@ -1122,6 +1214,7 @@ mod tests {
         let active = ActiveSession {
             agent: "claude",
             state: AgentRunState::Running,
+            model: None,
             updates: 1,
             closed: false,
             turn: 1,
@@ -1156,6 +1249,7 @@ mod tests {
         let active = ActiveSession {
             agent: "claude",
             state: AgentRunState::Running,
+            model: None,
             updates: 1,
             closed: false,
             turn: 1,
@@ -1208,6 +1302,7 @@ mod tests {
         let active = ActiveSession {
             agent: "claude",
             state: AgentRunState::Running,
+            model: None,
             updates: 1,
             closed: false,
             turn: 1,
@@ -1244,6 +1339,64 @@ mod tests {
         assert!(text.contains("line12"), "{text}");
         assert!(text.contains("line20"), "{text}");
         assert!(!text.contains("line30"), "{text}");
+    }
+
+    fn model_choices() -> Vec<crate::acp::ModelChoice> {
+        vec![
+            crate::acp::ModelChoice {
+                value: None,
+                label: "Agent default (sonnet)".to_string(),
+                description: None,
+            },
+            crate::acp::ModelChoice {
+                value: Some("sonnet".to_string()),
+                label: "Sonnet".to_string(),
+                description: None,
+            },
+            crate::acp::ModelChoice {
+                value: Some("opus".to_string()),
+                label: "Opus".to_string(),
+                description: Some("Most capable".to_string()),
+            },
+        ]
+    }
+
+    #[test]
+    fn model_picker_lists_the_agent_default_and_every_value() {
+        let backend = TestBackend::new(80, 20);
+        let mut terminal = Terminal::new(backend).unwrap();
+        let choices = model_choices();
+        terminal
+            .draw(|frame| {
+                render_model_picker(
+                    frame,
+                    frame.area(),
+                    "claude",
+                    257,
+                    &choices,
+                    2,
+                    &UiContext::default(),
+                )
+            })
+            .unwrap();
+        let text = buffer_to_string(terminal.backend().buffer());
+        assert!(text.contains("Choose a model"), "{text}");
+        assert!(text.contains("claude"), "{text}");
+        assert!(text.contains("Agent default (sonnet)"), "{text}");
+        assert!(text.contains("Sonnet"), "{text}");
+        assert!(text.contains("Opus"), "{text}");
+        assert!(text.contains("Most capable"), "{text}");
+        assert!(text.contains("Enter send"), "{text}");
+    }
+
+    #[test]
+    fn choosing_model_strip_asks_for_a_model_and_names_it_once_known() {
+        let mut status = status(AgentRunState::ChoosingModel);
+        status.model = Some("opus");
+        let text = render_status_text(&status);
+        assert!(text.contains("choosing model"), "{text}");
+        assert!(text.contains("choose a model"), "{text}");
+        assert!(text.contains("opus"), "{text}");
     }
 
     #[test]
@@ -1285,6 +1438,7 @@ mod follow_up_tests {
             active: Some(ActiveSession {
                 agent: "claude",
                 state: AgentRunState::Running,
+                model: None,
                 updates: 4,
                 closed: false,
                 turn: 2,
@@ -1361,6 +1515,7 @@ mod follow_up_tests {
             state: AgentRunState::WaitingReply,
             updates: 9,
             last_text: Some("What should I test?"),
+            model: None,
         };
         let backend = TestBackend::new(80, 4);
         let mut terminal = Terminal::new(backend).unwrap();

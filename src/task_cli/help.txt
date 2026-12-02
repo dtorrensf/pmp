@@ -1,7 +1,8 @@
 pmp task - Run a task with an ACP agent without the TUI
 
 Usage:
-  pmp task run <task_id> --agent <profile> [--json] [--allow-permissions]
+  pmp task run <task_id> --agent <profile> [--model <id>] [--json]
+                            [--allow-permissions]
   pmp task runs <task_id> [--json]
   pmp task cleanup <run_id> [--delete-branch] [--discard-changes]
                             [--discard-commits] [--json]
@@ -25,6 +26,9 @@ run), merge them yourself if you want them, then clean up.
 
 Options:
   --agent <profile>     [agents.<profile>] entry from config.toml (required)
+  --model <id>          Model for this run, overriding the profile default.
+                        Headless runs never open the picker: without --model
+                        they keep the agent's current model.
   --json                Emit one JSON object per line on stdout
   --allow-permissions   Answer every agent permission request with "allow
                         once". Without it, headless runs deny permissions.
@@ -51,6 +55,7 @@ Examples:
   pmp task run 42 --agent claude
   pmp task run 42 --agent codex --json
   pmp task run 42 --agent claude --allow-permissions
+  pmp task run 42 --agent claude --model opus
   pmp task runs 42
   pmp task cleanup 7
   pmp task cleanup 7 --delete-branch --discard-commits

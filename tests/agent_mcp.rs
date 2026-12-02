@@ -242,6 +242,7 @@ async fn an_acp_agent_uses_the_injected_scoped_pmp_mcp_server() {
         command: agent.to_string_lossy().into_owned(),
         args: Vec::new(),
         env: BTreeMap::new(),
+        model: None,
     };
     let mut app = App::new(repo.clone());
     app.set_agent_profiles(BTreeMap::from([("fake".to_string(), profile.clone())]));
@@ -261,7 +262,7 @@ async fn an_acp_agent_uses_the_injected_scoped_pmp_mcp_server() {
         .await
         .expect("the simulated agent starts");
     let session = started.session.clone();
-    app.agent_session_started(session.clone());
+    app.agent_session_started(session.clone(), None);
 
     let finished = tokio::time::timeout(Duration::from_secs(20), async {
         loop {

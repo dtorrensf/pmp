@@ -69,7 +69,8 @@ use super::permissions::{Decision, PermissionRequest};
 use super::protocol::{
     CancelNotification, ContentBlock, InitializeRequest, InitializeResponse, NewSessionRequest,
     NewSessionResponse, PROTOCOL_VERSION, PermissionOutcome, PromptRequest, PromptResponse,
-    RequestPermissionResponse, SessionId, SessionUpdateNotification, StopReason,
+    RequestPermissionResponse, SessionConfigOption, SessionId, SessionUpdateNotification,
+    SetSessionConfigOptionRequest, SetSessionConfigOptionResponse, StopReason,
 };
 use super::transport::{self, Incoming, RequestId, RpcError};
 
@@ -318,12 +319,31 @@ impl AcpClient {
         .await
     }
 
+    /// Creates a session and returns its full response, including the
+    /// configuration options the agent announced (C21).
+    pub async fn new_session_response(&self, cwd: &Path) -> Result<NewSessionResponse, AppError> {
+        self.new_session_response_with(NewSessionRequest {
+            cwd: absolute_dir(cwd)?,
+            mcp_servers: Vec::new(),
+        })
+        .await
+    }
+
     /// Creates a session with a caller-built request: MCP servers (C5) and
     /// additional workspace roots will travel here.
     pub async fn new_session_with(
         &self,
-        mut request: NewSessionRequest,
+        request: NewSessionRequest,
     ) -> Result<SessionId, AppError> {
+        Ok(self.new_session_response_with(request).await?.session_id)
+    }
+
+    /// Creates a session and keeps its `configOptions`, the source of truth
+    /// for the model picker.
+    pub async fn new_session_response_with(
+        &self,
+        mut request: NewSessionRequest,
+    ) -> Result<NewSessionResponse, AppError> {
         request.cwd = absolute_dir(Path::new(&request.cwd))?;
         let params = to_params("session/new", &request)?;
         let result = self.request("session/new", params).await?;
@@ -334,7 +354,38 @@ impl AcpClient {
                 "the agent returned an empty session id".to_string(),
             ));
         }
-        Ok(response.session_id)
+        Ok(response)
+    }
+
+    /// Changes one session configuration option and returns the complete
+    /// configuration state the agent reports afterwards (ACP v1
+    /// `session/set_config_option`). Used for the model selector (C21).
+    pub async fn set_config_option(
+        &self,
+        session_id: &SessionId,
+        config_id: &str,
+        value: &str,
+    ) -> Result<Vec<SessionConfigOption>, AppError> {
+        if config_id.trim().is_empty() {
+            return Err(AppError::Validation(
+                "a session config option id cannot be empty".to_string(),
+            ));
+        }
+        if value.trim().is_empty() {
+            return Err(AppError::Validation(
+                "a session config option value cannot be empty".to_string(),
+            ));
+        }
+        let request = SetSessionConfigOptionRequest {
+            session_id: session_id.clone(),
+            config_id: config_id.to_string(),
+            value: value.to_string(),
+        };
+        let params = to_params("session/set_config_option", &request)?;
+        let result = self.request("session/set_config_option", params).await?;
+        let response: SetSessionConfigOptionResponse = serde_json::from_value(result)
+            .map_err(|error| protocol_error("session/set_config_option", &error))?;
+        Ok(response.config_options)
     }
 
     /// Sends `text` as the turn's prompt and waits for the stop reason.

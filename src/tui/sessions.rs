@@ -29,8 +29,9 @@ use tokio::sync::mpsc::UnboundedSender;
 use tokio::task::JoinHandle;
 
 use crate::acp::{
-    AcpClient, AcpEvent, Decision, McpServer, NewSessionRequest, PermissionHandler,
-    PermissionRequest, SessionId, SessionUpdate, SessionUpdateNotification, pmp_mcp_server,
+    AcpClient, AcpEvent, Decision, McpServer, ModelPicker, NewSessionRequest, PermissionHandler,
+    PermissionRequest, SessionConfigOption, SessionId, SessionUpdate, SessionUpdateNotification,
+    models, pmp_mcp_server,
 };
 use crate::application::runs::{self, PreparedRun};
 use crate::config::AgentProfile;
@@ -63,6 +64,12 @@ pub struct StartedRun {
     pub session: SessionId,
     pub run_id: i64,
     pub workspace: RunWorkspace,
+    /// Effective model already applied (profile default or CLI override), or
+    /// the agent's current one when it had nothing to choose.
+    pub model: Option<String>,
+    /// Set when the agent announced models and the caller must ask the user
+    /// before the prompt. The first turn has **not** started yet.
+    pub model_picker: Option<ModelPicker>,
 }
 
 /// One streaming session: the client, the profile it came from and the task
@@ -90,6 +97,9 @@ struct SessionContext {
     transcript_path: Option<PathBuf>,
     /// Profile `env` values that must never reach the transcript.
     secrets: Vec<String>,
+    /// The implementation prompt, kept until the first turn starts (after a
+    /// model is chosen, when the agent announces models).
+    prompt: String,
     state: StdMutex<TurnState>,
 }
 
@@ -112,6 +122,11 @@ struct TurnState {
     last_outcome: Option<RunOutcome>,
     /// `Ctrl+x` was pressed for the current or the last turn.
     cancel_requested: bool,
+    /// Configuration options announced by the agent, updated after each
+    /// `session/set_config_option` (C21).
+    config_options: Vec<SessionConfigOption>,
+    /// Effective model of the session, once applied.
+    model: Option<String>,
 }
 
 impl TurnState {
@@ -280,17 +295,70 @@ impl AgentSessions {
             prepared.project_id,
             self.mcp_data_dir.as_deref(),
         );
-        let session = match open_session(&client, &workspace.path, vec![mcp_server]).await {
-            Ok(session) => session,
+        let response = match open_session(&client, &workspace.path, vec![mcp_server]).await {
+            Ok(response) => response,
             Err(error) => {
                 client.shutdown().await;
                 return Err(fail_launch(repo.as_ref(), run_id, agent, error));
             }
         };
+        let session = response.session_id.clone();
         if let Err(error) = runs::attach_session(repo.as_ref(), run_id, session.as_str()) {
             client.shutdown().await;
             return Err(fail_launch(repo.as_ref(), run_id, agent, error));
         }
+        let options = response.config_options;
+        let requested = match models::resolve_requested(&options, profile.model.as_deref()) {
+            Ok(requested) => requested,
+            Err(error) => {
+                client.shutdown().await;
+                return Err(fail_launch(repo.as_ref(), run_id, agent, error));
+            }
+        };
+        let (options, model, picker) = match requested {
+            Some(value) => {
+                let Some(option) = models::model_option(&options) else {
+                    client.shutdown().await;
+                    return Err(fail_launch(
+                        repo.as_ref(),
+                        run_id,
+                        agent,
+                        AppError::Validation("the agent announced no model selector".to_string()),
+                    ));
+                };
+                match client.set_config_option(&session, &option.id, &value).await {
+                    Ok(updated) => {
+                        if updated.is_empty() {
+                            // The agent applied the value but did not echo the
+                            // new configuration state.
+                            (options, Some(value), None)
+                        } else {
+                            let effective =
+                                models::effective_model(&updated).or_else(|| Some(value.clone()));
+                            (updated, effective, None)
+                        }
+                    }
+                    Err(error) => {
+                        client.shutdown().await;
+                        return Err(fail_launch(repo.as_ref(), run_id, agent, error));
+                    }
+                }
+            }
+            None => {
+                let picker = ModelPicker::from_options(&options);
+                let model = if picker.is_none() {
+                    models::effective_model(&options)
+                } else {
+                    None
+                };
+                (options, model, picker)
+            }
+        };
+        if let Err(error) = runs::attach_model(repo.as_ref(), run_id, model.as_deref()) {
+            client.shutdown().await;
+            return Err(fail_launch(repo.as_ref(), run_id, agent, error));
+        }
+        let start_now = picker.is_none();
         self.open_run(
             client,
             session.clone(),
@@ -299,13 +367,100 @@ impl AgentSessions {
             run_id,
             repo,
             profile,
+            options,
+            model.clone(),
+            start_now,
         )
         .await?;
         Ok(StartedRun {
             session,
             run_id,
             workspace: workspace.record(),
+            model,
+            model_picker: picker,
         })
+    }
+
+    /// Applies the model chosen for a session that was waiting for it and
+    /// records the effective model in run history. `None` keeps the agent's
+    /// current default. It never sends the prompt; call [`Self::begin_prompt`]
+    /// afterwards.
+    pub async fn apply_model(
+        &self,
+        session: &SessionId,
+        value: Option<&str>,
+    ) -> Result<Option<String>, AppError> {
+        let Some(handle) = self.sessions.get(session) else {
+            return Err(AppError::Validation(
+                "the agent session is no longer open".to_string(),
+            ));
+        };
+        let Some(ctx) = &handle.ctx else {
+            return Err(AppError::Validation(
+                "the agent session is no longer open".to_string(),
+            ));
+        };
+        let options = lock(&ctx.state).config_options.clone();
+        let (options, model) = match value {
+            Some(value) => {
+                let Some(option) = models::model_option(&options) else {
+                    return Err(AppError::Validation(
+                        "the agent did not announce a model selector".to_string(),
+                    ));
+                };
+                if option.value(value).is_none() {
+                    return Err(AppError::Validation(format!(
+                        "model '{value}' is not available in this session"
+                    )));
+                }
+                let updated = ctx
+                    .client
+                    .set_config_option(session, &option.id, value)
+                    .await?;
+                if updated.is_empty() {
+                    // The agent applied the value but did not echo its state.
+                    (options, Some(value.to_string()))
+                } else {
+                    let effective =
+                        models::effective_model(&updated).or_else(|| Some(value.to_string()));
+                    (updated, effective)
+                }
+            }
+            None => {
+                let model = models::effective_model(&options);
+                (options, model)
+            }
+        };
+        {
+            let mut state = lock(&ctx.state);
+            state.config_options = options;
+            state.model = model.clone();
+        }
+        runs::attach_model(ctx.repo.as_ref(), ctx.run_id, model.as_deref())?;
+        Ok(model)
+    }
+
+    /// Starts the first turn after a model was chosen. Idempotent: a session
+    /// whose first turn already started is left alone.
+    pub fn begin_prompt(&self, session: &SessionId) -> Result<(), AppError> {
+        let Some(handle) = self.sessions.get(session) else {
+            return Err(AppError::Validation(
+                "the agent session is no longer open".to_string(),
+            ));
+        };
+        let Some(ctx) = &handle.ctx else {
+            return Err(AppError::Validation(
+                "the agent session is no longer open".to_string(),
+            ));
+        };
+        let start = {
+            let state = lock(&ctx.state);
+            state.turn == 0 && !state.active && !state.closing && !state.finished
+        };
+        if start {
+            start_turn(ctx.clone(), ctx.prompt.clone(), Actor::Pmp);
+        }
+        Ok(())
     }
 
     /// Starts the first turn of an already-open session of `run_id`.
@@ -319,6 +474,9 @@ impl AgentSessions {
         run_id: i64,
         repo: Arc<dyn Repository>,
         profile: &AgentProfile,
+        config_options: Vec<SessionConfigOption>,
+        model: Option<String>,
+        start_now: bool,
     ) -> Result<(), AppError> {
         let secrets: Vec<String> = profile.env.values().cloned().collect();
         let transcript_path = self
@@ -368,11 +526,18 @@ impl AgentSessions {
             client: client.clone(),
             transcript_path,
             secrets,
-            state: StdMutex::new(TurnState::default()),
+            prompt: prepared.prompt.clone(),
+            state: StdMutex::new(TurnState {
+                config_options,
+                model,
+                ..TurnState::default()
+            }),
         });
         client.on_permission_request(permission_handler(ctx.clone()));
         self.install(ctx.clone(), client);
-        start_turn(ctx, prepared.prompt.clone(), Actor::Pmp);
+        if start_now {
+            start_turn(ctx, prepared.prompt.clone(), Actor::Pmp);
+        }
         Ok(())
     }
 
@@ -422,6 +587,7 @@ impl AgentSessions {
             client: client.clone(),
             transcript_path,
             secrets,
+            prompt: prompt.clone(),
             state: StdMutex::new(TurnState::default()),
         });
         client.on_permission_request(permission_handler(ctx.clone()));
@@ -629,10 +795,10 @@ async fn open_session(
     client: &AcpClient,
     cwd: &Path,
     mcp_servers: Vec<McpServer>,
-) -> Result<SessionId, AppError> {
+) -> Result<crate::acp::protocol::NewSessionResponse, AppError> {
     client.initialize().await?;
     client
-        .new_session_with(NewSessionRequest {
+        .new_session_response_with(NewSessionRequest {
             cwd: cwd.to_string_lossy().into_owned(),
             mcp_servers,
         })
@@ -712,6 +878,7 @@ async fn run_turn(ctx: Arc<SessionContext>, prompt: String, turn: u32) {
                     }
                     push_agent_text(&mut transcript, &update);
                     record_agent_text(&ctx, &update);
+                    record_config_update(&ctx, &update);
                 }
                 Ok(_) | Err(RecvError::Lagged(_)) => {}
                 // The connection ended; the prompt future already owns the
@@ -730,6 +897,7 @@ async fn run_turn(ctx: Arc<SessionContext>, prompt: String, turn: u32) {
             }
             push_agent_text(&mut transcript, &update);
             record_agent_text(&ctx, &update);
+            record_config_update(&ctx, &update);
         }
     }
     let outcome = match result {
@@ -885,6 +1053,28 @@ fn record_agent_text(ctx: &SessionContext, notification: &SessionUpdateNotificat
         return;
     };
     lock(&ctx.state).push_agent_text(text);
+}
+
+/// Keeps the session's configuration state current when the agent announces a
+/// change (ACP `config_option_update`). The full list is replaced, as the
+/// protocol requires, and the effective model is persisted when it changed.
+fn record_config_update(ctx: &SessionContext, notification: &SessionUpdateNotification) {
+    let SessionUpdate::ConfigOptionUpdate { config_options } = &notification.update else {
+        return;
+    };
+    let model = models::effective_model(config_options);
+    let changed = {
+        let mut state = lock(&ctx.state);
+        state.config_options = config_options.clone();
+        let changed = state.model != model;
+        state.model = model.clone();
+        changed
+    };
+    if changed
+        && let Err(error) = runs::attach_model(ctx.repo.as_ref(), ctx.run_id, model.as_deref())
+    {
+        tracing::warn!(%error, run = ctx.run_id, "cannot record the updated model");
+    }
 }
 
 /// Appends one agent message chunk to the turn transcript, keeping the most
@@ -1475,6 +1665,7 @@ mod tests {
             command: "/definitely/not/a/pmp/agent".to_string(),
             args: Vec::new(),
             env: Default::default(),
+            model: None,
         };
         let events = TuiEvents::detached(None, deadline());
         let worktrees = tempfile::tempdir().unwrap();
@@ -1506,6 +1697,109 @@ mod tests {
         );
         assert!(!worktrees.path().join("run-1").exists());
         drop(workspace);
+    }
+
+    #[tokio::test]
+    async fn applying_a_model_updates_the_session_and_the_run_before_the_prompt() {
+        let (repo, task_id, workspace) = workspace_task();
+        let (client, mut agent) = sim::spawn(SimOptions {
+            config_options: vec![json!({
+                "id": "model",
+                "name": "Model",
+                "category": "model",
+                "type": "select",
+                "currentValue": "sonnet",
+                "options": [
+                    { "value": "sonnet", "name": "Sonnet" },
+                    { "value": "opus", "name": "Opus" }
+                ]
+            })],
+            updates: vec![json!({
+                "sessionUpdate": "config_option_update",
+                "configOptions": [{
+                    "id": "model",
+                    "name": "Model",
+                    "category": "model",
+                    "type": "select",
+                    "currentValue": "haiku",
+                    "options": [
+                        { "value": "sonnet", "name": "Sonnet" },
+                        { "value": "opus", "name": "Opus" },
+                        { "value": "haiku", "name": "Haiku" }
+                    ]
+                }]
+            })],
+            ..SimOptions::default()
+        })
+        .await;
+        client.initialize().await.unwrap();
+        let response = client.new_session_response(workspace.path()).await.unwrap();
+        let session = response.session_id.clone();
+        let task = repo.get_task(task_id).unwrap();
+        let run =
+            crate::application::runs::begin(repo.as_ref(), task_id, "claude", session.as_str())
+                .unwrap();
+        let run_id = run.id.unwrap();
+        let mut events = TuiEvents::detached(None, deadline());
+        let mut sessions = AgentSessions::new(events.sender());
+        let ctx = Arc::new(SessionContext {
+            agent: "claude".to_string(),
+            session: session.clone(),
+            task_id,
+            project_id: task.project_id,
+            run_id,
+            sender: events.sender(),
+            repo: repo.clone(),
+            client: client.clone(),
+            transcript_path: None,
+            secrets: Vec::new(),
+            prompt: "implement it".to_string(),
+            state: StdMutex::new(TurnState {
+                config_options: response.config_options,
+                ..TurnState::default()
+            }),
+        });
+        sessions.install(ctx, client.clone());
+
+        // An unavailable model never reaches the agent.
+        let error = sessions
+            .apply_model(&session, Some("gpt"))
+            .await
+            .expect_err("the model is not announced");
+        assert!(error.user_message().contains("not available"), "{error:?}");
+        assert!(agent.set_config_params().is_empty());
+
+        assert_eq!(
+            sessions.apply_model(&session, Some("opus")).await.unwrap(),
+            Some("opus".to_string())
+        );
+        let sent = agent.set_config_params();
+        assert_eq!(sent.len(), 1);
+        assert_eq!(sent[0]["configId"], "model");
+        assert_eq!(sent[0]["value"], "opus");
+        assert_eq!(
+            repo.get_agent_run(run_id).unwrap().model.as_deref(),
+            Some("opus")
+        );
+
+        // The first turn only starts after the model is chosen, exactly once.
+        sessions.begin_prompt(&session).unwrap();
+        sessions.begin_prompt(&session).unwrap();
+        let started = next_event(&mut events).await;
+        assert_eq!(turn_of(&started), Some(1), "{started:?}");
+        let finished = next_finished(&mut events).await;
+        assert_eq!(finished.turn, 1);
+        // A `config_option_update` from the agent refreshes the recorded model.
+        assert_eq!(
+            repo.get_agent_run(run_id).unwrap().model.as_deref(),
+            Some("haiku")
+        );
+        sessions.close(&session).await.expect("the session closes");
+        assert_eq!(
+            repo.list_agent_runs(task_id).unwrap()[0].model.as_deref(),
+            Some("haiku")
+        );
+        assert!(agent.finished().await);
     }
 
     #[tokio::test]

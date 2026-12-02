@@ -223,6 +223,164 @@ pub struct NewSessionRequest {
 #[serde(rename_all = "camelCase")]
 pub struct NewSessionResponse {
     pub session_id: SessionId,
+    /// Initial configuration options announced by the agent (C21).
+    /// Omitted or `null` means the agent has nothing to configure.
+    #[serde(default)]
+    pub config_options: Vec<SessionConfigOption>,
+}
+
+/// Value of one session configuration option: an id for a `select`, or a
+/// boolean for a `boolean` option.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(untagged)]
+pub enum ConfigValue {
+    Text(String),
+    Bool(bool),
+}
+
+impl ConfigValue {
+    pub fn as_text(&self) -> Option<&str> {
+        match self {
+            Self::Text(value) => Some(value),
+            Self::Bool(_) => None,
+        }
+    }
+}
+
+impl fmt::Display for ConfigValue {
+    fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            Self::Text(value) => formatter.write_str(value),
+            Self::Bool(value) => write!(formatter, "{value}"),
+        }
+    }
+}
+
+/// One selectable value of a `select` configuration option.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct ConfigSelectOption {
+    pub value: String,
+    pub name: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub description: Option<String>,
+}
+
+/// A group of selectable values under a common heading.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct ConfigSelectGroup {
+    pub group: String,
+    pub name: String,
+    #[serde(default)]
+    pub options: Vec<ConfigSelectOption>,
+}
+
+/// One entry of a `select` option's `options`: a flat value or a group. ACP v1
+/// allows both shapes and PMP flattens grouped values for the picker.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(untagged)]
+pub enum ConfigSelectEntry {
+    Group(ConfigSelectGroup),
+    Option(ConfigSelectOption),
+}
+
+/// One session configuration option and its current state.
+///
+/// ACP v1 serializes this as a union discriminated by `type`; PMP keeps the
+/// fields flat and tolerant: unknown option types are parsed and simply not
+/// offered in the model picker.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct SessionConfigOption {
+    /// Identifier used in `session/set_config_option`. `configId` is the v2
+    /// spelling; accepting it keeps newer agents readable.
+    #[serde(alias = "configId")]
+    pub id: String,
+    pub name: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub description: Option<String>,
+    /// `mode`, `model`, `model_config`, `thought_level`, ... Optional in v1.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub category: Option<String>,
+    /// Discriminator of the option variant: `select` or `boolean`.
+    #[serde(rename = "type")]
+    pub kind: String,
+    pub current_value: ConfigValue,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub options: Vec<ConfigSelectEntry>,
+}
+
+impl SessionConfigOption {
+    /// Value of the `category` field, when the agent sent one.
+    pub fn category(&self) -> Option<&str> {
+        self.category.as_deref()
+    }
+
+    /// Whether this option selects the model. The category is authoritative;
+    /// an agent that omits it is recognized by the conventional `id`/`name`,
+    /// as ACP v1 clients are expected to degrade gracefully without a category.
+    pub fn is_model(&self) -> bool {
+        match self.category() {
+            Some(category) => category == "model",
+            None => {
+                self.id.eq_ignore_ascii_case("model") || self.name.eq_ignore_ascii_case("model")
+            }
+        }
+    }
+
+    /// Whether the option offers a selectable list.
+    pub fn is_select(&self) -> bool {
+        self.kind == "select"
+    }
+
+    /// The selectable values, flattening groups in the order the agent sent
+    /// them. Empty for a `boolean` option.
+    pub fn selectable_values(&self) -> Vec<&ConfigSelectOption> {
+        let mut values = Vec::new();
+        for entry in &self.options {
+            match entry {
+                ConfigSelectEntry::Option(option) => values.push(option),
+                ConfigSelectEntry::Group(group) => values.extend(group.options.iter()),
+            }
+        }
+        values
+    }
+
+    /// The option value with this id, when it exists.
+    pub fn value(&self, value: &str) -> Option<&ConfigSelectOption> {
+        self.selectable_values()
+            .into_iter()
+            .find(|option| option.value == value)
+    }
+
+    /// The current value as text, when the option is a `select`.
+    pub fn current_text(&self) -> Option<&str> {
+        self.current_value.as_text()
+    }
+}
+
+/// The model option of a session, if the agent announced one.
+pub fn model_option(options: &[SessionConfigOption]) -> Option<&SessionConfigOption> {
+    options.iter().find(|option| option.is_model())
+}
+
+/// `session/set_config_option` request parameters (ACP v1). A string value is
+/// the default variant of the discriminated union, so no `type` is sent.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct SetSessionConfigOptionRequest {
+    pub session_id: SessionId,
+    pub config_id: String,
+    pub value: String,
+}
+
+/// `session/set_config_option` response: the full configuration state.
+#[derive(Debug, Clone, PartialEq, Eq, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct SetSessionConfigOptionResponse {
+    #[serde(default)]
+    pub config_options: Vec<SessionConfigOption>,
 }
 
 /// One block of a prompt or of a streamed message.
@@ -486,6 +644,11 @@ pub enum SessionUpdate {
     },
     #[serde(rename_all = "camelCase")]
     CurrentModeUpdate { current_mode_id: String },
+    #[serde(rename_all = "camelCase")]
+    ConfigOptionUpdate {
+        #[serde(default)]
+        config_options: Vec<SessionConfigOption>,
+    },
     /// A variant this client does not know yet.
     #[serde(other)]
     Unknown,
@@ -503,6 +666,7 @@ impl SessionUpdate {
             Self::Plan { .. } => "plan",
             Self::AvailableCommandsUpdate { .. } => "available_commands_update",
             Self::CurrentModeUpdate { .. } => "current_mode_update",
+            Self::ConfigOptionUpdate { .. } => "config_option_update",
             Self::Unknown => "unknown",
         }
     }

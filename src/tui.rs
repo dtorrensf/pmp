@@ -323,6 +323,22 @@ where
         {
             app.agent_session_closed(&closed);
         }
+        if let Some((session, value)) = app.take_model_choice() {
+            match sessions.apply_model(&session, value.as_deref()).await {
+                Ok(model) => {
+                    if let Err(error) = sessions.begin_prompt(&session) {
+                        sessions.close(&session).await;
+                        app.agent_model_failed(error.user_message());
+                    } else {
+                        app.agent_model_selected(&session, model);
+                    }
+                }
+                Err(error) => {
+                    sessions.close(&session).await;
+                    app.agent_model_failed(error.user_message());
+                }
+            }
+        }
         if let Some(request) = app.take_agent_request() {
             start_agent_run(app, sessions, request).await;
         }
@@ -346,11 +362,14 @@ async fn start_agent_run(app: &mut App, sessions: &mut AgentSessions, request: A
         .await
     {
         Ok(started) => {
-            app.agent_session_started(started.session);
+            app.agent_session_started(started.session.clone(), started.model.clone());
             app.push_success(format!(
                 "Agent works in branch {} at {}",
                 started.workspace.branch, started.workspace.path
             ));
+            if let Some(picker) = started.model_picker {
+                app.request_model_choice(started.session, picker);
+            }
             // Show the task's new in-progress state without waiting for the
             // dashboard's periodic refresh.
             app.dispatch(Action::Refresh);
@@ -435,6 +454,17 @@ fn render_app_frame(app: &mut App, frame: &mut Frame, ui: &UiContext) {
     }
     if let Some(panel) = app.agent_panel_view() {
         agent::render_panel(frame, area, &panel, ui);
+    }
+    if let Some(picker) = app.model_picker() {
+        agent::render_model_picker(
+            frame,
+            area,
+            &picker.agent,
+            picker.task_id,
+            &picker.choices,
+            picker.selected,
+            ui,
+        );
     }
     if let Some(dialog) = app.permission_dialog() {
         agent::render_permission(frame, area, &dialog, ui);
@@ -885,7 +915,7 @@ mod tests {
         app.dispatch(Action::ImplementTask { task_id });
         let _request = app.take_agent_request().expect("the run is queued");
         let session = crate::acp::SessionId::new("sess-refresh");
-        app.agent_session_started(session.clone());
+        app.agent_session_started(session.clone(), None);
         // The run opened the panel; close it so `q` reaches the screen and the
         // scripted channel can stop the loop.
         assert!(app.handle_agent_key(KeyCode::Esc, KeyModifiers::NONE));
@@ -1455,6 +1485,7 @@ mod tests {
                 command: "unused".to_string(),
                 args: Vec::new(),
                 env: BTreeMap::new(),
+                model: None,
             },
         )]));
         app.dispatch(Action::Navigate(Screen::VersionDashboard {
@@ -1490,7 +1521,7 @@ mod tests {
                 repo,
             )
             .unwrap();
-        app.agent_session_started(session.clone());
+        app.agent_session_started(session.clone(), None);
         (session, agent, expected_prompt)
     }
 
@@ -1642,6 +1673,7 @@ mod tests {
                 command: "pmp-agent-that-does-not-exist".to_string(),
                 args: Vec::new(),
                 env: BTreeMap::new(),
+                model: None,
             },
         )]));
         app.dispatch(Action::ImplementTask { task_id });
@@ -1745,7 +1777,7 @@ mod tests {
                 repo.clone(),
             )
             .unwrap();
-        app.agent_session_started(session);
+        app.agent_session_started(session, None);
         let stop = Arc::new(AtomicBool::new(false));
         let mut source = ChannelSource {
             receiver,

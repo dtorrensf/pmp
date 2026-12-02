@@ -88,7 +88,34 @@ for line in sys.stdin:
         })
     elif method == "session/new":
         open(CAPTURE + ".session", "w").write(json.dumps(message.get("params", {})))
-        result(request_id, {"sessionId": "fake-session"})
+        answer = {"sessionId": "fake-session"}
+        if MODE == "models":
+            answer["configOptions"] = [{
+                "id": "model",
+                "name": "Model",
+                "category": "model",
+                "type": "select",
+                "currentValue": "sonnet",
+                "options": [
+                    {"value": "sonnet", "name": "Sonnet"},
+                    {"value": "opus", "name": "Opus", "description": "Most capable"},
+                ],
+            }]
+        result(request_id, answer)
+    elif method == "session/set_config_option":
+        open(CAPTURE + ".model", "w").write(json.dumps(message.get("params", {})))
+        value = message.get("params", {}).get("value", "sonnet")
+        result(request_id, {"configOptions": [{
+            "id": "model",
+            "name": "Model",
+            "category": "model",
+            "type": "select",
+            "currentValue": value,
+            "options": [
+                {"value": "sonnet", "name": "Sonnet"},
+                {"value": "opus", "name": "Opus", "description": "Most capable"},
+            ],
+        }]})
     elif method == "session/prompt":
         open(CAPTURE + ".prompt", "w").write(json.dumps(message.get("params", {})))
         if MODE == "garbage_prompt":
@@ -231,6 +258,10 @@ fn init_repo(dir: &Path) {
 }
 
 fn sandbox() -> Sandbox {
+    sandbox_with_mode("ok")
+}
+
+fn sandbox_with_mode(mode: &str) -> Sandbox {
     let temp = tempfile::tempdir().unwrap();
     let data_home = temp.path().join("data");
     let data_dir = data_home.join("pmp");
@@ -265,7 +296,7 @@ fn sandbox() -> Sandbox {
     write_config(
         &config_home,
         &agent,
-        "ok",
+        mode,
         &capture,
         &pid_file,
         &BTreeMap::new(),
@@ -364,6 +395,10 @@ impl Sandbox {
             .collect()
     }
 
+    fn capture_path(&self, extension: &str) -> PathBuf {
+        self.capture.with_extension(extension)
+    }
+
     fn capture(&self, extension: &str) -> Value {
         let path = self.capture.with_extension(extension);
         serde_json::from_str(
@@ -385,6 +420,89 @@ impl Sandbox {
             std::thread::sleep(Duration::from_millis(20));
         }
     }
+}
+
+fn python_available() -> bool {
+    if Command::new("python3").arg("--version").output().is_err() {
+        eprintln!("skipping: python3 is not available");
+        return false;
+    }
+    true
+}
+
+#[test]
+fn task_run_applies_and_records_the_model_override() {
+    if !python_available() {
+        return;
+    }
+    let sandbox = sandbox_with_mode("models");
+    let output = sandbox.run(&["--json", "--model", "opus"]);
+    let stdout = String::from_utf8_lossy(&output.stdout);
+    assert!(output.status.success(), "{stdout}\n{output:?}");
+
+    let events = sandbox.json_lines(&output);
+    let start = events
+        .iter()
+        .find(|event| event["event"] == "start")
+        .expect("a start event");
+    assert_eq!(start["model"], "opus");
+
+    let sent = sandbox.capture("model");
+    assert_eq!(sent["sessionId"], "fake-session");
+    assert_eq!(sent["configId"], "model");
+    assert_eq!(sent["value"], "opus");
+
+    let runs = sandbox.repo.list_agent_runs(sandbox.task_id).unwrap();
+    assert_eq!(runs.len(), 1);
+    assert_eq!(runs[0].model.as_deref(), Some("opus"));
+    assert_eq!(runs[0].status, AgentRunStatus::Finished);
+}
+
+#[test]
+fn a_headless_run_without_a_model_keeps_and_records_the_agent_default() {
+    if !python_available() {
+        return;
+    }
+    let sandbox = sandbox_with_mode("models");
+    let output = sandbox.run(&["--json"]);
+    let stdout = String::from_utf8_lossy(&output.stdout);
+    assert!(output.status.success(), "{stdout}\n{output:?}");
+
+    let events = sandbox.json_lines(&output);
+    let start = events
+        .iter()
+        .find(|event| event["event"] == "start")
+        .expect("a start event");
+    assert_eq!(start["model"], "sonnet");
+    assert!(
+        !sandbox.capture_path("model").exists(),
+        "the agent default must not be sent as an override"
+    );
+
+    let runs = sandbox.repo.list_agent_runs(sandbox.task_id).unwrap();
+    assert_eq!(runs[0].model.as_deref(), Some("sonnet"));
+    assert_eq!(runs[0].status, AgentRunStatus::Finished);
+}
+
+#[test]
+fn an_unavailable_model_fails_before_the_prompt() {
+    if !python_available() {
+        return;
+    }
+    let sandbox = sandbox_with_mode("models");
+    let output = sandbox.run(&["--model", "gpt"]);
+    let stderr = String::from_utf8_lossy(&output.stderr);
+    assert!(!output.status.success(), "{stderr}");
+    assert!(stderr.contains("not available"), "{stderr}");
+    assert!(stderr.contains("sonnet, opus"), "{stderr}");
+    assert!(
+        !sandbox.capture_path("prompt").exists(),
+        "the prompt must not be sent"
+    );
+    let runs = sandbox.repo.list_agent_runs(sandbox.task_id).unwrap();
+    assert_eq!(runs.len(), 1);
+    assert_eq!(runs[0].status, AgentRunStatus::Failed);
+    assert!(runs[0].model.is_none());
 }
 
 #[test]

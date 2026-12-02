@@ -393,6 +393,9 @@ impl crate::db::repository::RunRepository for FaultyRepository {
     fn set_agent_run_session(&self, _: i64, _: &str) -> Result<(), AppError> {
         unexpected!("set_agent_run_session")
     }
+    fn set_agent_run_model(&self, _: i64, _: Option<&str>) -> Result<(), AppError> {
+        unexpected!("set_agent_run_model")
+    }
     fn attach_agent_run_workspace(
         &self,
         _: i64,

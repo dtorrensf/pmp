@@ -32,7 +32,8 @@ Subcommands:
 
 Sending a task to an agent:
   TUI: open a task and press i to send it to an ACP agent (a picker asks which
-       when several [agents.<name>] profiles are configured); the project needs
+       when several [agents.<name>] profiles are configured; a second picker
+       chooses the model when the agent announces more than one); the project needs
        an absolute working_dir, the task must not be done and its dependencies
        must be done; PMP marks it in_progress, injects a project-scoped `pmp`
        MCP server and opens the agent panel (Output/Plan/Tools/History tabs;
@@ -45,7 +46,8 @@ Sending a task to an agent:
        detail and permission decisions stay in the JSONL transcript. Each run works in its own Git worktree (branch pmp/task-N-run-M)
        created from HEAD; the project must be a clean Git repository with a
        commit. The History tab shows the worktree; c cleans up a finished run.
-  CLI: pmp task run <task_id> --agent <profile> [--json] [--allow-permissions]
+  CLI: pmp task run <task_id> --agent <profile> [--model <id>] [--json]
+       [--allow-permissions]
        runs in an isolated worktree that is kept for review; `pmp task cleanup`
        removes it only with explicit confirmation flags.
        same validation, prompt, project-scoped pmp MCP, closing note, and an

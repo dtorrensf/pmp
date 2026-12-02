@@ -113,6 +113,13 @@ fn list_resolves_the_config_file_and_the_environment() {
     assert!(
         outcome
             .stdout
+            .contains("agents.sim.model = (agent default) (default)"),
+        "{}",
+        outcome.stdout
+    );
+    assert!(
+        outcome
+            .stdout
             .contains("agents.sim.env = 1 variable(s) (hidden)"),
         "{}",
         outcome.stdout
@@ -251,7 +258,7 @@ fn set_rejects_invalid_values_and_writes_nothing() {
 }
 
 #[test]
-fn set_agent_profile_command_and_args_round_trips() {
+fn set_agent_profile_command_args_and_model_round_trip() {
     let (_dir, config_file) = sandbox();
 
     assert_eq!(
@@ -264,6 +271,10 @@ fn set_agent_profile_command_and_args_round_trips() {
         &[],
     );
     assert_eq!(outcome.code, 0, "{outcome:?}");
+    assert_eq!(
+        run(&config_file, &["set", "agents.sim.model", "opus"], &[]).code,
+        0
+    );
 
     let text = read(&config_file);
     assert!(text.contains("[agents.sim]"), "{text}");
@@ -272,10 +283,25 @@ fn set_agent_profile_command_and_args_round_trips() {
         text.contains("args = [\"--stdio\", \"--verbose\"]"),
         "{text}"
     );
+    assert!(text.contains("model = \"opus\""), "{text}");
 
     let get = run(&config_file, &["get", "agents.sim"], &[]);
     assert!(get.stdout.contains("agents.sim.command = sim-acp"));
     assert!(get.stdout.contains("agents.sim.args = --stdio --verbose"));
+    assert!(get.stdout.contains("agents.sim.model = opus"));
+
+    // An empty value returns the profile to the agent's own default.
+    assert_eq!(
+        run(&config_file, &["set", "agents.sim.model", ""], &[]).code,
+        0
+    );
+    assert!(
+        !read(&config_file).contains("model = "),
+        "{}",
+        read(&config_file)
+    );
+    let get = run(&config_file, &["get", "agents.sim"], &[]);
+    assert!(get.stdout.contains("agents.sim.model = (agent default)"));
 }
 
 #[test]

@@ -14,6 +14,7 @@ fn profile(command: &str) -> AgentProfile {
         command: command.to_string(),
         args: Vec::new(),
         env: Default::default(),
+        model: None,
     }
 }
 

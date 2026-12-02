@@ -26,6 +26,7 @@ fn parses_the_required_fields_and_the_flags() {
         Invocation::Run(Options {
             task_id: 42,
             agent: "claude".to_string(),
+            model: None,
             json: true,
             allow_permissions: false,
         })
@@ -38,10 +39,33 @@ fn parses_the_required_fields_and_the_flags() {
         Invocation::Run(Options {
             task_id: 7,
             agent: "codex".to_string(),
+            model: None,
             json: false,
             allow_permissions: true,
         })
     );
+}
+
+#[test]
+fn parses_a_per_run_model_override() {
+    assert_eq!(
+        parse_args(&args(&[
+            "run", "42", "--agent", "claude", "--model", "opus",
+        ]))
+        .unwrap(),
+        Invocation::Run(Options {
+            task_id: 42,
+            agent: "claude".to_string(),
+            model: Some("opus".to_string()),
+            json: false,
+            allow_permissions: false,
+        })
+    );
+    let parsed = parse_args(&args(&["run", "42", "--agent=claude", "--model=haiku"])).unwrap();
+    let Invocation::Run(options) = parsed else {
+        panic!("expected a run");
+    };
+    assert_eq!(options.model.as_deref(), Some("haiku"));
 }
 
 #[test]
@@ -66,6 +90,22 @@ fn rejects_missing_or_invalid_arguments() {
         (
             &["run", "1", "--agent", "a", "--bogus"],
             "unknown task run option",
+        ),
+        (
+            &["run", "1", "--agent", "a", "--model"],
+            "--model needs a model id",
+        ),
+        (
+            &["run", "1", "--agent", "a", "--model", ""],
+            "non-empty model id",
+        ),
+        (
+            &["run", "1", "--agent", "a", "--model", "a", "--model", "b"],
+            "only once",
+        ),
+        (
+            &["run", "1", "--agent", "a", "--model", "two words"],
+            "without spaces",
         ),
     ];
     for (input, expected) in cases {

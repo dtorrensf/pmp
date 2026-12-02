@@ -405,6 +405,18 @@ fn entries(snapshot: &Snapshot, lookup: &dyn Fn(&str) -> Option<String>) -> Vec<
             },
         });
         entries.push(Entry {
+            key: format!("agents.{name}.model"),
+            value: profile
+                .model
+                .clone()
+                .unwrap_or_else(|| "(agent default)".to_string()),
+            source: if has(raw, &["agents", name, "model"]) {
+                Source::Config
+            } else {
+                Source::Default
+            },
+        });
+        entries.push(Entry {
             key: format!("agents.{name}.env"),
             value: if profile.env.is_empty() {
                 "(none)".to_string()
@@ -483,6 +495,7 @@ enum Setting {
     LogFile,
     AgentCommand(String),
     AgentArgs(String),
+    AgentModel(String),
 }
 
 fn parse_setting(key: &str) -> Result<Setting, String> {
@@ -509,7 +522,8 @@ fn parse_setting(key: &str) -> Result<Setting, String> {
                 Setting::Token(token.to_string())
             } else if let Some(rest) = key.strip_prefix("agents.") {
                 let (name, field) = rest.split_once('.').ok_or_else(|| {
-                    "expected agents.<name>.command or agents.<name>.args".to_string()
+                    "expected agents.<name>.command, agents.<name>.args or agents.<name>.model"
+                        .to_string()
                 })?;
                 if !is_valid_name(name) {
                     return Err(
@@ -519,6 +533,7 @@ fn parse_setting(key: &str) -> Result<Setting, String> {
                 match field {
                     "command" => Setting::AgentCommand(name.to_string()),
                     "args" => Setting::AgentArgs(name.to_string()),
+                    "model" => Setting::AgentModel(name.to_string()),
                     "env" => {
                         return Err(format!(
                             "agents.{name}.env contains secrets and is not editable here; \
@@ -527,7 +542,7 @@ fn parse_setting(key: &str) -> Result<Setting, String> {
                     }
                     other => {
                         return Err(format!(
-                            "unknown agent profile key '{other}'; expected command or args"
+                            "unknown agent profile key '{other}'; expected command, args or model"
                         ));
                     }
                 }
@@ -687,6 +702,20 @@ fn apply(document: &mut DocumentMut, setting: &Setting, raw: &str) -> Result<Str
             let profile = child(document, &["agents", name])?;
             profile.insert("args", value(array));
             Ok(format!("{args:?}"))
+        }
+        Setting::AgentModel(name) => {
+            let model = raw.trim();
+            if model.chars().any(char::is_whitespace) {
+                return Err("model must be a single value, without spaces".to_string());
+            }
+            let profile = child(document, &["agents", name])?;
+            if model.is_empty() {
+                profile.remove("model");
+                Ok("(agent default)".to_string())
+            } else {
+                profile.insert("model", value(model));
+                Ok(model.to_string())
+            }
         }
     }
 }
