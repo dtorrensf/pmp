@@ -56,6 +56,15 @@ Sending a task to an agent:
        2 usage/unknown profile/task cannot start.
   History: MCP list_agent_runs; pmp doctor; ~/.local/share/pmp/runs/*.jsonl.
 
+Assisting form creation:
+  In a project, version or task form press Ctrl+a. The agent receives the
+  current draft, the project/version context and the form constraints, and
+  replies with a structured pmp-proposal block. PMP validates it with the
+  normal form rules and shows the proposed fields; Ctrl+y applies them, Esc
+  cancels without touching the draft, and Ctrl+S still saves. The assistant
+  runs with your [agents.<name>] profile and optional model picker, but with NO
+  pmp MCP server: it cannot create or modify records.
+
 MCP 1.0 contract (pmp mcp):
   36 tools; resources pmp://projects + pmp://projects/{id} + /tasks + /versions,
   pmp://versions/{id}/tasks + /summaries, pmp://summaries/{id}; prompts

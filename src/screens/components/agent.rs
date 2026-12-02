@@ -832,7 +832,7 @@ pub fn render_model_picker(
     frame: &mut Frame,
     area: Rect,
     agent: &str,
-    task_id: i64,
+    task_id: Option<i64>,
     choices: &[crate::acp::ModelChoice],
     selected: usize,
     ui: &UiContext,
@@ -850,9 +850,13 @@ pub fn render_model_picker(
         ])
         .split(inner);
 
+    let subject = task_id.map_or_else(
+        || "the form assistant".to_string(),
+        |task_id| format!("task #{task_id}"),
+    );
     frame.render_widget(
         Paragraph::new(format!(
-            "{agent} will run task #{task_id} with the model you choose. \
+            "{agent} will run {subject} with the model you choose. \
              The agent default keeps its current configuration."
         ))
         .style(ui.muted_style())
@@ -1372,7 +1376,7 @@ mod tests {
                     frame,
                     frame.area(),
                     "claude",
-                    257,
+                    Some(257),
                     &choices,
                     2,
                     &UiContext::default(),

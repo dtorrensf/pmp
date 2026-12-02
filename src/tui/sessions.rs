@@ -163,18 +163,21 @@ pub struct AgentSessions {
     mcp_data_dir: Option<PathBuf>,
     /// Root of the per-run worktrees, outside every project checkout.
     worktrees_dir: Option<PathBuf>,
+    /// Form-assistant sessions: no task, no run and no MCP server (C20).
+    assistants: crate::tui::assistant::AssistantSessions,
 }
 
 impl AgentSessions {
     /// A registry that publishes into the TUI channel behind `sender`.
     pub fn new(sender: UnboundedSender<TuiEvent>) -> Self {
         Self {
-            sender,
+            sender: sender.clone(),
             sessions: BTreeMap::new(),
             runs_dir: None,
             mcp_executable: None,
             mcp_data_dir: None,
             worktrees_dir: None,
+            assistants: crate::tui::assistant::AssistantSessions::new(sender),
         }
     }
 
@@ -766,6 +769,46 @@ impl AgentSessions {
         for session in sessions {
             let _ = self.close(&session).await;
         }
+        self.assistants.cancel_all().await;
+    }
+
+    /// Launches a form assistant. It never touches the database.
+    pub async fn start_assistant(
+        &mut self,
+        agent: &str,
+        profile: &AgentProfile,
+        cwd: &std::path::Path,
+        prompt: String,
+    ) -> Result<crate::tui::assistant::StartedAssistant, AppError> {
+        self.assistants.start(agent, profile, cwd, prompt).await
+    }
+
+    pub fn contains_assistant(&self, session: &SessionId) -> bool {
+        self.assistants.contains(session)
+    }
+
+    pub async fn apply_assistant_model(
+        &self,
+        session: &SessionId,
+        value: Option<&str>,
+    ) -> Result<Option<String>, AppError> {
+        self.assistants.apply_model(session, value).await
+    }
+
+    pub fn begin_assistant_prompt(&self, session: &SessionId) -> Result<(), AppError> {
+        self.assistants.begin_prompt(session)
+    }
+
+    pub fn send_assistant_follow_up(
+        &self,
+        session: &SessionId,
+        text: impl Into<String>,
+    ) -> Result<(), AppError> {
+        self.assistants.send(session, text)
+    }
+
+    pub async fn close_assistant(&mut self, session: &SessionId) -> Option<SessionId> {
+        self.assistants.close(session).await
     }
 }
 
@@ -791,7 +834,7 @@ fn fail_launch(repo: &dyn Repository, run_id: i64, agent: &str, error: AppError)
 /// Negociates the protocol and creates a session in `cwd`, injecting the MCP
 /// servers the agent must connect to. Kept apart so the caller can shut the
 /// process down when either step fails.
-async fn open_session(
+pub(crate) async fn open_session(
     client: &AcpClient,
     cwd: &Path,
     mcp_servers: Vec<McpServer>,

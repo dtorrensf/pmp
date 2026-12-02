@@ -3,7 +3,7 @@
 use std::collections::HashSet;
 use std::sync::Arc;
 
-use crossterm::event::{Event, KeyCode, KeyEvent};
+use crossterm::event::{Event, KeyCode, KeyEvent, KeyModifiers};
 use ratatui::{
     Frame,
     layout::{Constraint, Direction, Layout, Rect},
@@ -13,8 +13,10 @@ use ratatui::{
 use ratatui_textarea::{CursorMove, TextArea};
 
 use crate::application;
+use crate::application::assistant::{FormDraft, FormKind, Proposal};
 use crate::db::repository::Repository;
 use crate::domain::task::{Priority, Status, Task, TaskNote};
+use crate::domain::task_description::{compose_description, split_description};
 use crate::screens::components::badge::Badge;
 use crate::screens::components::empty_state::hint_empty_state;
 use crate::screens::components::fields::{
@@ -61,6 +63,7 @@ pub struct TaskForm {
 impl TaskForm {
     pub const KEYBINDINGS: &[(KeyEvent, &'static str)] = &[
         (ctrl('s'), "Submit"),
+        (ctrl('a'), "Assist"),
         (key(KeyCode::Esc), "Cancel"),
         (key(KeyCode::PageDown), "Scroll deps/notes"),
         (key(KeyCode::PageUp), "Scroll deps/notes"),
@@ -144,6 +147,69 @@ impl TaskForm {
 
     pub fn selected_deps(&self) -> &HashSet<i64> {
         &self.selected_deps
+    }
+
+    /// The values the user already typed, for the assistant prompt.
+    pub fn draft(&self) -> FormDraft {
+        FormDraft {
+            kind: Some(FormKind::Task),
+            project_id: Some(self.project_id),
+            version_id: Some(self.version_id),
+            task_id: self.task_id,
+            name: self.name.clone(),
+            description: self.description.lines().join("\n"),
+            status: Some(self.status.as_str().to_string()),
+            priority: Some(self.priority),
+            depends_on_ids: self.selected_deps.iter().copied().collect(),
+            ..FormDraft::default()
+        }
+    }
+
+    /// Copies the accepted fields into the form. Task sections are merged with
+    /// the current description so a proposal only rewrites what it names.
+    pub fn apply_proposal(&mut self, proposal: &Proposal) -> bool {
+        let Proposal::Task {
+            name,
+            context,
+            requirements,
+            benefits,
+            priority,
+            depends_on,
+            ..
+        } = proposal
+        else {
+            return false;
+        };
+        if let Some(name) = name {
+            self.name.clone_from(name);
+        }
+        if context.is_some() || requirements.is_some() || benefits.is_some() {
+            let mut sections = split_description(&self.description.lines().join("\n"));
+            if let Some(context) = context {
+                sections.context.clone_from(context);
+            }
+            if let Some(requirements) = requirements {
+                sections.requirements.clone_from(requirements);
+            }
+            if let Some(benefits) = benefits {
+                sections.benefits.clone_from(benefits);
+            }
+            let mut textarea = TextArea::default();
+            textarea.insert_str(compose_description(
+                &sections.context,
+                &sections.requirements,
+                &sections.benefits,
+            ));
+            textarea.move_cursor(CursorMove::Jump(0, 0));
+            self.description = textarea;
+        }
+        if let Some(priority) = priority {
+            self.priority = *priority;
+        }
+        if let Some(depends_on) = depends_on {
+            self.selected_deps = depends_on.iter().copied().collect();
+        }
+        true
     }
 
     fn handle_popup_event(&mut self, code: &KeyCode) -> Option<Action> {
@@ -372,6 +438,9 @@ impl Component for TaskForm {
 
     fn handle_event(&mut self, event: &Event) -> Option<Action> {
         let (code, modifiers) = key_press(event)?;
+        if code == KeyCode::Char('a') && modifiers == KeyModifiers::CONTROL {
+            return Some(Action::AssistForm(self.draft()));
+        }
         if is_submit(code, modifiers) {
             return self.submit();
         }
@@ -919,6 +988,47 @@ mod tests {
     }
 
     #[test]
+    fn applying_a_proposal_merges_sections_and_sets_priority_and_dependencies() {
+        let (repo, mut form, project_id) = setup();
+        let version_id = form.version_id;
+        form.name = "Manual".to_string();
+        form.description = ratatui_textarea::TextArea::default();
+        form.description
+            .insert_str("## Context\n\nOld context\n\n## Benefits\n\nOld benefit");
+        let dependency = repo
+            .create_task(
+                project_id,
+                version_id,
+                "Dependency",
+                "",
+                Status::Todo,
+                Priority::Medium,
+            )
+            .unwrap()
+            .id
+            .unwrap();
+        let proposal = crate::application::assistant::Proposal::Task {
+            summary: None,
+            name: Some("Better".to_string()),
+            context: Some("New context".to_string()),
+            requirements: Some("- one".to_string()),
+            benefits: None,
+            priority: Some(Priority::High),
+            depends_on: Some(vec![dependency]),
+        };
+        assert!(form.apply_proposal(&proposal));
+        assert_eq!(form.name, "Better");
+        assert_eq!(form.priority, Priority::High);
+        assert_eq!(form.selected_deps, HashSet::from([dependency]));
+        let sections = crate::domain::task_description::split_description(
+            &form.description.lines().join("\n"),
+        );
+        assert_eq!(sections.context, "New context");
+        assert_eq!(sections.requirements, "- one");
+        assert_eq!(sections.benefits, "Old benefit");
+    }
+
+    #[test]
     fn keybindings_match_spec() {
         let keys: Vec<(KeyCode, &str)> = TaskForm::KEYBINDINGS
             .iter()
@@ -928,6 +1038,7 @@ mod tests {
             keys,
             vec![
                 (KeyCode::Char('s'), "Submit"),
+                (KeyCode::Char('a'), "Assist"),
                 (KeyCode::Esc, "Cancel"),
                 (KeyCode::PageDown, "Scroll deps/notes"),
                 (KeyCode::PageUp, "Scroll deps/notes"),

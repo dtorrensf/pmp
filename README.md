@@ -225,6 +225,30 @@ releases (bare `session/update` lines) are still read. The closing note is added
 to the task in the same transaction that closes the run, and the history is
 available through the MCP tool `list_agent_runs`.
 
+### Assisting a form with an agent
+
+The project, version and task forms have an **Assist** action
+(**Ctrl+a**). It opens a conversation over the form without closing or
+rebuilding it: the draft is sent as context together with the project or
+version it belongs to, the constraints of the form and, for tasks, the
+Context/Requirements/Benefits sections, priority and available dependencies.
+The form keeps every manual edit if you cancel with **Esc**.
+
+The agent runs through the same `[agents.<name>]` profiles, in the project
+directory (or the directory PMP was started from when creating the first
+project) and with the same model picker as a run. This session deliberately
+gets **no PMP MCP server**: the assistant cannot create or modify records and
+never writes to the database.
+
+A proposal must be a structured `pmp-proposal` JSON block. PMP parses it,
+validates it with the same rules as the normal forms (names, text sizes,
+working directory, version status, task priority and dependencies) and shows
+the fields it would overwrite. Only **Ctrl+y** copies the accepted values into
+the form; a malformed or empty proposal stays in the conversation with the
+error, so you can ask for a correction. Afterwards you keep editing normally
+and save with **Ctrl+S** through the usual use case; the agent never saves for
+you. Conversation errors and **Esc** cancel without touching the draft.
+
 ### Running a task from the command line
 
 The same implementation flow is available without the TUI:

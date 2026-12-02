@@ -13,6 +13,7 @@
 //! TUI turning [`AppError`](crate::domain::error::AppError) into toasts and MCP
 //! into tool errors.
 
+pub mod assistant;
 pub mod dependencies;
 pub mod export;
 pub mod notes;
@@ -33,7 +34,8 @@ mod architecture_tests {
     /// (`rmcp`, `crate::mcp`), and must not reach back into the TUI `App`.
     #[test]
     fn application_layer_is_free_of_presentation_and_transport() {
-        let files: [(&str, &str); 12] = [
+        let files: [(&str, &str); 13] = [
+            ("assistant.rs", include_str!("assistant.rs")),
             ("export.rs", include_str!("export.rs")),
             ("projects.rs", include_str!("projects.rs")),
             ("versions.rs", include_str!("versions.rs")),
@@ -52,7 +54,7 @@ mod architecture_tests {
             "rmcp",
             "crate::screens",
             "crate::mcp",
-            "crate::app",
+            "crate::app::",
         ];
         for (name, source) in files {
             for token in forbidden {

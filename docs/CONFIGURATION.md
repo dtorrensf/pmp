@@ -349,6 +349,16 @@ waiting; only chooses an `optionId` the agent offered (never invents ids):
   agent; unknown kinds → `other`; missing title → "The agent asks for
   permission".
 
+### Form assistance
+
+The **Assist** action of the project, version and task forms (**Ctrl+a**) launches the selected
+`[agents.<name>]` profile in the project's `working_dir` (or the directory PMP
+was started from for the first project). It applies the profile `model` and,
+when the agent announces several models, the same model picker as a run. The
+session receives **no** PMP MCP server: it only writes a proposal that the form
+applies after Ctrl+y and saves with Ctrl+S. Esc closes it without touching the
+draft.
+
 ### Agent runs
 
 Every attempt (including launch failures, `session_id = "unstarted"`) is a

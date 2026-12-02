@@ -20,6 +20,7 @@ use crate::screens::{
 use crate::tui::events::PermissionAsk;
 
 pub(crate) mod agents;
+pub(crate) mod assistant;
 mod outcome;
 mod project_actions;
 mod summary_actions;
@@ -82,6 +83,17 @@ pub struct App {
     pending_follow_up: Option<(SessionId, String)>,
     /// Session the loop must close explicitly.
     pending_session_close: Option<SessionId>,
+    /// Form assistant open over a creation form (C20).
+    assistant: Option<assistant::FormAssistant>,
+    /// Assistant the loop must launch, exactly once.
+    pending_assistant_request: Option<assistant::AssistantRequest>,
+    /// Follow-up the loop must send to the assistant.
+    pending_assistant_follow_up: Option<(SessionId, String)>,
+    /// Assistant session the loop must close.
+    pending_assistant_close: Option<SessionId>,
+    /// Directory proposed when creating a project and used as the assistant's
+    /// fallback working directory.
+    default_working_dir: Option<String>,
     /// Permission requests waiting for the user, oldest first. The front one is
     /// the open dialog.
     permission_queue: VecDeque<PermissionAsk>,
@@ -138,6 +150,11 @@ impl App {
             pending_cancel: None,
             pending_follow_up: None,
             pending_session_close: None,
+            assistant: None,
+            pending_assistant_request: None,
+            pending_assistant_follow_up: None,
+            pending_assistant_close: None,
+            default_working_dir: None,
             permission_queue: VecDeque::new(),
             permission_selected: 0,
             allowlist: Allowlist::default(),
@@ -172,6 +189,7 @@ impl App {
     /// root passes the directory `pmp` was started from, so screens keep not
     /// reading the environment.
     pub fn set_default_working_dir(&mut self, dir: Option<String>) {
+        self.default_working_dir.clone_from(&dir);
         self.components.project_form.set_default_working_dir(dir);
     }
 
@@ -426,6 +444,10 @@ impl App {
         match action {
             Action::Navigate(screen) => {
                 self.navigate(screen);
+                None
+            }
+            Action::AssistForm(draft) => {
+                self.request_form_assistance(draft);
                 None
             }
             Action::SaveProject {

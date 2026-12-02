@@ -59,6 +59,9 @@ pub enum TuiEvent {
     /// An agent asks permission for an operation. The loop answers from the
     /// allowlist or asks the user; the agent waits until it does.
     Permission(Box<PermissionAsk>),
+    /// Progress of a form-assistant session (C20). These sessions have no run,
+    /// no task and no MCP server, so they do not travel as [`AgentEvent`].
+    Assistant(Box<AssistantEvent>),
 }
 
 impl TuiEvent {
@@ -140,6 +143,33 @@ impl PartialEq for PermissionReply {
     fn eq(&self, other: &Self) -> bool {
         Arc::ptr_eq(&self.0, &other.0)
     }
+}
+
+/// Progress of one form-assistant turn.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum AssistantEvent {
+    /// A turn started (the first prompt or a follow-up).
+    TurnStarted {
+        session: SessionId,
+        /// 1-based turn of the session.
+        turn: u32,
+    },
+    /// Streamed assistant text.
+    Text { session: SessionId, text: String },
+    /// A turn ended.
+    TurnFinished {
+        session: SessionId,
+        turn: u32,
+        outcome: AgentRunOutcome,
+        /// Full assistant text of this turn, capped.
+        transcript: String,
+        /// The connection ended and no follow-up can be sent.
+        session_closed: bool,
+        /// Effective model of the session, when known.
+        model: Option<String>,
+        /// Follow-ups still queued after this turn.
+        queued: usize,
+    },
 }
 
 /// The start of one prompt turn of a multi-turn session.

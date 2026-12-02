@@ -456,7 +456,12 @@ where
                     }
                     Some(TuiEvent::AgentTurnStarted(_)) => {}
                     // The channel carries only agent events in this mode.
-                    Some(TuiEvent::Tick | TuiEvent::Input(_) | TuiEvent::Update(_)) => {}
+                    Some(
+                        TuiEvent::Tick
+                        | TuiEvent::Input(_)
+                        | TuiEvent::Update(_)
+                        | TuiEvent::Assistant(_),
+                    ) => {}
                     None => {
                         let error = AppError::AgentFailed(
                             "the agent session ended without a result".to_string(),

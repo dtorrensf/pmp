@@ -2,6 +2,7 @@
 // SPDX-License-Identifier: AGPL-3.0-or-later
 pub mod activity;
 pub mod agent;
+pub mod assistant;
 pub mod badge;
 pub mod confirm_dialog;
 pub mod empty_state;

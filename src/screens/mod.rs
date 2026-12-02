@@ -171,6 +171,9 @@ pub enum Action {
     ImplementTask {
         task_id: i64,
     },
+    /// Open the conversational assistant over the active creation form. The
+    /// draft travels with the action so the form is never rebuilt or lost.
+    AssistForm(crate::application::assistant::FormDraft),
     /// Open the session panel of the selected task: live plan, tool calls,
     /// streamed output and persisted history.
     OpenAgentPanel {

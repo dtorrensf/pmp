@@ -18,12 +18,14 @@ use ratatui::{Frame, Terminal};
 use signal_hook::consts::signal::{SIGINT, SIGTERM};
 use signal_hook::flag;
 
+pub mod assistant;
 pub mod events;
 pub mod sessions;
 pub mod transcript;
 
 use crate::app::App;
 use crate::app::agents::AgentRequest;
+use crate::app::assistant::AssistantRequest;
 use crate::config::{AppearanceConfig, Config};
 use crate::screens::components::agent;
 use crate::screens::components::glyphs::Glyphs;
@@ -295,6 +297,7 @@ where
                 }
             }
             TuiEvent::Permission(ask) => app.record_permission_ask(*ask),
+            TuiEvent::Assistant(event) => app.record_assistant_event(*event),
             TuiEvent::AgentTurnStarted(started) => app.agent_turn_started(&started),
             TuiEvent::AgentFinished(finished) => {
                 // A failed turn ends the session: finish its single run here,
@@ -324,26 +327,91 @@ where
             app.agent_session_closed(&closed);
         }
         if let Some((session, value)) = app.take_model_choice() {
-            match sessions.apply_model(&session, value.as_deref()).await {
-                Ok(model) => {
-                    if let Err(error) = sessions.begin_prompt(&session) {
-                        sessions.close(&session).await;
-                        app.agent_model_failed(error.user_message());
-                    } else {
-                        app.agent_model_selected(&session, model);
+            if sessions.contains_assistant(&session) {
+                match sessions
+                    .apply_assistant_model(&session, value.as_deref())
+                    .await
+                {
+                    Ok(model) => {
+                        if let Err(error) = sessions.begin_assistant_prompt(&session) {
+                            sessions.close_assistant(&session).await;
+                            app.assistant_model_failed(error.user_message());
+                        } else {
+                            app.assistant_model_selected(&session, model);
+                        }
+                    }
+                    Err(error) => {
+                        sessions.close_assistant(&session).await;
+                        app.assistant_model_failed(error.user_message());
                     }
                 }
-                Err(error) => {
-                    sessions.close(&session).await;
-                    app.agent_model_failed(error.user_message());
+            } else {
+                match sessions.apply_model(&session, value.as_deref()).await {
+                    Ok(model) => {
+                        if let Err(error) = sessions.begin_prompt(&session) {
+                            sessions.close(&session).await;
+                            app.agent_model_failed(error.user_message());
+                        } else {
+                            app.agent_model_selected(&session, model);
+                        }
+                    }
+                    Err(error) => {
+                        sessions.close(&session).await;
+                        app.agent_model_failed(error.user_message());
+                    }
                 }
             }
         }
         if let Some(request) = app.take_agent_request() {
             start_agent_run(app, sessions, request).await;
         }
+        if let Some((session, text)) = app.take_assistant_follow_up()
+            && let Err(error) = sessions.send_assistant_follow_up(&session, text)
+        {
+            app.assistant_follow_up_failed(error.user_message());
+        }
+        if let Some(session) = app.take_assistant_close() {
+            sessions.close_assistant(&session).await;
+            app.assistant_closed(&session);
+        }
+        if let Some(request) = app.take_assistant_request() {
+            start_form_assistant(app, sessions, request).await;
+        }
     }
     Ok(())
+}
+
+/// Launches the form assistant. It has no worktree, no run row and no MCP
+/// server; a failure only closes the modal with an error toast.
+async fn start_form_assistant(
+    app: &mut App,
+    sessions: &mut AgentSessions,
+    request: AssistantRequest,
+) {
+    let Some(profile) = app.agent_profile(&request.agent).cloned() else {
+        app.assistant_start_failed(format!(
+            "agent profile '{}' is not configured",
+            request.agent
+        ));
+        return;
+    };
+    match sessions
+        .start_assistant(
+            &request.agent,
+            &profile,
+            &request.prepared.cwd,
+            request.prepared.prompt,
+        )
+        .await
+    {
+        Ok(started) => {
+            app.assistant_session_started(&started);
+            if let Some(picker) = started.model_picker {
+                app.request_assistant_model_choice(started.session, picker);
+            }
+        }
+        Err(error) => app.assistant_start_failed(error.user_message()),
+    }
 }
 
 /// Launches the validated run. A failure leaves the task untouched and becomes
@@ -397,6 +465,7 @@ fn handle_input(app: &mut App, event: Event) -> Flow {
         return Flow::Quit;
     }
     if app.handle_agent_key(key.code, key.modifiers)
+        || app.handle_assistant_key(key.code, key.modifiers)
         || app.handle_update_key(key.code, key.modifiers)
         || app.handle_help_key(key.code, key.modifiers)
         || app.handle_toast_key(key.code)
@@ -454,6 +523,9 @@ fn render_app_frame(app: &mut App, frame: &mut Frame, ui: &UiContext) {
     }
     if let Some(panel) = app.agent_panel_view() {
         agent::render_panel(frame, area, &panel, ui);
+    }
+    if let Some(assistant) = app.assistant_view() {
+        crate::screens::components::assistant::render(frame, area, &assistant, ui);
     }
     if let Some(picker) = app.model_picker() {
         agent::render_model_picker(

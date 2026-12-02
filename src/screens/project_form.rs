@@ -2,7 +2,7 @@
 // SPDX-License-Identifier: AGPL-3.0-or-later
 use std::sync::Arc;
 
-use crossterm::event::{Event, KeyCode, KeyEvent};
+use crossterm::event::{Event, KeyCode, KeyEvent, KeyModifiers};
 use ratatui::{
     Frame,
     layout::{Constraint, Direction, Layout, Rect},
@@ -10,6 +10,7 @@ use ratatui::{
 use ratatui_textarea::{CursorMove, TextArea};
 
 use crate::application;
+use crate::application::assistant::{FormDraft, FormKind, Proposal};
 use crate::db::repository::Repository;
 use crate::screens::components::fields::{field_cursor_x, render_description_field, render_field};
 use crate::screens::components::form::{
@@ -33,8 +34,11 @@ pub struct ProjectForm {
 }
 
 impl ProjectForm {
-    pub const KEYBINDINGS: &[(KeyEvent, &'static str)] =
-        &[(ctrl('s'), "Submit"), (key(KeyCode::Esc), "Cancel")];
+    pub const KEYBINDINGS: &[(KeyEvent, &'static str)] = &[
+        (ctrl('s'), "Submit"),
+        (ctrl('a'), "Assist"),
+        (key(KeyCode::Esc), "Cancel"),
+    ];
 
     pub fn new(repo: Arc<dyn Repository>) -> Self {
         Self {
@@ -66,6 +70,45 @@ impl ProjectForm {
 
     pub fn return_to(&self) -> &Screen {
         &self.return_to
+    }
+
+    /// The values the user already typed, for the assistant prompt.
+    pub fn draft(&self) -> FormDraft {
+        FormDraft {
+            kind: Some(FormKind::Project),
+            project_id: self.project_id,
+            name: self.name.clone(),
+            description: self.description.lines().join("\n"),
+            working_dir: self.working_dir.clone(),
+            ..FormDraft::default()
+        }
+    }
+
+    /// Copies the accepted fields into the form. The user still reviews them
+    /// and saves with the normal shortcut.
+    pub fn apply_proposal(&mut self, proposal: &Proposal) -> bool {
+        let Proposal::Project {
+            name,
+            description,
+            working_dir,
+            ..
+        } = proposal
+        else {
+            return false;
+        };
+        if let Some(name) = name {
+            self.name.clone_from(name);
+        }
+        if let Some(description) = description {
+            let mut textarea = TextArea::default();
+            textarea.insert_str(description);
+            textarea.move_cursor(CursorMove::Jump(0, 0));
+            self.description = textarea;
+        }
+        if let Some(working_dir) = working_dir {
+            self.working_dir.clone_from(working_dir);
+        }
+        true
     }
 }
 
@@ -107,6 +150,9 @@ impl Component for ProjectForm {
 
     fn handle_event(&mut self, event: &Event) -> Option<Action> {
         let (code, modifiers) = key_press(event)?;
+        if code == KeyCode::Char('a') && modifiers == KeyModifiers::CONTROL {
+            return Some(Action::AssistForm(self.draft()));
+        }
         if is_submit(code, modifiers) {
             return Some(Action::SaveProject {
                 project_id: self.project_id,
@@ -495,6 +541,39 @@ mod tests {
     }
 
     #[test]
+    fn applying_a_proposal_keeps_fields_the_agent_omitted() {
+        let repo = Arc::new(crate::db::stub::StubRepository::default());
+        let mut form = ProjectForm::new(repo);
+        form.init().unwrap();
+        form.name = "Manual".to_string();
+        form.working_dir = "/tmp/manual".to_string();
+        let proposal = crate::application::assistant::Proposal::Project {
+            summary: Some("better name".to_string()),
+            name: Some("Better".to_string()),
+            description: Some("New description".to_string()),
+            working_dir: None,
+        };
+        assert!(form.apply_proposal(&proposal));
+        assert_eq!(form.name, "Better");
+        assert_eq!(form.working_dir, "/tmp/manual");
+        assert_eq!(form.description.lines().join("\n"), "New description");
+    }
+
+    #[test]
+    fn a_proposal_for_another_form_is_rejected() {
+        let repo = Arc::new(crate::db::stub::StubRepository::default());
+        let mut form = ProjectForm::new(repo);
+        form.init().unwrap();
+        let proposal = crate::application::assistant::Proposal::Version {
+            summary: None,
+            name: Some("1.0.0".to_string()),
+            description: None,
+            status: None,
+        };
+        assert!(!form.apply_proposal(&proposal));
+    }
+
+    #[test]
     fn keybindings_match_spec() {
         let keys: Vec<(KeyCode, &str)> = ProjectForm::KEYBINDINGS
             .iter()
@@ -502,7 +581,11 @@ mod tests {
             .collect();
         assert_eq!(
             keys,
-            vec![(KeyCode::Char('s'), "Submit"), (KeyCode::Esc, "Cancel")]
+            vec![
+                (KeyCode::Char('s'), "Submit"),
+                (KeyCode::Char('a'), "Assist"),
+                (KeyCode::Esc, "Cancel")
+            ]
         );
     }
 

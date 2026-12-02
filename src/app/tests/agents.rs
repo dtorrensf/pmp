@@ -758,7 +758,7 @@ fn a_model_picker_chooses_a_value_and_hands_it_to_the_loop() {
     app.request_model_choice(session.clone(), model_picker());
 
     let picker = app.model_picker().expect("the picker opens");
-    assert_eq!(picker.task_id, task_id);
+    assert_eq!(picker.task_id, Some(task_id));
     assert_eq!(picker.selected, 0);
     assert_eq!(app.agent_run().unwrap().state, AgentRunState::ChoosingModel);
 

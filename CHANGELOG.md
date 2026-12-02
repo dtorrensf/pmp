@@ -16,6 +16,16 @@
 
 ## [Unreleased]
 
+### Added
+
+- Form assistance (C20): Ctrl+a in the project, version and task forms
+  opens a conversational ACP agent over the current draft. It proposes a
+  structured `pmp-proposal` block that PMP validates with the normal form
+  rules and shows as a diff; Ctrl+y applies it to the form, Esc cancels without
+  touching manual edits, and saving still goes through the usual Ctrl+S use
+  case. Assistant sessions use the configured agent profile and model picker
+  but receive no PMP MCP server, so they cannot create or modify records.
+
 ### Features
 
 * Keep ACP sessions open between turns: follow-ups from the agent panel (**i** + **Enter**) start a new turn or queue while the agent works, the panel distinguishes starting, running, waiting permission, waiting reply, cancelling and closed, **Ctrl+x** cancels only the current turn and **Ctrl+d** closes the session. One `agent_runs` row now covers the whole session and its closing note is written once.

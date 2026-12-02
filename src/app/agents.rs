@@ -19,6 +19,7 @@ use crossterm::event::{KeyCode, KeyModifiers};
 
 use crate::acp::{AcpEvent, Decision, ModelChoice, ModelPicker, Rule, SessionId, SessionUpdate};
 use crate::app::App;
+use crate::application::assistant::{FormDraft, PreparedAssistant};
 use crate::application::runs::{self, CleanupOptions, PreparedRun};
 use crate::config::AgentProfile;
 use crate::domain::agent_run::{AgentRun as RunRecord, AgentRunStatus, CleanupState};
@@ -133,10 +134,20 @@ pub struct AgentRequest {
     pub prepared: PreparedRun,
 }
 
+/// What the agent picker will launch once the user chooses a profile.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum PickerTarget {
+    Run(Box<PreparedRun>),
+    Assistant {
+        draft: Box<FormDraft>,
+        prepared: Box<PreparedAssistant>,
+    },
+}
+
 /// Profile selection when `config.toml` defines more than one agent.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct AgentPicker {
-    pub prepared: PreparedRun,
+    pub target: PickerTarget,
     pub agents: Vec<String>,
     pub selected: usize,
 }
@@ -146,7 +157,8 @@ pub struct AgentPicker {
 pub struct ModelPickerState {
     pub session: SessionId,
     pub agent: String,
-    pub task_id: i64,
+    /// Task of the run, or `None` for a form assistant.
+    pub task_id: Option<i64>,
     pub choices: Vec<ModelChoice>,
     pub selected: usize,
 }
@@ -378,7 +390,7 @@ impl App {
             1 => self.queue_run(agents[0].clone(), prepared),
             _ => {
                 self.agent_picker = Some(AgentPicker {
-                    prepared,
+                    target: PickerTarget::Run(Box::new(prepared)),
                     agents,
                     selected: 0,
                 });
@@ -444,7 +456,24 @@ impl App {
         self.model_picker = Some(ModelPickerState {
             session,
             agent: run.agent.clone(),
-            task_id: run.task_id,
+            task_id: Some(run.task_id),
+            choices: picker.choices,
+            selected: 0,
+        });
+    }
+
+    /// Opens the model picker for a form assistant that has not sent its
+    /// first prompt yet.
+    pub fn request_assistant_model_choice(&mut self, session: SessionId, picker: ModelPicker) {
+        let Some(assistant) = self.assistant.as_mut() else {
+            return;
+        };
+        assistant.session = Some(session.clone());
+        assistant.state = crate::screens::components::assistant::AssistantState::ChoosingModel;
+        self.model_picker = Some(ModelPickerState {
+            session,
+            agent: assistant.agent.clone(),
+            task_id: None,
             choices: picker.choices,
             selected: 0,
         });
@@ -478,6 +507,14 @@ impl App {
 
     /// The model was applied and the first turn is starting.
     pub fn agent_model_selected(&mut self, session: &SessionId, model: Option<String>) {
+        if self
+            .assistant
+            .as_ref()
+            .is_some_and(|assistant| assistant.session.as_ref() == Some(session))
+        {
+            self.assistant_model_selected(session, model);
+            return;
+        }
         if let Some(run) = self.active_run.as_mut()
             && run.session.as_ref() == Some(session)
         {
@@ -819,6 +856,11 @@ impl App {
     /// Handles the picker and the global cancel shortcut. Returns `true` when
     /// the key was consumed and must not reach the screen.
     pub fn handle_agent_key(&mut self, code: KeyCode, modifiers: KeyModifiers) -> bool {
+        // The form assistant is the topmost modal: it handles its own keys,
+        // except while the model picker is above it.
+        if self.assistant.is_some() && self.model_picker.is_none() {
+            return false;
+        }
         // An open permission dialog takes every key except Ctrl+x, which still
         // cancels the run (and with it the requests the agent is waiting on).
         let cancel_run = code == KeyCode::Char('x') && modifiers == KeyModifiers::CONTROL;
@@ -1150,11 +1192,24 @@ impl App {
                 {
                     run.state = AgentRunState::Starting;
                 }
+                if let Some(assistant) = self.assistant.as_mut()
+                    && assistant.session.as_ref() == Some(&picker.session)
+                {
+                    assistant.state =
+                        crate::screens::components::assistant::AssistantState::Starting;
+                }
                 self.pending_model_choice = Some((picker.session, value));
             }
             Choice::Cancel => {
-                self.model_picker = None;
-                self.request_session_close();
+                let Some(picker) = self.model_picker.take() else {
+                    return;
+                };
+                if picker.task_id.is_none() {
+                    self.pending_assistant_close = Some(picker.session);
+                    self.assistant = None;
+                } else {
+                    self.request_session_close();
+                }
             }
         }
     }
@@ -1182,7 +1237,12 @@ impl App {
             && let Some(picker) = self.agent_picker.take()
             && let Some(agent) = picker.agents.get(picker.selected).cloned()
         {
-            self.queue_run(agent, picker.prepared);
+            match picker.target {
+                PickerTarget::Run(prepared) => self.queue_run(agent, *prepared),
+                PickerTarget::Assistant { draft, prepared } => {
+                    self.queue_assistant(agent, *draft, *prepared)
+                }
+            }
         }
     }
 
