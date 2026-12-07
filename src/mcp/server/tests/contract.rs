@@ -39,6 +39,7 @@ const TOOL_CONTRACT: &[&str] = &[
     "read_version_summary",
     "delete_version_summary",
     "export_version_summary",
+    "export_release_notes",
     "get_project",
     "get_project_stats",
     "get_version",
@@ -97,6 +98,7 @@ const ADDITIVE: &[&str] = &[
     "create_tasks_batch",
     "add_task_note",
     "export_version_summary",
+    "export_release_notes",
 ];
 
 const ADDITIVE_IDEMPOTENT: &[&str] = &["add_task_dependency"];

@@ -12,6 +12,7 @@ pub mod doctor;
 pub mod domain;
 pub mod logging;
 pub mod paths;
+pub mod release_cli;
 pub mod screens;
 pub mod snapshot_cli;
 pub mod task_cli;
@@ -30,7 +31,7 @@ mod tests {
     fn lib_reexports_public_modules() {
         use crate::{
             acp, agents_cli, app, application, config_file, db, doctor, domain, logging, mcp,
-            paths, repository, screens, snapshot_cli, task_cli, tui, workspace,
+            paths, release_cli, repository, screens, snapshot_cli, task_cli, tui, workspace,
         };
     }
 }

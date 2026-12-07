@@ -178,4 +178,31 @@ impl PmpServer {
             SUMMARY_NOT_FOUND,
         )
     }
+
+    #[tool(
+        name = "export_release_notes",
+        description = "Export the release notes of a version to a Markdown file inside the app's exports folder. The document combines the frozen changes of the selected compacted summary (default: the latest one) with the live tasks, and includes an executive summary, version metrics, completed changes, remaining work and a Changelog entry ready for CHANGELOG.md or a GitHub Release. The tool takes no destination path. Returns the written path.",
+        annotations(
+            read_only_hint = false,
+            destructive_hint = false,
+            idempotent_hint = false,
+            open_world_hint = false
+        ),
+        output_schema = output_schema::<ExportedSummary>()
+    )]
+    pub(super) async fn export_release_notes(
+        &self,
+        Parameters(params): Parameters<ExportReleaseNotesParams>,
+    ) -> Result<CallToolResult, ErrorData> {
+        let version_id = params.version_id;
+        let summary_id = params.summary_id;
+        let result = execute_repository(self.repo.clone(), self.timeout, move |repo| {
+            application::release_notes::export(repo.as_ref(), version_id, summary_id)
+        })
+        .await?;
+        tool_result(
+            result.map(|path| serde_json::json!({ "path": path.to_string_lossy() })),
+            VERSION_OR_SUMMARY_NOT_FOUND,
+        )
+    }
 }

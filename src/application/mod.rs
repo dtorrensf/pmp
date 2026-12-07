@@ -21,6 +21,7 @@ pub mod pagination;
 pub mod projects;
 pub mod prompts;
 pub mod records;
+pub mod release_notes;
 pub mod runs;
 pub mod snapshot;
 pub mod stats;
@@ -35,7 +36,7 @@ mod architecture_tests {
     /// (`rmcp`, `crate::mcp`), and must not reach back into the TUI `App`.
     #[test]
     fn application_layer_is_free_of_presentation_and_transport() {
-        let files: [(&str, &str); 14] = [
+        let files: [(&str, &str); 15] = [
             ("assistant.rs", include_str!("assistant.rs")),
             ("export.rs", include_str!("export.rs")),
             ("projects.rs", include_str!("projects.rs")),
@@ -46,6 +47,7 @@ mod architecture_tests {
             ("pagination.rs", include_str!("pagination.rs")),
             ("summaries.rs", include_str!("summaries.rs")),
             ("records.rs", include_str!("records.rs")),
+            ("release_notes.rs", include_str!("release_notes.rs")),
             ("prompts.rs", include_str!("prompts.rs")),
             ("runs.rs", include_str!("runs.rs")),
             ("snapshot.rs", include_str!("snapshot.rs")),

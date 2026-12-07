@@ -21,6 +21,7 @@ async fn main() -> anyhow::Result<()> {
         Some("config") => std::process::exit(pmp::config_cli::run(&args[2..])),
         Some("agents") => std::process::exit(pmp::agents_cli::run(&config, &args[2..]).await),
         Some("snapshot") => std::process::exit(pmp::snapshot_cli::run(&args[2..])),
+        Some("release-notes") => std::process::exit(pmp::release_cli::run(&args[2..])),
         Some("task") => std::process::exit(pmp::task_cli::run(&config, &args[2..]).await),
         Some("mcp") => {
             let paths = Paths::discover()?;

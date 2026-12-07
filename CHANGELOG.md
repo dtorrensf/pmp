@@ -24,6 +24,10 @@
   completion percentage, todo tasks ready vs blocked by dependencies, the
   pending tasks with the most dependents (bottlenecks) and the last 14 days of
   completed work. The TUI dashboards reuse the same calculations.
+- Release notes (R3): `pmp release-notes <version_id> [--summary <id>] [--output <path>]`
+  and the MCP tool `export_release_notes` generate a clean Markdown document
+  with an executive summary, version metrics (M6), completed changes, remaining
+  work and a Changelog entry from a version and its compacted summary chain.
 - Form assistance (C20): Ctrl+a in the project, version and task forms
   opens a conversational ACP agent over the current draft. It proposes a
   structured `pmp-proposal` block that PMP validates with the normal form

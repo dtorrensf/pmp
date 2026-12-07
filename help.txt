@@ -12,6 +12,7 @@ Commands:
   task             Run a task with an ACP agent (headless) in its own Git worktree: pmp task run <id> --agent <profile>
   config           Inspect or edit config.toml without starting the app (list, path, get, set, reset)
   snapshot         Export or import a portable JSON snapshot of the whole store (export, import)
+  release-notes    Generate Markdown release notes for a version (stdout or a file)
   doctor           Print environment and database diagnostics
   (no command)     Start the interactive TUI (default)
 
@@ -28,6 +29,8 @@ Subcommands:
   pmp config <list|path|get|set|reset>     `pmp config --help`
   pmp snapshot export [--output <path>]    `pmp snapshot --help`
   pmp snapshot import <path> [--replace]
+  pmp release-notes <version_id> [--summary <id>] [--output <path>]
+                                           `pmp release-notes --help`
   pmp doctor                               Read-only diagnostics; exit 1 on any failure
 
 Sending a task to an agent:
@@ -66,8 +69,9 @@ Assisting form creation:
   pmp MCP server: it cannot create or modify records.
 
 MCP 1.0 contract (pmp mcp):
-  36 tools; resources pmp://projects + pmp://projects/{id} + /tasks + /versions,
-  pmp://versions/{id}/tasks + /summaries, pmp://summaries/{id}; prompts
+  39 tools; resources pmp://projects + pmp://projects/{id} + /tasks + /versions
+  + /stats, pmp://versions/{id}/tasks + /summaries + /stats, pmp://summaries/{id};
+  prompts
   implement-task, plan-version, review-version, release-notes; stable error
   codes; --project scoping; --read-only; change notifications.
   Full catalog: docs/MCP-1.0.md. `pmp mcp --help` lists flags.

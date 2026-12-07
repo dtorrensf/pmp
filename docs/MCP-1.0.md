@@ -270,7 +270,7 @@ violations, …) instead return a JSON-RPC `error` — see
 
 ## Tools catalog
 
-**38 tools**, `openWorldHint` always `false`. "read-only" = `readOnlyHint`;
+**39 tools**, `openWorldHint` always `false`. "read-only" = `readOnlyHint`;
 "destructive" = `destructiveHint`; "idempotent" = `idempotentHint`.
 Full input/output JSON Schemas: `tools/list`. `?` = optional.
 
@@ -356,11 +356,13 @@ Metrics shared by projects and versions (`get_project_stats`,
 | `read_version_summary` | `version_id`, `summary_id` | `VersionSummary`; version mismatch → `not_found` | read-only, idempotent |
 | `delete_version_summary` | `version_id`, `summary_id` | `{ summary_id }`; frozen tasks are **not** restored; version mismatch → `not_found` | destructive, idempotent |
 | `export_version_summary` | `summary_id` | `{ path }`; self-contained Markdown + Mermaid written inside PMP's exports folder; no destination parameter; does not change records | `readOnly=false, destructive=false, idempotent=false`, **no data change**; still listed as mutating for `--read-only` (hidden/rejected); no `resources/*` notification |
+| `export_release_notes` | `version_id`, `summary_id?` | `{ path }`; release notes Markdown (executive summary, version metrics, completed changes, remaining work, Changelog entry) written inside PMP's exports folder; merges the frozen summary chain (default: latest summary) with live tasks; no destination parameter; does not change records | `readOnly=false, destructive=false, idempotent=false`, **no data change**; still listed as mutating for `--read-only` (hidden/rejected); no `resources/*` notification |
 
-> Note on `export_version_summary`: it writes a file (hence `readOnlyHint=false`)
-> but changes no PMP record. It is listed as **mutating** for `--read-only`
-> purposes (hidden/rejected under `--read-only`; the server never emits
-> `resources/*` notifications for it because it changes no record).
+> Note on the export tools (`export_version_summary`, `export_release_notes`):
+> they write a file (hence `readOnlyHint=false`) but change no PMP record. They
+> are listed as **mutating** for `--read-only` purposes (hidden/rejected under
+> `--read-only`; the server never emits `resources/*` notifications for them
+> because they change no record).
 
 ### Mutating tools
 
@@ -370,7 +372,8 @@ These **23** tools are hidden under `--read-only` and rejected if called:
 `update_task_status`, `update_task_priority`, `move_task`, `delete_task`,
 `claim_next_task`, `add_task_dependency`, `remove_task_dependency`,
 `set_task_dependencies`, `add_task_note`, `delete_task_note`,
-`compact_version`, `delete_version_summary`, `export_version_summary`. (And
+`compact_version`, `delete_version_summary`, `export_version_summary`,
+`export_release_notes`. (And
 `create_project` is additionally hidden under `--project`.) The list matches
 every tool with `readOnlyHint: false` (checked by test).
 
@@ -532,8 +535,8 @@ Affected URIs: `pmp://projects`, `pmp://projects/{id}`,
 `pmp://projects/{id}/stats`, `pmp://versions/{id}/tasks`,
 `pmp://versions/{id}/summaries`, `pmp://versions/{id}/stats`, and
 `pmp://summaries/{id}` when relevant (both sides of `move_task`, source
-version of notes, …). `export_version_summary` writes a file but changes no
-record → **no notification**. Failed/`isError` calls → **no notification**.
+version of notes, …). `export_version_summary` and `export_release_notes`
+write a file but change no record → **no notification**. Failed/`isError` calls → **no notification**.
 Rejected `read_only` → no notification. Keep subscribed clients in sync by
 refetching on `list_changed`. `pmp://…` state changed by **other** writers
 (TUI, ACP agents, another MCP client) on the shared DB is **not** pushed;

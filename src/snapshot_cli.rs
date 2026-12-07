@@ -33,7 +33,7 @@ pub struct Outcome {
 }
 
 impl Outcome {
-    fn ok(stdout: impl Into<String>) -> Self {
+    pub(crate) fn ok(stdout: impl Into<String>) -> Self {
         Self {
             code: 0,
             stdout: stdout.into(),
@@ -41,7 +41,7 @@ impl Outcome {
         }
     }
 
-    fn failure(message: impl Into<String>) -> Self {
+    pub(crate) fn failure(message: impl Into<String>) -> Self {
         Self {
             code: 1,
             stdout: String::new(),
@@ -208,7 +208,7 @@ fn default_file_name() -> String {
 
 /// Writes `contents` to `path` through a temporary file in the same directory,
 /// flushing before the rename, so the destination is never half written.
-fn write_atomically(path: &Path, contents: &str) -> Result<(), AppError> {
+pub(crate) fn write_atomically(path: &Path, contents: &str) -> Result<(), AppError> {
     let parent = path
         .parent()
         .filter(|parent| !parent.as_os_str().is_empty())

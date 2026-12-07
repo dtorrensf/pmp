@@ -27,11 +27,13 @@ pub fn export_version_summary_markdown(
     repo: &dyn Repository,
     summary_id: i64,
 ) -> Result<PathBuf, AppError> {
-    let base = exports_dir()?;
+    let base = default_exports_dir()?;
     export_version_summary_markdown_to(repo, summary_id, &base)
 }
 
-fn exports_dir() -> Result<PathBuf, AppError> {
+/// The exports folder under the app's data dir. Shared by the version-summary
+/// and release-notes exporters.
+pub(crate) fn default_exports_dir() -> Result<PathBuf, AppError> {
     Ok(dirs::data_dir()
         .ok_or_else(|| AppError::Validation("no data directory available".to_string()))?
         .join("pmp")
@@ -52,11 +54,7 @@ pub(crate) fn export_version_summary_markdown_to(
     let project = repo.get_project(version.project_id)?;
 
     let markdown = render_markdown(&project.name, &version.name, &summary, &snapshot);
-    std::fs::create_dir_all(exports_dir)
-        .map_err(|e| AppError::Validation(format!("cannot create export directory: {e}")))?;
-    let base = exports_dir
-        .canonicalize()
-        .map_err(|e| AppError::Validation(format!("cannot resolve export directory: {e}")))?;
+    let base = prepare_exports_dir(exports_dir)?;
     let target = export_path(&base, &version.name, summary_id);
     ensure_within_dir(&base, &target)?;
     std::fs::write(&target, markdown)
@@ -64,20 +62,34 @@ pub(crate) fn export_version_summary_markdown_to(
     Ok(target)
 }
 
+/// Creates `dir` when needed and resolves it, so every export path is checked
+/// against a canonical base.
+pub(crate) fn prepare_exports_dir(dir: &Path) -> Result<PathBuf, AppError> {
+    std::fs::create_dir_all(dir)
+        .map_err(|e| AppError::Validation(format!("cannot create export directory: {e}")))?;
+    dir.canonicalize()
+        .map_err(|e| AppError::Validation(format!("cannot resolve export directory: {e}")))
+}
+
 /// Builds a file name inside `base` from a sanitized version name. The result
 /// never contains separators or `..`, because all non-alphanumeric characters
 /// are collapsed to `-`.
 fn export_path(base: &Path, version_name: &str, summary_id: i64) -> PathBuf {
-    let timestamp = SystemTime::now()
-        .duration_since(UNIX_EPOCH)
-        .map(|d| d.as_secs())
-        .unwrap_or(0);
+    let timestamp = unix_timestamp();
     let stem = sanitize_file_component(version_name);
     base.join(format!("{stem}-{summary_id}-{timestamp}.md"))
 }
 
+/// Seconds since the Unix epoch, used to keep export file names unique.
+pub(crate) fn unix_timestamp() -> u64 {
+    SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map(|d| d.as_secs())
+        .unwrap_or(0)
+}
+
 /// Turns an arbitrary version name into a safe single path component.
-fn sanitize_file_component(value: &str) -> String {
+pub(crate) fn sanitize_file_component(value: &str) -> String {
     let mut out = String::with_capacity(value.len().min(MAX_EXPORT_STEM_LEN));
     let mut last_separator = false;
     for ch in value.chars() {
@@ -108,7 +120,7 @@ fn sanitize_file_component(value: &str) -> String {
 }
 
 /// Rejects `target` when its parent resolves outside the canonical `base`.
-fn ensure_within_dir(base: &Path, target: &Path) -> Result<(), AppError> {
+pub(crate) fn ensure_within_dir(base: &Path, target: &Path) -> Result<(), AppError> {
     let parent = target.parent().unwrap_or(base);
     let parent = parent
         .canonicalize()

@@ -1,0 +1,22 @@
+pmp release-notes - generate Markdown release notes for a version
+
+Usage: pmp release-notes <version_id> [--summary <id>] [--output <path>]
+
+Options:
+  --summary, -s <id>   Base the notes on this compacted summary.
+                       Default: the latest summary of the version, if any.
+  --output, -o <path>  Write the Markdown to <path> instead of stdout.
+  -h, --help           Print this help information
+
+Notes:
+  - The document has an executive summary, version metrics, completed changes,
+    remaining work and a Changelog entry ready for CHANGELOG.md.
+  - A compacted version keeps its done tasks inside the summary snapshot; they
+    are merged with the live tasks, so the metrics cover the whole version.
+  - Without --output the Markdown goes to stdout: pipe it into gh release
+    create or save it yourself.
+
+Examples:
+  pmp release-notes 7
+  pmp release-notes 7 --output ~/release-notes.md
+  pmp release-notes 7 --summary 12 > notes.md

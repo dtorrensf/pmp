@@ -233,6 +233,16 @@ fn dependency_edges(
     Ok(edges)
 }
 
+/// Metrics of an arbitrary set of tasks and its dependency edges (`task id ->
+/// ids it depends on`), with the default bottleneck limit. `today` is a day
+/// counted from 1970-01-01, passed in so the activity window is testable.
+///
+/// Used by release notes, which need the metrics of a version that already
+/// froze part of its work into a compacted summary.
+pub(crate) fn task_stats(tasks: &[Task], edges: &HashMap<i64, Vec<i64>>, today: i64) -> TaskStats {
+    compute(tasks, edges, today, DEFAULT_BOTTLENECKS)
+}
+
 /// Computes the metrics of `tasks` given their dependency edges (`task id ->
 /// ids it depends on`). `today` is a day counted from 1970-01-01, passed in so
 /// the activity window is testable.

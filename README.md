@@ -31,13 +31,13 @@ With PMP, you get a local, blazing-fast, keyboard-driven project manager powered
 - 🔒 **Total Privacy**: All your data is stored locally using SQLite. Your data is yours alone!
 - 🔗 **Task Dependencies**: Prevents moving tasks to "Done" if their dependencies haven't been resolved yet.
 - 🏷️ **Versions**: Group a project's tasks into versions (for example `v0.2.0`), follow each version's progress, and mark it as released. Tasks and dependencies stay within their version.
-- 🧊 **Version Compaction**: Freeze a released version into a summary snapshot; review it from the TUI or export it as Markdown with Mermaid charts.
+- 🧊 **Version Compaction**: Freeze a released version into a summary snapshot; review it from the TUI, export it as Markdown with Mermaid charts, or generate release notes ready for a CHANGELOG or a GitHub Release.
 
 ---
 
 ## 📚 Documentation
 
-- **[docs/MCP-1.0.md](docs/MCP-1.0.md)** — the public **MCP 1.0 contract**: transport, server capabilities, access policy (`--project` / `--read-only`), result envelope, domain model, the **38-tool catalog**, **resources**, **prompts**, **error codes**, limits and change notifications.
+- **[docs/MCP-1.0.md](docs/MCP-1.0.md)** — the public **MCP 1.0 contract**: transport, server capabilities, access policy (`--project` / `--read-only`), result envelope, domain model, the **39-tool catalog**, **resources**, **prompts**, **error codes**, limits and change notifications.
 - **[docs/CONFIGURATION.md](docs/CONFIGURATION.md)** — **`config.toml`** full reference, precedence, environment variables, **ACP agent profiles** (`[agents.<name>]`), `pmp agents setup` / `pmp agents test`, supported agent catalog, permissions, agent runs, **`pmp doctor`**, shared-database locking, legacy `theme.toml`.
 - **[docs/MIGRATION-1.0.md](docs/MIGRATION-1.0.md)** — **safe upgrade from PMP 0.6.x to 1.0.0**: backup, automatic pre-migration backup, schema migrations (V1→V8), `pmp snapshot`, `config.toml`, rollback.
 - **[`help.txt`](help.txt)** — `pmp --help` output; every real subcommand (`mcp`, `agents`, `task`, `config`, `snapshot`, `doctor`, and the no-command TUI) is verified against the binary in tests.
@@ -552,7 +552,7 @@ sends `notifications/resources/list_changed`, plus
 `notifications/resources/updated` for the resource URIs the client subscribed
 to. This keeps a listening client in sync while it works through the tools.
 
-**MCP 1.0 contract.** PMP 1.0.0 freezes its MCP surface: **38 tools** with
+**MCP 1.0 contract.** PMP 1.0.0 freezes its MCP surface: **39 tools** with
 full JSON Schemas, `annotations` (`readOnlyHint`/`destructiveHint`/
 `idempotentHint`/`openWorldHint=false`), `outputSchema` + `structuredContent`,
 **1 resource + 8 templates** (`pmp://…`), **4 prompts**
@@ -610,6 +610,23 @@ dependencies, notes and per-version summaries keep their links. Validation
 checks every reference (tasks to versions and projects, notes to tasks,
 dependencies within one version and without cycles) before writing, and the
 import runs in one transaction: a rejected file changes nothing.
+
+#### Release notes
+
+`pmp release-notes` renders a clean Markdown document for a version from its
+live tasks and its compacted summary, without starting the TUI or the MCP
+server:
+
+```bash
+pmp release-notes 7                      # Markdown on stdout
+pmp release-notes 7 --output notes.md    # write it to a file
+pmp release-notes 7 --summary 12         # base it on a specific summary
+```
+
+It merges the frozen changes of the summary chain with the live tasks, so the
+metrics cover the whole version, and ends with a Changelog entry ready for
+`CHANGELOG.md`. The MCP tool `export_release_notes` writes the same document
+inside PMP's exports folder.
 
 ### Upgrading from PMP 0.6.x
 

@@ -285,6 +285,14 @@ pub struct ExportVersionSummaryParams {
 }
 
 #[derive(Deserialize, schemars::JsonSchema)]
+pub struct ExportReleaseNotesParams {
+    pub version_id: i64,
+    /// Compacted summary to base the notes on. Omit it to use the latest
+    /// summary of the version, if it has one.
+    pub summary_id: Option<i64>,
+}
+
+#[derive(Deserialize, schemars::JsonSchema)]
 pub struct ProjectIdParams {
     pub project_id: i64,
 }

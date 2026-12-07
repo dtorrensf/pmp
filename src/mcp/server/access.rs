@@ -46,6 +46,7 @@ pub(super) const MUTATING_TOOLS: &[&str] = &[
     "compact_version",
     "delete_version_summary",
     "export_version_summary",
+    "export_release_notes",
 ];
 
 /// Ids found in a tool call, used to check the scope and to address the
@@ -64,10 +65,10 @@ pub(super) fn is_mutating(tool: &str) -> bool {
 }
 
 /// Whether a successful call changes stored data (and therefore deserves a
-/// resources notification). `export_version_summary` writes a report but does
-/// not change any PMP record.
+/// resources notification). The export tools write a file but change no PMP
+/// record.
 pub(super) fn changes_data(tool: &str) -> bool {
-    is_mutating(tool) && tool != "export_version_summary"
+    is_mutating(tool) && !matches!(tool, "export_version_summary" | "export_release_notes")
 }
 
 impl PmpServer {

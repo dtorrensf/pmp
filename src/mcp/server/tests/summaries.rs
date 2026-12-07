@@ -467,3 +467,106 @@ async fn list_version_summaries_reports_paging_metadata() {
     assert!(page["summaries"].as_array().unwrap().is_empty());
     assert_eq!(page["total"], 1);
 }
+
+#[tokio::test]
+async fn export_release_notes_writes_markdown_for_a_compacted_version() {
+    let (server, repo) = server();
+    let pid = repo.create_project("PMP", "", None).unwrap().id.unwrap();
+    let vid = repo.create_version(pid, "1.0.0", "").unwrap().id.unwrap();
+    let done = repo
+        .create_task(pid, vid, "ACP client", "", Status::Todo, Priority::High)
+        .unwrap();
+    repo.update_task_status(done.id.unwrap(), Status::Done)
+        .unwrap();
+    repo.create_task(pid, vid, "Pending", "", Status::Todo, Priority::Low)
+        .unwrap();
+    server
+        .compact_version(Parameters(CompactVersionParams {
+            version_id: vid,
+            summary: "A terminal-first agent workspace".to_string(),
+            mark_released: None,
+        }))
+        .await
+        .unwrap();
+
+    let result = server
+        .export_release_notes(Parameters(ExportReleaseNotesParams {
+            version_id: vid,
+            summary_id: None,
+        }))
+        .await
+        .unwrap();
+    assert_ne!(result.is_error, Some(true));
+    let value: serde_json::Value = serde_json::from_str(&tool_text(result)).unwrap();
+    let written = std::path::PathBuf::from(value["path"].as_str().unwrap());
+    let exports = dirs::data_dir().unwrap().join("pmp").join("exports");
+    assert!(written.starts_with(&exports), "{}", written.display());
+
+    let markdown = std::fs::read_to_string(&written).unwrap();
+    assert!(markdown.starts_with("# PMP 1.0.0\n"));
+    assert!(markdown.contains("A terminal-first agent workspace"));
+    assert!(markdown.contains("| Completed | 1 |"));
+    assert!(markdown.contains("- **ACP client** — high priority, completed "));
+    assert!(markdown.contains("- **Pending** — low priority, todo"));
+    assert!(markdown.contains("## Changelog entry"));
+    std::fs::remove_file(written).unwrap();
+}
+
+#[tokio::test]
+async fn export_release_notes_reports_missing_version_or_summary() {
+    let (server, repo) = server();
+    let pid = repo.create_project("Alpha", "", None).unwrap().id.unwrap();
+    let vid = repo.create_version(pid, "v1.0.0", "").unwrap().id.unwrap();
+    let done = repo
+        .create_task(pid, vid, "Done", "", Status::Todo, Priority::Low)
+        .unwrap();
+    repo.update_task_status(done.id.unwrap(), Status::Done)
+        .unwrap();
+    server
+        .compact_version(Parameters(CompactVersionParams {
+            version_id: vid,
+            summary: "Summary".to_string(),
+            mark_released: None,
+        }))
+        .await
+        .unwrap();
+    let summary_id = repo.list_version_summaries(vid).unwrap()[0].id.unwrap();
+    let other = repo.create_version(pid, "v2.0.0", "").unwrap().id.unwrap();
+
+    let missing = server
+        .export_release_notes(Parameters(ExportReleaseNotesParams {
+            version_id: 999,
+            summary_id: None,
+        }))
+        .await
+        .unwrap();
+    assert_eq!(missing.is_error, Some(true));
+    assert_eq!(tool_text(missing), "version or summary not found");
+
+    let mismatched = server
+        .export_release_notes(Parameters(ExportReleaseNotesParams {
+            version_id: other,
+            summary_id: Some(summary_id),
+        }))
+        .await
+        .unwrap();
+    assert_eq!(mismatched.is_error, Some(true));
+    assert_eq!(tool_text(mismatched), "version or summary not found");
+}
+
+#[tokio::test]
+async fn export_release_notes_is_hidden_in_read_only_mode() {
+    let (_, repo) = server();
+    let pid = repo.create_project("Alpha", "", None).unwrap().id.unwrap();
+    let vid = repo.create_version(pid, "v1.0.0", "").unwrap().id.unwrap();
+    let server = PmpServer::new(repo.clone()).with_read_only(true);
+    let result = call_tool(
+        server,
+        "export_release_notes",
+        serde_json::json!({ "version_id": vid }),
+    )
+    .await
+    .unwrap();
+    assert_eq!(result.is_error, Some(true));
+    assert_eq!(tool_error_info(&result)["code"], "read_only");
+}

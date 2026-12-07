@@ -22,6 +22,7 @@ pub(super) const TASK_NOT_FOUND: &str = "task not found";
 pub(super) const TASK_OR_VERSION_NOT_FOUND: &str = "task or version not found";
 pub(super) const NOTE_NOT_FOUND: &str = "note not found";
 pub(super) const SUMMARY_NOT_FOUND: &str = "summary not found";
+pub(super) const VERSION_OR_SUMMARY_NOT_FOUND: &str = "version or summary not found";
 pub(super) const RESOURCE_NOT_FOUND_MESSAGE: &str = "resource not found";
 
 /// Resource URIs. Each template is listed to clients and parsed by
