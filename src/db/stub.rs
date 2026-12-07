@@ -1,12 +1,13 @@
 // Copyright (C) 2026 Diego Torréns Farias
 // SPDX-License-Identifier: AGPL-3.0-or-later
-use std::collections::HashSet;
+use std::collections::{HashMap, HashSet};
 use std::sync::Mutex;
+use std::sync::atomic::{AtomicUsize, Ordering};
 
 use crate::db::repository::{
-    DependencyRepository, NoteRepository, ProjectRepository, Readiness, Repository, RunRepository,
-    SnapshotRepository, SummaryRepository, TaskFilter, TaskRepository, VersionRepository,
-    check_dependency_set, check_done_transition, check_task_move, unique_ids,
+    DependencyCounts, DependencyRepository, NoteRepository, ProjectRepository, Readiness,
+    Repository, RunRepository, SnapshotRepository, SummaryRepository, TaskFilter, TaskRepository,
+    VersionRepository, check_dependency_set, check_done_transition, check_task_move, unique_ids,
 };
 use crate::domain::agent_run::{AgentRun, AgentRunStatus, CleanupState, RunWorkspace};
 use crate::domain::error::AppError;
@@ -79,6 +80,9 @@ pub struct StubRepository {
     pub versions: Mutex<Vec<Version>>,
     pub version_summaries: Mutex<Vec<VersionSummary>>,
     pub agent_runs: Mutex<Vec<AgentRun>>,
+    /// Number of bulk dependency-count queries, so tests can assert that a
+    /// page asks once instead of twice per task.
+    pub dependency_counts_calls: AtomicUsize,
 }
 
 impl Default for StubRepository {
@@ -92,6 +96,7 @@ impl Default for StubRepository {
             versions: Mutex::new(Vec::new()),
             version_summaries: Mutex::new(Vec::new()),
             agent_runs: Mutex::new(Vec::new()),
+            dependency_counts_calls: AtomicUsize::new(0),
         }
     }
 }
@@ -871,6 +876,28 @@ impl DependencyRepository for StubRepository {
                 .map(|t| t.status != Status::Done)
                 .unwrap_or(false)
         }))
+    }
+
+    fn dependency_counts(
+        &self,
+        task_ids: &[i64],
+    ) -> Result<HashMap<i64, DependencyCounts>, AppError> {
+        self.dependency_counts_calls.fetch_add(1, Ordering::Relaxed);
+        let ids: HashSet<i64> = task_ids.iter().copied().collect();
+        if ids.is_empty() {
+            return Ok(HashMap::new());
+        }
+        let dependencies = self.dependencies.lock().unwrap_or_else(|e| e.into_inner());
+        let mut counts: HashMap<i64, DependencyCounts> = HashMap::new();
+        for dependency in dependencies.iter() {
+            if ids.contains(&dependency.task_id) {
+                counts.entry(dependency.task_id).or_default().depends_on += 1;
+            }
+            if ids.contains(&dependency.depends_on_id) {
+                counts.entry(dependency.depends_on_id).or_default().blocks += 1;
+            }
+        }
+        Ok(counts)
     }
 
     fn get_dependents(&self, task_id: i64) -> Result<Vec<i64>, AppError> {

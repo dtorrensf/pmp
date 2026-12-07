@@ -7,9 +7,11 @@
 //! sections. Both go through [`edit`], which keeps whatever the caller omits,
 //! so the two channels can no longer drift apart.
 
+use std::collections::HashMap;
+
 use serde::{Deserialize, Serialize};
 
-use crate::db::repository::{Readiness, Repository, TaskFilter};
+use crate::db::repository::{DependencyCounts, Readiness, Repository, TaskFilter};
 use crate::domain::error::AppError;
 use crate::domain::task::{Priority, Status, Task};
 use crate::domain::task_batch::TaskBatchItem;
@@ -82,13 +84,12 @@ pub struct TaskPage {
 }
 
 fn summarize(
-    repo: &dyn Repository,
     task: Task,
+    counts: &HashMap<i64, DependencyCounts>,
     include_description: bool,
 ) -> Result<TaskSummary, AppError> {
     let id = task.id.ok_or(AppError::Internal)?;
-    let depends_on_count = repo.get_dependencies(id)?.len() as u32;
-    let blocks_count = repo.get_dependents(id)?.len() as u32;
+    let counts = counts.get(&id).copied().unwrap_or_default();
     Ok(TaskSummary {
         id: task.id,
         project_id: task.project_id,
@@ -98,8 +99,8 @@ fn summarize(
         priority: task.priority,
         created_at: task.created_at,
         completed_at: task.completed_at,
-        depends_on_count,
-        blocks_count,
+        depends_on_count: counts.depends_on,
+        blocks_count: counts.blocks,
         description: include_description.then_some(task.description),
     })
 }
@@ -202,9 +203,15 @@ fn to_page(
     include_description: bool,
 ) -> Result<TaskPage, AppError> {
     let returned = tasks.len();
+    // One aggregated query for the whole page instead of two per task.
+    let ids = tasks
+        .iter()
+        .map(|task| task.id.ok_or(AppError::Internal))
+        .collect::<Result<Vec<_>, _>>()?;
+    let counts = repo.dependency_counts(&ids)?;
     let tasks = tasks
         .into_iter()
-        .map(|task| summarize(repo, task, include_description))
+        .map(|task| summarize(task, &counts, include_description))
         .collect::<Result<Vec<_>, _>>()?;
     Ok(TaskPage {
         tasks,
@@ -643,6 +650,59 @@ mod tests {
         assert_eq!(
             (by_name("A").depends_on_count, by_name("A").blocks_count),
             (0, 1)
+        );
+    }
+
+    #[test]
+    fn page_loads_dependency_counts_in_a_single_bulk_query() {
+        use std::sync::atomic::Ordering;
+
+        let (repo, project_id, version_id) = repo_with_version();
+        let a = create(&repo, new_task(version_id, "A"))
+            .unwrap()
+            .id
+            .unwrap();
+        let b = create(&repo, new_task(version_id, "B"))
+            .unwrap()
+            .id
+            .unwrap();
+        let c = create(&repo, new_task(version_id, "C"))
+            .unwrap()
+            .id
+            .unwrap();
+        repo.add_dependency(b, a).unwrap();
+        repo.add_dependency(c, a).unwrap();
+        repo.add_dependency(c, b).unwrap();
+        let filter = TaskFilter {
+            project_id,
+            version_id: Some(version_id),
+            status: None,
+            priority: None,
+            ..Default::default()
+        };
+
+        let before = repo.dependency_counts_calls.load(Ordering::Relaxed);
+        let first_page = page(&repo, &filter, 100, 0, false).unwrap();
+        assert_eq!(
+            repo.dependency_counts_calls.load(Ordering::Relaxed),
+            before + 1
+        );
+        let by_name = |name: &str| first_page.tasks.iter().find(|t| t.name == name).unwrap();
+        assert_eq!(
+            (by_name("A").depends_on_count, by_name("A").blocks_count),
+            (0, 2)
+        );
+        assert_eq!(
+            (by_name("C").depends_on_count, by_name("C").blocks_count),
+            (2, 0)
+        );
+
+        // An empty page still goes through the same bulk path, without errors.
+        let empty = page(&repo, &filter, 10, 50, false).unwrap();
+        assert!(empty.tasks.is_empty());
+        assert_eq!(
+            repo.dependency_counts_calls.load(Ordering::Relaxed),
+            before + 2
         );
     }
 

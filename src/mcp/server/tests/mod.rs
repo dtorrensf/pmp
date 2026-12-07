@@ -325,6 +325,14 @@ impl DependencyRepository for FailingRepository {
         unimplemented!()
     }
 
+    fn dependency_counts(
+        &self,
+        _: &[i64],
+    ) -> Result<std::collections::HashMap<i64, crate::db::repository::DependencyCounts>, AppError>
+    {
+        unimplemented!()
+    }
+
     fn would_create_cycle(&self, _: i64, _: i64) -> Result<bool, AppError> {
         unimplemented!()
     }

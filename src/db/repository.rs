@@ -212,6 +212,14 @@ pub trait TaskRepository {
     fn delete_done_tasks_by_version(&self, version_id: i64) -> Result<(), AppError>;
 }
 
+/// Counts of the direct edges around one task: how many it waits for and how
+/// many wait for it. Absent tasks count as zero.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub struct DependencyCounts {
+    pub depends_on: u32,
+    pub blocks: u32,
+}
+
 /// Dependency edges between tasks of the same version.
 pub trait DependencyRepository {
     fn add_dependency(&self, task_id: i64, depends_on_id: i64) -> Result<(), AppError>;
@@ -227,6 +235,14 @@ pub trait DependencyRepository {
     fn has_incomplete_dependencies(&self, task_id: i64) -> Result<bool, AppError>;
 
     fn get_dependents(&self, task_id: i64) -> Result<Vec<i64>, AppError>;
+
+    /// Counts the direct dependencies and dependents of many tasks at once,
+    /// with one aggregated query. Ids without edges are omitted from the map,
+    /// so callers use [`DependencyCounts::default`] for them.
+    fn dependency_counts(
+        &self,
+        task_ids: &[i64],
+    ) -> Result<HashMap<i64, DependencyCounts>, AppError>;
 
     fn would_create_cycle(&self, task_id: i64, candidate_id: i64) -> Result<bool, AppError>;
 }

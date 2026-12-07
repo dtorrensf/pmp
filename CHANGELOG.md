@@ -36,6 +36,12 @@
   case. Assistant sessions use the configured agent profile and model picker
   but receive no PMP MCP server, so they cannot create or modify records.
 
+### Performance
+
+* Load the dependency counters of a whole `list_tasks` or `list_ready_tasks`
+  page with one aggregated query (M9) instead of two queries per task, keeping
+  the same output and cutting the work done under the database lock.
+
 ### Features
 
 * Keep ACP sessions open between turns: follow-ups from the agent panel (**i** + **Enter**) start a new turn or queue while the agent works, the panel distinguishes starting, running, waiting permission, waiting reply, cancelling and closed, **Ctrl+x** cancels only the current turn and **Ctrl+d** closes the session. One `agent_runs` row now covers the whole session and its closing note is written once.

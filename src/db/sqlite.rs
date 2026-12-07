@@ -15,9 +15,10 @@ use crate::db::busy::{BusyOptions, retry_busy};
 use crate::db::{backup, schema};
 
 use crate::db::repository::{
-    DependencyRepository, LIST_LIMIT, NoteRepository, ProjectRepository, Readiness, RunRepository,
-    SnapshotRepository, SummaryRepository, TaskFilter, TaskRepository, VersionRepository,
-    check_dependency_set, check_done_transition, check_list_size, check_task_move, unique_ids,
+    DependencyCounts, DependencyRepository, LIST_LIMIT, NoteRepository, ProjectRepository,
+    Readiness, RunRepository, SnapshotRepository, SummaryRepository, TaskFilter, TaskRepository,
+    VersionRepository, check_dependency_set, check_done_transition, check_list_size,
+    check_task_move, unique_ids,
 };
 use crate::domain::agent_run::{AgentRun, AgentRunStatus, CleanupState, RunWorkspace};
 use crate::domain::error::AppError;
@@ -352,6 +353,54 @@ fn dependencies_of(conn: &Connection, task_id: i64) -> Result<Vec<i64>, AppError
         .query_map([task_id], |row| row.get(0))?
         .collect::<Result<Vec<_>, _>>()?;
     Ok(deps)
+}
+
+/// Dependency counters of many tasks, read from any connection with one
+/// aggregated query instead of two queries per task.
+fn dependency_counts_of(
+    conn: &Connection,
+    task_ids: &[i64],
+) -> Result<HashMap<i64, DependencyCounts>, AppError> {
+    let ids = unique_ids(task_ids);
+    if ids.is_empty() {
+        return Ok(HashMap::new());
+    }
+    let placeholders = (1..=ids.len())
+        .map(|index| format!("?{index}"))
+        .collect::<Vec<_>>()
+        .join(", ");
+    // The same list of ids feeds both sides of the union: outgoing edges count
+    // as `depends_on`, incoming edges as `blocks`. Grouping yields one row per
+    // task that has at least one edge; tasks without edges stay absent.
+    let sql = format!(
+        "SELECT id, SUM(depends_on), SUM(blocks) FROM (\
+             SELECT task_id AS id, 1 AS depends_on, 0 AS blocks \
+             FROM task_dependencies WHERE task_id IN ({placeholders}) \
+             UNION ALL \
+             SELECT depends_on_id AS id, 0 AS depends_on, 1 AS blocks \
+             FROM task_dependencies WHERE depends_on_id IN ({placeholders})\
+         ) GROUP BY id"
+    );
+    let mut stmt = conn.prepare(&sql)?;
+    let rows = stmt.query_map(params_from_iter(ids.iter()), |row| {
+        Ok((
+            row.get::<_, i64>(0)?,
+            row.get::<_, i64>(1)?,
+            row.get::<_, i64>(2)?,
+        ))
+    })?;
+    let mut counts = HashMap::with_capacity(ids.len());
+    for row in rows {
+        let (id, depends_on, blocks) = row?;
+        counts.insert(
+            id,
+            DependencyCounts {
+                depends_on: depends_on as u32,
+                blocks: blocks as u32,
+            },
+        );
+    }
+    Ok(counts)
 }
 
 /// Direct dependents of a task, read from any connection.
@@ -918,6 +967,14 @@ impl DependencyRepository for SqliteRepository {
     fn get_dependents(&self, task_id: i64) -> Result<Vec<i64>, AppError> {
         let conn = self.conn.lock().unwrap_or_else(|e| e.into_inner());
         dependents_of(&conn, task_id)
+    }
+
+    fn dependency_counts(
+        &self,
+        task_ids: &[i64],
+    ) -> Result<HashMap<i64, DependencyCounts>, AppError> {
+        let conn = self.conn.lock().unwrap_or_else(|e| e.into_inner());
+        dependency_counts_of(&conn, task_ids)
     }
 
     fn would_create_cycle(&self, task_id: i64, candidate_id: i64) -> Result<bool, AppError> {

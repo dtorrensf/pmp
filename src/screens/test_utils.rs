@@ -358,6 +358,16 @@ impl crate::db::repository::DependencyRepository for FaultyRepository {
         }
         self.inner.get_dependents(task_id)
     }
+    fn dependency_counts(
+        &self,
+        task_ids: &[i64],
+    ) -> Result<std::collections::HashMap<i64, crate::db::repository::DependencyCounts>, AppError>
+    {
+        if self.fail_dependencies || self.fail_dependents {
+            return self.boom();
+        }
+        self.inner.dependency_counts(task_ids)
+    }
     fn would_create_cycle(&self, _: i64, _: i64) -> Result<bool, AppError> {
         unexpected!("would_create_cycle")
     }

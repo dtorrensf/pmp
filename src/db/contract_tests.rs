@@ -7,7 +7,9 @@
 //! (Liskov Substitution Principle). Add new behavioral guarantees here
 //! whenever the trait contract grows.
 
-use crate::db::repository::{Repository, RepositoryPolicy, SnapshotRepository, TaskFilter};
+use crate::db::repository::{
+    DependencyCounts, Repository, RepositoryPolicy, SnapshotRepository, TaskFilter,
+};
 use crate::db::sqlite::SqliteRepository;
 use crate::db::stub::StubRepository;
 use crate::domain::agent_run::AgentRunStatus;
@@ -415,6 +417,59 @@ fn add_dependency_rejects_cross_version_tasks() {
         assert!(
             matches!(repo.add_dependency(a, b), Err(AppError::Validation(_))),
             "{name}"
+        );
+    });
+}
+
+#[test]
+fn dependency_counts_matches_individual_queries() {
+    for_each_repo(|name, repo| {
+        let pid = repo.create_project("P", "", None).unwrap().id.unwrap();
+        let v = repo.default_version_id(pid).unwrap();
+        let a = task_in_version(repo, pid, v, "A");
+        let b = task_in_version(repo, pid, v, "B");
+        let c = task_in_version(repo, pid, v, "C");
+        let isolated = task_in_version(repo, pid, v, "Isolated");
+        // B waits for A; C waits for A and B: one task has no edges at all.
+        repo.add_dependency(b, a).unwrap();
+        repo.add_dependency(c, a).unwrap();
+        repo.add_dependency(c, b).unwrap();
+
+        // Duplicates and unknown ids must not duplicate or invent entries.
+        let ids = vec![a, b, c, isolated, a, 999_999];
+        let counts = repo.dependency_counts(&ids).unwrap();
+        for id in [a, b, c, isolated] {
+            let expected = DependencyCounts {
+                depends_on: repo.get_dependencies(id).unwrap().len() as u32,
+                blocks: repo.get_dependents(id).unwrap().len() as u32,
+            };
+            assert_eq!(
+                counts.get(&id).copied().unwrap_or_default(),
+                expected,
+                "{name}: task {id}"
+            );
+        }
+        assert_eq!(
+            counts.get(&a).copied().unwrap_or_default(),
+            DependencyCounts {
+                depends_on: 0,
+                blocks: 2
+            },
+            "{name}: A"
+        );
+        assert_eq!(
+            counts.get(&c).copied().unwrap_or_default(),
+            DependencyCounts {
+                depends_on: 2,
+                blocks: 0
+            },
+            "{name}: C"
+        );
+        assert!(!counts.contains_key(&isolated), "{name}: isolated task");
+        assert!(!counts.contains_key(&999_999), "{name}: unknown task");
+        assert!(
+            repo.dependency_counts(&[]).unwrap().is_empty(),
+            "{name}: empty page"
         );
     });
 }
