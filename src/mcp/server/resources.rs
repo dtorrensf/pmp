@@ -43,11 +43,17 @@ impl PmpServer {
             ResourceTemplate::new(PROJECT_VERSIONS_TEMPLATE, "project_versions")
                 .with_description("Versions of a project, open ones first. Use to see the release lines of a project and their status.")
                 .with_mime_type("application/json"),
+            ResourceTemplate::new(PROJECT_STATS_TEMPLATE, "project_stats")
+                .with_description("Aggregate metrics of a project: counts, completion, ready vs blocked tasks, bottlenecks and recent activity. Use to assess progress before planning.")
+                .with_mime_type("application/json"),
             ResourceTemplate::new(VERSION_TASKS_TEMPLATE, "version_tasks")
                 .with_description("Tasks of one version. Use to see the work scheduled for a specific release.")
                 .with_mime_type("application/json"),
             ResourceTemplate::new(VERSION_SUMMARIES_TEMPLATE, "version_summaries")
                 .with_description("Summaries of a version after compaction. Use to review what was frozen.")
+                .with_mime_type("application/json"),
+            ResourceTemplate::new(VERSION_STATS_TEMPLATE, "version_stats")
+                .with_description("Aggregate metrics of one version: counts, completion, ready vs blocked tasks, bottlenecks and recent activity. Use to assess a release before planning or compacting.")
                 .with_mime_type("application/json"),
             ResourceTemplate::new(SUMMARY_TEMPLATE, "version_summary")
                 .with_description("A single version summary by id, including its frozen snapshot.")
@@ -83,6 +89,15 @@ impl PmpServer {
                     self.ensure_resource_version(id).await?;
                     read_json_resource(repo, self.timeout, uri, move |repo| {
                         application::summaries::list(repo.as_ref(), id)
+                    })
+                    .await
+                } else if let Some(prefix) = tail.strip_suffix("/stats") {
+                    let id = prefix
+                        .parse::<i64>()
+                        .map_err(|_| ErrorData::invalid_params("invalid version id", None))?;
+                    self.ensure_resource_version(id).await?;
+                    read_json_resource(repo, self.timeout, uri, move |repo| {
+                        application::stats::version_stats(repo.as_ref(), id)
                     })
                     .await
                 } else {
@@ -126,6 +141,15 @@ impl PmpServer {
                     self.ensure_resource_project(id)?;
                     read_json_resource(repo, self.timeout, uri, move |repo| {
                         application::tasks::list_by_project(repo.as_ref(), id)
+                    })
+                    .await
+                } else if let Some(prefix) = tail.strip_suffix("/stats") {
+                    let id = prefix
+                        .parse::<i64>()
+                        .map_err(|_| ErrorData::invalid_params("invalid project id", None))?;
+                    self.ensure_resource_project(id)?;
+                    read_json_resource(repo, self.timeout, uri, move |repo| {
+                        application::stats::project_stats(repo.as_ref(), id)
                     })
                     .await
                 } else {
@@ -205,7 +229,8 @@ fn parse_target(uri: &str) -> Option<ResourceTarget> {
     if let Some(tail) = uri.strip_prefix(VERSIONS_PREFIX) {
         let id = tail
             .strip_suffix("/tasks")
-            .or_else(|| tail.strip_suffix("/summaries"))?;
+            .or_else(|| tail.strip_suffix("/summaries"))
+            .or_else(|| tail.strip_suffix("/stats"))?;
         return id.parse().ok().map(ResourceTarget::Version);
     }
     if let Some(tail) = uri.strip_prefix(SUMMARIES_PREFIX) {
@@ -215,6 +240,7 @@ fn parse_target(uri: &str) -> Option<ResourceTarget> {
         let id = tail
             .strip_suffix("/tasks")
             .or_else(|| tail.strip_suffix("/versions"))
+            .or_else(|| tail.strip_suffix("/stats"))
             .unwrap_or(tail);
         return id.parse().ok().map(ResourceTarget::Project);
     }

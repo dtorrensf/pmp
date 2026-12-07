@@ -9,9 +9,9 @@
 use ratatui::style::Style;
 use ratatui::text::{Line, Span};
 
+use crate::application::stats::percent;
 use crate::domain::task::{Status, Task};
 use crate::screens::UiContext;
-use crate::screens::components::progress::percent;
 use crate::screens::components::progress_bar::ProgressBar;
 use unicode_width::UnicodeWidthStr;
 

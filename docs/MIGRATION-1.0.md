@@ -41,7 +41,7 @@ upgrade path, what changes, and how to roll back.
 
 **New in 1.0.0 (additive):**
 
-- **Frozen, public MCP 1.0 contract** — 36 tools, 1 resource + 6 templates,
+- **Frozen, public MCP 1.0 contract** — 38 tools, 1 resource + 8 templates,
   4 prompts, full JSON Schemas, annotations, `structuredContent` +
   `outputSchema`, stable error taxonomy, `resources.listChanged` /
   `resources.subscribe`, `--project` scoping + `--read-only`. See

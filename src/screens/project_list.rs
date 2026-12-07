@@ -14,6 +14,7 @@ use ratatui::{
 use unicode_width::UnicodeWidthStr;
 
 use crate::application;
+use crate::application::stats::percent;
 use crate::db::repository::Repository;
 use crate::domain::error::AppError;
 use crate::domain::task::Status;
@@ -23,7 +24,6 @@ use crate::screens::components::help::{self, HelpSection};
 use crate::screens::components::keys::key;
 use crate::screens::components::list_navigation::move_selection;
 use crate::screens::components::motion::Tween;
-use crate::screens::components::progress::percent;
 use crate::screens::components::progress_bar::ProgressBar;
 use crate::screens::components::scroll::{ListScroll, list_rows, render_list_scrollbar};
 use crate::screens::components::stacked_bar::status_counts;

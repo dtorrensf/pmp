@@ -33,8 +33,10 @@ pub(super) const SUMMARIES_PREFIX: &str = "pmp://summaries/";
 pub(super) const PROJECT_TEMPLATE: &str = "pmp://projects/{id}";
 pub(super) const PROJECT_TASKS_TEMPLATE: &str = "pmp://projects/{id}/tasks";
 pub(super) const PROJECT_VERSIONS_TEMPLATE: &str = "pmp://projects/{id}/versions";
+pub(super) const PROJECT_STATS_TEMPLATE: &str = "pmp://projects/{id}/stats";
 pub(super) const VERSION_TASKS_TEMPLATE: &str = "pmp://versions/{id}/tasks";
 pub(super) const VERSION_SUMMARIES_TEMPLATE: &str = "pmp://versions/{id}/summaries";
+pub(super) const VERSION_STATS_TEMPLATE: &str = "pmp://versions/{id}/stats";
 pub(super) const SUMMARY_TEMPLATE: &str = "pmp://summaries/{id}";
 
 /// Upper bound for the textual JSON representation of one tool or resource

@@ -18,6 +18,12 @@
 
 ### Added
 
+- Project and version statistics (M6): the MCP tools `get_project_stats` and
+  `get_version_stats`, plus the resources `pmp://projects/{id}/stats` and
+  `pmp://versions/{id}/stats`, report task counts by status and priority,
+  completion percentage, todo tasks ready vs blocked by dependencies, the
+  pending tasks with the most dependents (bottlenecks) and the last 14 days of
+  completed work. The TUI dashboards reuse the same calculations.
 - Form assistance (C20): Ctrl+a in the project, version and task forms
   opens a conversational ACP agent over the current draft. It proposes a
   structured `pmp-proposal` block that PMP validates with the normal form

@@ -37,7 +37,7 @@ With PMP, you get a local, blazing-fast, keyboard-driven project manager powered
 
 ## 📚 Documentation
 
-- **[docs/MCP-1.0.md](docs/MCP-1.0.md)** — the public **MCP 1.0 contract**: transport, server capabilities, access policy (`--project` / `--read-only`), result envelope, domain model, the **35-tool catalog**, **resources**, **prompts**, **error codes**, limits and change notifications.
+- **[docs/MCP-1.0.md](docs/MCP-1.0.md)** — the public **MCP 1.0 contract**: transport, server capabilities, access policy (`--project` / `--read-only`), result envelope, domain model, the **38-tool catalog**, **resources**, **prompts**, **error codes**, limits and change notifications.
 - **[docs/CONFIGURATION.md](docs/CONFIGURATION.md)** — **`config.toml`** full reference, precedence, environment variables, **ACP agent profiles** (`[agents.<name>]`), `pmp agents setup` / `pmp agents test`, supported agent catalog, permissions, agent runs, **`pmp doctor`**, shared-database locking, legacy `theme.toml`.
 - **[docs/MIGRATION-1.0.md](docs/MIGRATION-1.0.md)** — **safe upgrade from PMP 0.6.x to 1.0.0**: backup, automatic pre-migration backup, schema migrations (V1→V8), `pmp snapshot`, `config.toml`, rollback.
 - **[`help.txt`](help.txt)** — `pmp --help` output; every real subcommand (`mcp`, `agents`, `task`, `config`, `snapshot`, `doctor`, and the no-command TUI) is verified against the binary in tests.
@@ -552,10 +552,10 @@ sends `notifications/resources/list_changed`, plus
 `notifications/resources/updated` for the resource URIs the client subscribed
 to. This keeps a listening client in sync while it works through the tools.
 
-**MCP 1.0 contract.** PMP 1.0.0 freezes its MCP surface: **36 tools** with
+**MCP 1.0 contract.** PMP 1.0.0 freezes its MCP surface: **38 tools** with
 full JSON Schemas, `annotations` (`readOnlyHint`/`destructiveHint`/
 `idempotentHint`/`openWorldHint=false`), `outputSchema` + `structuredContent`,
-**1 resource + 6 templates** (`pmp://…`), **4 prompts**
+**1 resource + 8 templates** (`pmp://…`), **4 prompts**
 (`implement-task`, `plan-version`, `review-version`, `release-notes`), and a
 stable **error-code taxonomy**. `tools/list`, `resources/list`,
 `resources/templates/list` and `prompts/list` always give the live truth.

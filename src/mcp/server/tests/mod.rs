@@ -15,6 +15,7 @@ mod resources;
 mod runs;
 mod schema;
 mod search;
+mod stats;
 mod structured;
 mod summaries;
 mod tasks;

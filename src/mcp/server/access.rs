@@ -313,6 +313,7 @@ impl PmpServer {
             uris.insert(format!("{PROJECTS_PREFIX}{project_id}"));
             uris.insert(format!("{PROJECTS_PREFIX}{project_id}/tasks"));
             uris.insert(format!("{PROJECTS_PREFIX}{project_id}/versions"));
+            uris.insert(format!("{PROJECTS_PREFIX}{project_id}/stats"));
         }
 
         let mut versions = ids.extra_versions.clone();
@@ -322,6 +323,7 @@ impl PmpServer {
         for version_id in versions {
             uris.insert(format!("{VERSIONS_PREFIX}{version_id}/tasks"));
             uris.insert(format!("{VERSIONS_PREFIX}{version_id}/summaries"));
+            uris.insert(format!("{VERSIONS_PREFIX}{version_id}/stats"));
         }
 
         if let Some(summary_id) = arg_i64(arguments, "summary_id") {

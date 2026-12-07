@@ -30,6 +30,7 @@ mod projects;
 mod prompts;
 mod resources;
 mod runs;
+mod stats;
 mod summaries;
 mod tasks;
 #[cfg(test)]
@@ -85,6 +86,7 @@ impl PmpServer {
             + Self::tool_router_notes()
             + Self::tool_router_runs()
             + Self::tool_router_summaries()
+            + Self::tool_router_stats()
     }
 
     fn is_subscribed(&self, uri: &str) -> bool {

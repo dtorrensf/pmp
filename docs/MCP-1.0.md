@@ -209,6 +209,18 @@ violations, …) instead return a JSON-RPC `error` — see
   `completed_at`, `depends_on_count`, `blocks_count`, plus `description`
   (string, only when `include_description: true`). `PageMeta` adds `total`,
   `limit`, `offset`, `has_more`.
+- **TaskStats** (metrics, `get_project_stats`/`get_version_stats` and the
+  `*/stats` resources): `tasks { todo, in_progress, done }`, `total`,
+  `completion_percent`, `priority { low, medium, high }`, `ready`, `blocked`,
+  `bottlenecks[]`, `recent_activity { days, completions[], last_completed_at }`.
+  `ready` counts `todo` tasks whose dependencies are all `done`; `blocked`
+  counts the remaining `todo` tasks (`ready + blocked = tasks.todo`).
+  `bottlenecks` lists pending tasks with dependents, most dependents first,
+  each `{ task_id, name, status, priority, dependents }`. `recent_activity`
+  holds the last 14 UTC days oldest first (the last entry is today). Project
+  metrics also carry `project_id` and `versions`; version metrics carry
+  `project_id` and `version_id`. Both wrap the shared `TaskStats` under
+  `stats`.
 - **TaskNote** `{ id, task_id, content, created_at }`. Content non-blank,
   ≤ 100,000 bytes; notes are kept newest first. `get_task` embeds the 5 most
   recent notes; full history via `list_task_notes`.
@@ -258,9 +270,21 @@ violations, …) instead return a JSON-RPC `error` — see
 
 ## Tools catalog
 
-**36 tools**, `openWorldHint` always `false`. "read-only" = `readOnlyHint`;
+**38 tools**, `openWorldHint` always `false`. "read-only" = `readOnlyHint`;
 "destructive" = `destructiveHint`; "idempotent" = `idempotentHint`.
 Full input/output JSON Schemas: `tools/list`. `?` = optional.
+
+### Statistics
+
+Metrics shared by projects and versions (`get_project_stats`,
+`get_version_stats`, and the resources `pmp://projects/{id}/stats` /
+`pmp://versions/{id}/stats`). Both tools return the `TaskStats` described in
+[the domain model](#domain-model) under `stats`:
+
+| Tool | Params | Returns | Annotations |
+|---|---|---|---|
+| `get_project_stats` | `project_id` | `{ project_id, versions, stats: TaskStats }` over every version | read-only, idempotent |
+| `get_version_stats` | `version_id` | `{ project_id, version_id, stats: TaskStats }` over one version | read-only, idempotent |
 
 ### Projects
 
@@ -373,8 +397,10 @@ capped at 1 MiB.
 | `pmp://projects/{id}` | `Project` |
 | `pmp://projects/{id}/tasks` | all `Task`s of the project (every version), ordered |
 | `pmp://projects/{id}/versions` | `Version[]`, `open`→`backlog`→`released` |
+| `pmp://projects/{id}/stats` | `ProjectStats`, same value as `get_project_stats` |
 | `pmp://versions/{id}/tasks` | `Task[]` of one version |
 | `pmp://versions/{id}/summaries` | `VersionSummary[]` of one version |
+| `pmp://versions/{id}/stats` | `VersionStats`, same value as `get_version_stats` |
 | `pmp://summaries/{id}` | one `VersionSummary` incl. `snapshot_json` |
 
 Read with `resources/read { uri }`. `pmp://projects/{id}/tasks` and
@@ -383,7 +409,8 @@ Read with `resources/read { uri }`. `pmp://projects/{id}/tasks` and
 **Subscriptions** (`resources/subscribe { uri }` / `resources/unsubscribe`):
 subscribable URIs are `pmp://projects`, `pmp://projects/{id}`,
 `pmp://projects/{id}/tasks`, `pmp://projects/{id}/versions`,
-`pmp://versions/{id}/tasks`, `pmp://versions/{id}/summaries`,
+`pmp://projects/{id}/stats`, `pmp://versions/{id}/tasks`,
+`pmp://versions/{id}/summaries`, `pmp://versions/{id}/stats`,
 `pmp://summaries/{id}`; out-of-scope or unknown URIs are rejected
 (`not_found`/`invalid_params`). Subscriptions live for the session.
 
@@ -502,7 +529,8 @@ then, the server sends:
 
 Affected URIs: `pmp://projects`, `pmp://projects/{id}`,
 `pmp://projects/{id}/tasks`, `pmp://projects/{id}/versions`,
-`pmp://versions/{id}/tasks`, `pmp://versions/{id}/summaries`, and
+`pmp://projects/{id}/stats`, `pmp://versions/{id}/tasks`,
+`pmp://versions/{id}/summaries`, `pmp://versions/{id}/stats`, and
 `pmp://summaries/{id}` when relevant (both sides of `move_task`, source
 version of notes, …). `export_version_summary` writes a file but changes no
 record → **no notification**. Failed/`isError` calls → **no notification**.

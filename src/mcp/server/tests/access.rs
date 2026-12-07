@@ -390,7 +390,9 @@ async fn subscription_accepts_known_uris_and_rejects_others() {
         "pmp://projects".to_string(),
         format!("pmp://projects/{}", seed.alpha),
         format!("pmp://projects/{}/tasks", seed.alpha),
+        format!("pmp://projects/{}/stats", seed.alpha),
         format!("pmp://versions/{}/summaries", seed.alpha_version),
+        format!("pmp://versions/{}/stats", seed.alpha_version),
         format!("pmp://summaries/{}", seed.alpha_summary),
     ] {
         let (client, server_stream) = tokio::io::duplex(256);

@@ -13,19 +13,20 @@ use ratatui::{
 use unicode_width::UnicodeWidthStr;
 
 use crate::application;
+use crate::application::stats::{
+    ACTIVITY_DAYS, completion_percentage, completions_per_day, percent, today_epoch_day,
+};
 use crate::db::repository::Repository;
 use crate::domain::project::Project;
 use crate::domain::task::{Status, Task};
 use crate::domain::version::Version;
 use crate::screens::UiContext;
-use crate::screens::components::activity::{ACTIVITY_DAYS, completions_per_day, today_epoch_day};
 use crate::screens::components::confirm_dialog::{ConfirmDialog, ConfirmState};
 use crate::screens::components::empty_state::EmptyState;
 use crate::screens::components::help::{self, HelpSection};
 use crate::screens::components::keys::key;
 use crate::screens::components::list_navigation::move_selection;
 use crate::screens::components::motion::Tween;
-use crate::screens::components::progress::{completion_percentage, percent};
 use crate::screens::components::scroll::{
     ListScroll, TextScroll, list_rows, render_list_scrollbar, wrapped_line_count,
 };

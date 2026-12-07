@@ -23,6 +23,7 @@ pub mod prompts;
 pub mod records;
 pub mod runs;
 pub mod snapshot;
+pub mod stats;
 pub mod summaries;
 pub mod tasks;
 pub mod versions;
@@ -34,7 +35,7 @@ mod architecture_tests {
     /// (`rmcp`, `crate::mcp`), and must not reach back into the TUI `App`.
     #[test]
     fn application_layer_is_free_of_presentation_and_transport() {
-        let files: [(&str, &str); 13] = [
+        let files: [(&str, &str); 14] = [
             ("assistant.rs", include_str!("assistant.rs")),
             ("export.rs", include_str!("export.rs")),
             ("projects.rs", include_str!("projects.rs")),
@@ -48,6 +49,7 @@ mod architecture_tests {
             ("prompts.rs", include_str!("prompts.rs")),
             ("runs.rs", include_str!("runs.rs")),
             ("snapshot.rs", include_str!("snapshot.rs")),
+            ("stats.rs", include_str!("stats.rs")),
         ];
         let forbidden = [
             "ratatui",
