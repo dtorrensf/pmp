@@ -31,7 +31,7 @@ use crate::screens::components::agent::{
 use crate::tui::events::{
     AgentEvent, AgentSessionClosed, AgentTurnFinished, AgentTurnStarted, PermissionAsk,
 };
-use crate::tui::transcript;
+use crate::tui::transcript::{self, Actor, Message, MessageKind};
 
 /// The decision behind each choice of the permission dialog, in the order of
 /// [`PERMISSION_CHOICES`].
@@ -49,6 +49,8 @@ pub struct AgentActivity {
     pub last_text: Option<String>,
     /// Every streamed text chunk, capped so a long turn stays bounded.
     pub output: String,
+    /// The conversation so far, attributed per participant.
+    pub messages: Vec<Message>,
     /// Last plan reported by the agent.
     pub plan: Vec<PlanStep>,
     /// Recent tool calls, oldest first.
@@ -83,6 +85,13 @@ pub struct AgentPanel {
     pub cleanup: Option<CleanupPrompt>,
 }
 
+/// A follow-up the user typed but did not send when leaving the panel.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct AgentDraft {
+    pub text: String,
+    pub cursor: usize,
+}
+
 /// A cleanup of a finished run the user is asked to confirm. Nothing is
 /// removed until `y`, and uncommitted work or unmerged commits need a second
 /// `y` that explicitly discards them.
@@ -105,6 +114,8 @@ pub struct AgentRun {
     pub task_name: String,
     pub version_id: i64,
     pub agent: String,
+    /// The implementation brief sent before the first turn.
+    pub prompt: String,
     /// `None` while the process and the session are being created.
     pub session: Option<SessionId>,
     /// The persisted run, known once the session sent its first prompt.
@@ -219,6 +230,7 @@ impl App {
             .active_run
             .as_ref()
             .is_some_and(|run| run.task_id == task_id);
+        let draft = self.agent_drafts.remove(&task_id).unwrap_or_default();
         self.agent_panel = Some(AgentPanel {
             task_id,
             task_name: task.name,
@@ -228,8 +240,8 @@ impl App {
             selected_run: 0,
             transcript: None,
             show_live,
-            input: String::new(),
-            input_cursor: 0,
+            input: draft.text,
+            input_cursor: draft.cursor,
             input_focused: false,
             cleanup: None,
         });
@@ -299,6 +311,7 @@ impl App {
                     plan: activity.map_or(&[], |activity| activity.plan.as_slice()),
                     tools: activity.map_or(&[], |activity| activity.tools.as_slice()),
                     output: activity.map_or("", |activity| activity.output.as_str()),
+                    messages: activity.map_or(&[], |activity| activity.messages.as_slice()),
                 }
             });
         let follow_up = active.as_ref().map(|active| FollowUpView {
@@ -406,6 +419,7 @@ impl App {
             task_name: prepared.task_name.clone(),
             version_id: prepared.version_id,
             agent: agent.clone(),
+            prompt: prepared.prompt.clone(),
             session: None,
             run_id: None,
             turn: 0,
@@ -440,10 +454,18 @@ impl App {
         run.model = model;
         if run.cancel_requested {
             run.state = AgentRunState::Cancelling;
-            self.pending_cancel = Some(session);
+            self.pending_cancel = Some(session.clone());
         } else {
             run.state = AgentRunState::Running;
         }
+        let prompt = run.prompt.clone();
+        let agent = run.agent.clone();
+        let activity = self.agents.entry(session).or_insert_with(|| AgentActivity {
+            agent,
+            output: "[agent] ".to_string(),
+            ..AgentActivity::default()
+        });
+        push_message(activity, Actor::Pmp, MessageKind::Message, &prompt);
     }
 
     /// Opens the model picker for a session that has not sent its prompt yet.
@@ -652,6 +674,25 @@ impl App {
                 ..AgentActivity::default()
             });
         append_output(activity, &format!("\n\n[user] {text}\n\n[agent] "));
+        push_message(activity, Actor::User, MessageKind::Message, text);
+    }
+
+    /// Saves the panel draft so closing it never discards what the user typed.
+    fn close_agent_panel(&mut self) {
+        let Some(panel) = self.agent_panel.take() else {
+            return;
+        };
+        if panel.input.is_empty() {
+            self.agent_drafts.remove(&panel.task_id);
+        } else {
+            self.agent_drafts.insert(
+                panel.task_id,
+                AgentDraft {
+                    text: panel.input,
+                    cursor: panel.input_cursor,
+                },
+            );
+        }
     }
 
     /// The follow-up the loop must send, exactly once.
@@ -917,7 +958,7 @@ impl App {
                     return true;
                 }
                 if matches!(code, KeyCode::Esc | KeyCode::Char('a')) {
-                    self.agent_panel = None;
+                    self.close_agent_panel();
                     return true;
                 }
                 let mut open_transcript = false;
@@ -1303,6 +1344,15 @@ impl App {
                 if let Some(text) = notification.text() {
                     activity.last_text = Some(text.to_string());
                     append_output(activity, text);
+                    let actor = match notification.update {
+                        SessionUpdate::UserMessageChunk { .. } => Actor::User,
+                        _ => Actor::Agent,
+                    };
+                    let kind = match notification.update {
+                        SessionUpdate::AgentThoughtChunk { .. } => MessageKind::Thought,
+                        _ => MessageKind::Message,
+                    };
+                    push_message(activity, actor, kind, text);
                 }
             }
             AcpEvent::Unserved { .. } => activity.updates += 1,
@@ -1330,6 +1380,7 @@ impl App {
             self.active_run = None;
             self.agents.remove(&finished.session);
             self.refresh_agent_panel(finished.task_id);
+            self.agent_drafts.remove(&finished.task_id);
             if let Some(panel) = self.agent_panel.as_mut() {
                 panel.input.clear();
                 panel.input_cursor = 0;
@@ -1414,6 +1465,51 @@ fn byte_index(text: &str, char_index: usize) -> usize {
     text.char_indices()
         .nth(char_index)
         .map_or(text.len(), |(index, _)| index)
+}
+
+/// Appends a message to the live conversation, merging consecutive chunks of
+/// the same author and kind. The total size stays bounded like `output`.
+fn push_message(activity: &mut AgentActivity, actor: Actor, kind: MessageKind, text: &str) {
+    if text.is_empty() {
+        return;
+    }
+    if let Some(last) = activity.messages.last_mut()
+        && last.actor == actor
+        && last.kind == kind
+        && kind != MessageKind::Event
+    {
+        last.text.push_str(text);
+    } else {
+        activity.messages.push(Message {
+            actor,
+            kind,
+            text: text.to_string(),
+        });
+    }
+    trim_messages(activity);
+}
+
+/// Drops the oldest whole messages until the conversation fits the output cap.
+fn trim_messages(activity: &mut AgentActivity) {
+    while activity.messages.len() > 1
+        && activity
+            .messages
+            .iter()
+            .map(|m| m.text.len())
+            .sum::<usize>()
+            > MAX_OUTPUT_BYTES
+    {
+        activity.messages.remove(0);
+    }
+    if let Some(first) = activity.messages.first_mut()
+        && first.text.len() > MAX_OUTPUT_BYTES
+    {
+        let mut cut = first.text.len() - MAX_OUTPUT_BYTES;
+        while cut < first.text.len() && !first.text.is_char_boundary(cut) {
+            cut += 1;
+        }
+        first.text.drain(..cut);
+    }
 }
 
 /// Appends streamed text to the panel output, dropping the oldest bytes when

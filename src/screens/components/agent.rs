@@ -17,6 +17,7 @@ use ratatui::{
 use crate::screens::UiContext;
 use crate::screens::components::popup::{centered_rect, render_popup_scaffold};
 use crate::screens::components::scroll::wrapped_line_count;
+use crate::tui::transcript::{self, Actor, Message, MessageKind};
 
 /// Lifecycle of the run as the strip shows it.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -159,6 +160,8 @@ pub struct ActiveSession<'a> {
     pub plan: &'a [PlanStep],
     pub tools: &'a [ToolCallView],
     pub output: &'a str,
+    /// The conversation attributed per participant.
+    pub messages: &'a [Message],
 }
 
 /// The follow-up box under the live output.
@@ -254,24 +257,10 @@ pub fn render_status(frame: &mut Frame, area: Rect, status: &AgentStatus<'_>, ui
     frame.render_widget(Paragraph::new(vec![first, second]), area);
 }
 
-/// Renders the full session panel: the title/state, one tab per section and
-/// the content of the selected tab. Output gets the whole remaining height.
-/// It is a modal overlay, but the global `Ctrl+x` cancel still works while it
-/// is open.
+/// Renders the session as a full screen: state and task, tabs, the selected
+/// section, the follow-up composer and its shortcuts. It fills the body of the
+/// frame; the top bar keeps the breadcrumb and the strip keeps the live state.
 pub fn render_panel(frame: &mut Frame, area: Rect, panel: &AgentPanelView<'_>, ui: &UiContext) {
-    let width = area.width.saturating_sub(4).clamp(40, 120).min(area.width);
-    let height = area.height.saturating_sub(2).max(10).min(area.height);
-    let popup = centered_rect(width, height, area);
-    let inner = render_popup_scaffold(
-        frame,
-        popup,
-        &format!("Agent · task #{}", panel.task_id),
-        ui,
-    );
-    if inner.height == 0 {
-        return;
-    }
-
     let input_height = u16::from(panel.follow_up.is_some()) * 3;
     let chunks = Layout::default()
         .direction(Direction::Vertical)
@@ -282,7 +271,7 @@ pub fn render_panel(frame: &mut Frame, area: Rect, panel: &AgentPanelView<'_>, u
             Constraint::Length(input_height),
             Constraint::Length(1),
         ])
-        .split(inner);
+        .split(area);
     let (header_area, tabs_area, content_area, input_area, footer_area) =
         (chunks[0], chunks[1], chunks[2], chunks[3], chunks[4]);
 
@@ -419,7 +408,7 @@ fn render_panel_footer(frame: &mut Frame, area: Rect, panel: &AgentPanelView<'_>
     let mut hints = if focused {
         vec!["Enter send/queue", "Esc leave input"]
     } else {
-        let mut hints = vec!["Tab switch", "1-4 tab", "Esc close"];
+        let mut hints = vec!["Tab switch", "1-4 tab", "Esc back"];
         match panel.tab {
             AgentPanelTab::Output => hints.push("↑↓ scroll"),
             AgentPanelTab::History => hints.push("↑↓ select · Enter open · c clean up"),
@@ -620,13 +609,17 @@ fn tool_style(status: &str, ui: &UiContext) -> (&'static str, Style) {
 }
 
 fn render_output(frame: &mut Frame, area: Rect, panel: &AgentPanelView<'_>, ui: &UiContext) {
-    let output = if panel.show_live {
-        panel.active.map_or("", |active| active.output)
+    let owned: Vec<Message>;
+    let messages: &[Message] = if panel.show_live {
+        panel.active.map_or(&[], |active| active.messages)
     } else {
-        panel.transcript.unwrap_or("")
-    }
-    .trim_end_matches('\n');
-    if output.is_empty() {
+        owned = panel
+            .transcript
+            .map(transcript::messages)
+            .unwrap_or_default();
+        &owned
+    };
+    if messages.is_empty() {
         let placeholder = if panel.show_live {
             "Waiting for the agent's output…"
         } else if panel.history.is_empty() {
@@ -638,13 +631,75 @@ fn render_output(frame: &mut Frame, area: Rect, panel: &AgentPanelView<'_>, ui: 
         return;
     }
 
-    let total_lines = wrapped_line_count(output, area.width);
+    let text = conversation_text(messages, ui);
+    let total_lines = wrapped_line_count(&text.to_string(), area.width);
     frame.render_widget(
-        Paragraph::new(output)
+        Paragraph::new(text)
             .wrap(Wrap { trim: false })
             .scroll((tail_offset(panel.scroll, total_lines, area.height), 0)),
         area,
     );
+}
+
+/// Builds the styled conversation. The label, marker and spacing tell the
+/// participants apart even with colors disabled or the ASCII glyph set.
+fn conversation_text(messages: &[Message], ui: &UiContext) -> ratatui::text::Text<'static> {
+    let mut lines: Vec<Line<'static>> = Vec::new();
+    for (index, message) in messages.iter().enumerate() {
+        if index > 0 {
+            lines.push(Line::default());
+        }
+        let (marker, label, style) = message_style(message, ui);
+        lines.push(Line::from(vec![
+            Span::styled(format!("{marker} "), style),
+            Span::styled(label.to_string(), style.add_modifier(Modifier::BOLD)),
+        ]));
+        let body = displayed_text(message, ui);
+        for line in body.lines() {
+            lines.push(Line::styled(format!("  {line}"), ui.text_style()));
+        }
+    }
+    ratatui::text::Text::from(lines)
+}
+
+fn message_style(message: &Message, ui: &UiContext) -> (&'static str, &'static str, Style) {
+    match (message.actor, message.kind) {
+        (Actor::Agent, MessageKind::Thought) => (
+            ui.glyphs().selection,
+            "AGENT · THINKING",
+            ui.muted_style().add_modifier(Modifier::ITALIC),
+        ),
+        (Actor::Agent, _) => (ui.glyphs().selection, "AGENT", ui.accent_style()),
+        (Actor::User, _) => (ui.glyphs().selection, "YOU", ui.success_style()),
+        (Actor::Pmp, _) => (ui.glyphs().selection, "PMP", ui.warning_style()),
+        (Actor::System, _) => (ui.glyphs().info, "SYSTEM", ui.muted_style()),
+    }
+}
+
+/// The implementation brief is long and repetitive in the output tab, so it
+/// is shown as its first lines plus how much remains. The transcript keeps it
+/// whole on disk.
+fn displayed_text(message: &Message, ui: &UiContext) -> String {
+    const MAX_BRIEF_LINES: usize = 6;
+    if message.actor != Actor::Pmp {
+        return message.text.trim_end().to_string();
+    }
+    let total = message.text.lines().count();
+    if total <= MAX_BRIEF_LINES {
+        return message.text.trim_end().to_string();
+    }
+    let mut text = message
+        .text
+        .lines()
+        .take(MAX_BRIEF_LINES)
+        .collect::<Vec<_>>()
+        .join("\n");
+    let ellipsis = if ui.glyphs().is_ascii() { "..." } else { "…" };
+    text.push_str(&format!(
+        "\n{ellipsis} ({} more lines)",
+        total - MAX_BRIEF_LINES
+    ));
+    text
 }
 
 /// Renders already-built rows, scrolling them as one text block.
@@ -1117,6 +1172,18 @@ mod tests {
             crate::domain::agent_run::AgentRunStatus::Finished,
             "Agent run finished with claude (end_turn).",
         )];
+        let messages = vec![
+            Message {
+                actor: Actor::Pmp,
+                kind: MessageKind::Message,
+                text: "Implement C18 with tests and notes.".to_string(),
+            },
+            Message {
+                actor: Actor::Agent,
+                kind: MessageKind::Message,
+                text: output.to_string(),
+            },
+        ];
         let active = ActiveSession {
             agent: "claude",
             state: AgentRunState::Running,
@@ -1128,6 +1195,7 @@ mod tests {
             plan: &plan,
             tools: &tools,
             output,
+            messages: &messages,
         };
         let panel = AgentPanelView {
             task_id: 208,
@@ -1144,6 +1212,17 @@ mod tests {
         };
 
         insta::assert_snapshot!(render_panel_text(&panel, 90, 28, &UiContext::default()));
+    }
+
+    fn agent_transcript(text: &str) -> String {
+        serde_json::to_string(&crate::acp::SessionUpdateNotification {
+            session_id: crate::acp::SessionId::new("sess-1"),
+            update: crate::acp::SessionUpdate::AgentMessageChunk {
+                content: crate::acp::ContentBlock::text(text),
+                message_id: None,
+            },
+        })
+        .unwrap()
     }
 
     #[test]
@@ -1166,7 +1245,7 @@ mod tests {
             active: None,
             history: &history,
             selected_run: 0,
-            transcript: Some("Implemented the panel.\nAll tests pass."),
+            transcript: Some(&agent_transcript("Implemented the panel.\nAll tests pass.")),
             follow_up: None,
             cleanup: None,
             show_live: false,
@@ -1197,7 +1276,7 @@ mod tests {
             active: None,
             history: &history,
             selected_run: 1,
-            transcript: Some("partial output"),
+            transcript: Some(&agent_transcript("partial output")),
             follow_up: None,
             cleanup: None,
             show_live: false,
@@ -1215,6 +1294,11 @@ mod tests {
             .collect::<Vec<_>>()
             .join("\n");
         let history = Vec::new();
+        let messages = vec![Message {
+            actor: Actor::Agent,
+            kind: MessageKind::Message,
+            text: output.clone(),
+        }];
         let active = ActiveSession {
             agent: "claude",
             state: AgentRunState::Running,
@@ -1226,6 +1310,7 @@ mod tests {
             plan: &[],
             tools: &[],
             output: &output,
+            messages: &messages,
         };
         let panel = AgentPanelView {
             task_id: 208,
@@ -1250,6 +1335,11 @@ mod tests {
     fn output_wraps_long_lines_to_the_panel_width() {
         let output = "Q".repeat(120);
         let history = Vec::new();
+        let messages = vec![Message {
+            actor: Actor::Agent,
+            kind: MessageKind::Message,
+            text: output.clone(),
+        }];
         let active = ActiveSession {
             agent: "claude",
             state: AgentRunState::Running,
@@ -1261,6 +1351,7 @@ mod tests {
             plan: &[],
             tools: &[],
             output: &output,
+            messages: &messages,
         };
         let panel = AgentPanelView {
             task_id: 208,
@@ -1280,6 +1371,82 @@ mod tests {
         assert_eq!(text.matches('Q').count(), 120, "{text}");
         let rows: Vec<&str> = text.lines().filter(|line| line.contains('Q')).collect();
         assert!(rows.len() > 1, "the long line must be wrapped: {text}");
+    }
+
+    #[test]
+    fn panel_distinguishes_every_participant_without_color() {
+        let messages = vec![
+            Message {
+                actor: Actor::Agent,
+                kind: MessageKind::Message,
+                text: "Reading the task.".to_string(),
+            },
+            Message {
+                actor: Actor::Agent,
+                kind: MessageKind::Thought,
+                text: "The tests come first.".to_string(),
+            },
+            Message {
+                actor: Actor::User,
+                kind: MessageKind::Message,
+                text: "Also update the docs.".to_string(),
+            },
+            Message {
+                actor: Actor::Pmp,
+                kind: MessageKind::Message,
+                text: (1..=12)
+                    .map(|line| format!("brief line {line}"))
+                    .collect::<Vec<_>>()
+                    .join("\n"),
+            },
+            Message {
+                actor: Actor::System,
+                kind: MessageKind::Event,
+                text: "turn 2 finished (end_turn)".to_string(),
+            },
+        ];
+        let output = String::new();
+        let active = ActiveSession {
+            agent: "claude",
+            state: AgentRunState::WaitingReply,
+            model: None,
+            updates: 5,
+            closed: false,
+            turn: 2,
+            queued: 0,
+            plan: &[],
+            tools: &[],
+            output: &output,
+            messages: &messages,
+        };
+        let panel = AgentPanelView {
+            task_id: 208,
+            task_name: "Task",
+            active: Some(active),
+            history: &[],
+            selected_run: 0,
+            transcript: None,
+            follow_up: None,
+            cleanup: None,
+            show_live: true,
+            tab: AgentPanelTab::Output,
+            scroll: 0,
+        };
+        let ui = UiContext::default()
+            .with_theme(crate::screens::components::theme::Theme::new(None, true))
+            .with_glyphs(crate::screens::components::glyphs::Glyphs::ascii());
+        let text = render_panel_text(&panel, 100, 50, &ui);
+
+        assert!(text.contains("AGENT"), "{text}");
+        assert!(text.contains("AGENT · THINKING"), "{text}");
+        assert!(text.contains("YOU"), "{text}");
+        assert!(text.contains("PMP"), "{text}");
+        assert!(text.contains("SYSTEM"), "{text}");
+        assert!(text.contains("brief line 1"), "{text}");
+        assert!(text.contains("... (6 more lines)"), "{text}");
+        assert!(!text.contains("brief line 7"), "{text}");
+        assert!(text.contains("Also update the docs."), "{text}");
+        assert!(text.contains("turn 2 finished"), "{text}");
     }
 
     #[test]
@@ -1303,6 +1470,11 @@ mod tests {
             crate::domain::agent_run::AgentRunStatus::Finished,
             "done",
         )];
+        let messages = vec![Message {
+            actor: Actor::Agent,
+            kind: MessageKind::Message,
+            text: output.clone(),
+        }];
         let active = ActiveSession {
             agent: "claude",
             state: AgentRunState::Running,
@@ -1314,6 +1486,7 @@ mod tests {
             plan: &plan,
             tools: &tools,
             output: &output,
+            messages: &messages,
         };
         let panel = AgentPanelView {
             task_id: 208,
@@ -1333,7 +1506,7 @@ mod tests {
             .with_reduced_motion(true);
         let text = render_panel_text(&panel, 90, 24, &ui);
 
-        assert!(text.contains("Esc close"), "{text}");
+        assert!(text.contains("Esc back"), "{text}");
         assert!(text.contains("End follow"), "{text}");
         assert!(text.contains("* claude"), "spinner is ASCII: {text}");
         assert!(!text.contains('✔'), "{text}");
@@ -1450,6 +1623,7 @@ mod follow_up_tests {
                 plan: &[],
                 tools: &[],
                 output,
+                messages: &[],
             }),
             history: &[],
             selected_run: 0,
@@ -1460,6 +1634,24 @@ mod follow_up_tests {
             follow_up,
             cleanup: None,
         }
+    }
+
+    #[test]
+    fn tiny_terminals_do_not_panic_with_the_composer_focused() {
+        let follow_up = FollowUpView {
+            text: "a draft",
+            cursor: 7,
+            focused: true,
+            queued: 2,
+            turn: 3,
+            idle: false,
+        };
+        let panel = live_panel("", Some(follow_up));
+        let backend = TestBackend::new(20, 8);
+        let mut terminal = Terminal::new(backend).unwrap();
+        terminal
+            .draw(|frame| render_panel(frame, frame.area(), &panel, &UiContext::default()))
+            .unwrap();
     }
 
     fn render(panel: &AgentPanelView<'_>) -> String {

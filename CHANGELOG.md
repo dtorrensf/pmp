@@ -28,6 +28,13 @@
   and the MCP tool `export_release_notes` generate a clean Markdown document
   with an executive summary, version metrics (M6), completed changes, remaining
   work and a Changelog entry from a version and its compacted summary chain.
+- Full-screen agent detail: the session is no longer a popup but a screen
+  with a task breadcrumb, and Output is a conversation attributed per
+  participant (PMP, agent, agent thinking, you, system) with labels, markers
+  and theme styles that survive `NO_COLOR` and `PMP_ASCII`. The follow-up
+  composer shows focus, draft and queue state; `Esc` returns without stopping
+  the agent and keeps the draft. Live sessions and saved JSONL transcripts use
+  the same representation, and older transcripts stay readable.
 - Form assistance (C20): Ctrl+a in the project, version and task forms
   opens a conversational ACP agent over the current draft. It proposes a
   structured `pmp-proposal` block that PMP validates with the normal form

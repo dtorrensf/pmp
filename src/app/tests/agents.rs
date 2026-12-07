@@ -965,6 +965,83 @@ fn the_follow_up_box_edits_and_queues_while_the_agent_works() {
 }
 
 #[test]
+fn leaving_the_panel_keeps_the_unsent_follow_up_draft() {
+    let (_repo, mut app, task_id, _workspace) = ready_app(&[("claude", "unused")]);
+    app.dispatch(Action::ImplementTask { task_id });
+    app.agent_session_started(SessionId::new("sess-1"), None);
+
+    assert!(app.handle_agent_key(KeyCode::Char('i'), KeyModifiers::NONE));
+    for character in "half a thought".chars() {
+        assert!(app.handle_agent_key(KeyCode::Char(character), KeyModifiers::NONE));
+    }
+    // The first Esc leaves the composer; the second one leaves the screen.
+    assert!(app.handle_agent_key(KeyCode::Esc, KeyModifiers::NONE));
+    assert!(app.handle_agent_key(KeyCode::Esc, KeyModifiers::NONE));
+    assert!(!app.is_agent_panel_open());
+
+    app.open_agent_panel(task_id);
+    let follow_up = app
+        .agent_panel_view()
+        .unwrap()
+        .follow_up
+        .expect("the live session keeps its composer");
+    assert_eq!(follow_up.text, "half a thought");
+    assert_eq!(follow_up.cursor, "half a thought".chars().count());
+    assert!(!follow_up.focused, "reopening starts unfocused");
+}
+
+#[test]
+fn the_panel_breadcrumb_names_the_task_and_goes_away_on_esc() {
+    let (_repo, mut app, task_id, _workspace) = ready_app(&[("claude", "unused")]);
+    app.dispatch(Action::ImplementTask { task_id });
+
+    let crumbs = app.breadcrumb();
+    assert!(
+        crumbs
+            .last()
+            .is_some_and(|crumb| crumb.contains(&task_id.to_string())),
+        "{crumbs:?}"
+    );
+    assert!(app.handle_agent_key(KeyCode::Esc, KeyModifiers::NONE));
+    assert!(
+        !app.breadcrumb()
+            .iter()
+            .any(|crumb| crumb.contains(&task_id.to_string()))
+    );
+}
+
+#[test]
+fn the_live_conversation_attributes_pmp_agent_and_user_messages() {
+    let (_repo, mut app, task_id, _workspace) = ready_app(&[("claude", "unused")]);
+    app.dispatch(Action::ImplementTask { task_id });
+    let session = SessionId::new("sess-1");
+    app.agent_session_started(session.clone(), None);
+    app.record_agent_event(chunk(session.as_str(), "first line\n"));
+    app.record_agent_event(chunk(session.as_str(), "second line\n"));
+
+    let view = app.agent_panel_view().unwrap();
+    let messages = view.active.unwrap().messages;
+    assert_eq!(messages.len(), 2, "{messages:?}");
+    assert_eq!(messages[0].actor, crate::tui::transcript::Actor::Pmp);
+    assert!(messages[0].text.contains("task"));
+    assert_eq!(messages[1].actor, crate::tui::transcript::Actor::Agent);
+    assert_eq!(messages[1].text, "first line\nsecond line\n");
+
+    assert!(app.handle_agent_key(KeyCode::Char('i'), KeyModifiers::NONE));
+    for character in "please continue".chars() {
+        app.handle_agent_key(KeyCode::Char(character), KeyModifiers::NONE);
+    }
+    assert!(app.handle_agent_key(KeyCode::Enter, KeyModifiers::NONE));
+    let view = app.agent_panel_view().unwrap();
+    let messages = view.active.unwrap().messages;
+    assert_eq!(
+        messages.last().unwrap().actor,
+        crate::tui::transcript::Actor::User
+    );
+    assert_eq!(messages.last().unwrap().text, "please continue");
+}
+
+#[test]
 fn a_follow_up_sent_after_a_turn_starts_the_next_one_immediately() {
     let (_repo, mut app, task_id, _workspace) = ready_app(&[("claude", "unused")]);
     app.dispatch(Action::ImplementTask { task_id });

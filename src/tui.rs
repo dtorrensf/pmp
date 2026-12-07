@@ -491,16 +491,27 @@ fn render_app_frame(app: &mut App, frame: &mut Frame, ui: &UiContext) {
     } else {
         0
     };
+    // The agent detail is a full screen: it takes the body and its own footer
+    // row, so no global shortcut footer is drawn below it.
+    let panel_open = app.is_agent_panel_open();
     let chunks = Layout::default()
         .direction(Direction::Vertical)
-        .constraints([
-            Constraint::Length(1),
-            Constraint::Min(0),
-            Constraint::Length(status_height),
-            Constraint::Length(1),
-        ])
+        .constraints(if panel_open {
+            vec![
+                Constraint::Length(1),
+                Constraint::Min(0),
+                Constraint::Length(status_height),
+            ]
+        } else {
+            vec![
+                Constraint::Length(1),
+                Constraint::Min(0),
+                Constraint::Length(status_height),
+                Constraint::Length(1),
+            ]
+        })
         .split(area);
-    let (top, body, status, footer) = (chunks[0], chunks[1], chunks[2], chunks[3]);
+    let (top, body, status) = (chunks[0], chunks[1], chunks[2]);
     top_bar::render(
         frame,
         top,
@@ -509,20 +520,23 @@ fn render_app_frame(app: &mut App, frame: &mut Frame, ui: &UiContext) {
         app.update_version(),
         ui,
     );
-    let keys = app.active_component().keybindings();
-    app.active_component().render(frame, body, ui);
+    if panel_open {
+        if let Some(panel) = app.agent_panel_view() {
+            agent::render_panel(frame, body, &panel, ui);
+        }
+    } else {
+        let keys = app.active_component().keybindings();
+        app.active_component().render(frame, body, ui);
+        let help_hint = !app.screen.accepts_text_input();
+        render_footer(frame, chunks[3], keys, help_hint, ui);
+    }
     if status_height > 0
         && let Some(agent_status) = app.agent_status()
     {
         agent::render_status(frame, status, &agent_status, ui);
     }
-    let help_hint = !app.screen.accepts_text_input();
-    render_footer(frame, footer, keys, help_hint, ui);
     if let Some((agents, selected)) = app.agent_picker() {
         agent::render_picker(frame, area, agents, selected, ui);
-    }
-    if let Some(panel) = app.agent_panel_view() {
-        agent::render_panel(frame, area, &panel, ui);
     }
     if let Some(assistant) = app.assistant_view() {
         crate::screens::components::assistant::render(frame, area, &assistant, ui);

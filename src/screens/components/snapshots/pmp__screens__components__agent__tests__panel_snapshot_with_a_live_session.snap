@@ -2,30 +2,31 @@
 source: src/screens/components/agent.rs
 expression: "render_panel_text(&panel, 90, 28, &UiContext::default())"
 ---
+⠋ claude · running · turn 1 · 12 updates
+Persistir historial de ejecuciones
+ 1 Output    2 Plan    3 Tools    4 History   ◐ live
+▸ PMP
+  Implement C18 with tests and notes.
 
-  ┌Agent · task #208───────────────────────────────────────────────────────────────────┐
-  │⠋ claude · running · turn 1 · 12 updates                                            │
-  │Persistir historial de ejecuciones                                                  │
-  │ 1 Output    2 Plan    3 Tools    4 History   ◐ live                                │
-  │Reading the current agent state.                                                    │
-  │Adding the plan and tool sections.                                                  │
-  │Running the rendering tests.                                                        │
-  │All green.                                                                          │
-  │                                                                                    │
-  │                                                                                    │
-  │                                                                                    │
-  │                                                                                    │
-  │                                                                                    │
-  │                                                                                    │
-  │                                                                                    │
-  │                                                                                    │
-  │                                                                                    │
-  │                                                                                    │
-  │                                                                                    │
-  │                                                                                    │
-  │                                                                                    │
-  │                                                                                    │
-  │                                                                                    │
-  │                                                                                    │
-  │       Tab switch  1-4 tab  Esc close  ↑↓ scroll  Ctrl+d close  Ctrl+x cancel       │
-  └────────────────────────────────────────────────────────────────────────────────────┘
+▸ AGENT
+  Reading the current agent state.
+  Adding the plan and tool sections.
+  Running the rendering tests.
+  All green.
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+           Tab switch  1-4 tab  Esc back  ↑↓ scroll  Ctrl+d close  Ctrl+x cancel

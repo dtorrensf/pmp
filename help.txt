@@ -39,11 +39,13 @@ Sending a task to an agent:
        chooses the model when the agent announces more than one); the project needs
        an absolute working_dir, the task must not be done and its dependencies
        must be done; PMP marks it in_progress, injects a project-scoped `pmp`
-       MCP server and opens the agent panel (Output/Plan/Tools/History tabs;
-       Tab or 1-4 switch, ↑/↓ scroll wrapped output, End follows, Enter loads a
-       saved transcript, l returns live); i + Enter sends a follow-up (queued
-       while the agent works), Ctrl+x cancels the turn, Ctrl+d closes the
-       session, Esc hides the panel. The session stays open between turns; PMP
+       MCP server and opens the full-screen agent detail (breadcrumb + task;
+       Output/Plan/Tools/History tabs, conversation labelled per participant:
+       PMP/agent/thinking/you/system; Tab or 1-4 switch, ↑/↓ scroll wrapped
+       output, End follows, Enter loads a saved transcript, l returns live);
+       i focuses the composer and Enter sends a follow-up (queued while the
+       agent works), Ctrl+x cancels the turn, Ctrl+d closes the session, Esc
+       returns and keeps the draft. The session stays open between turns; PMP
        writes one brief closing note (result/changes/verification/next, 1-2
        KiB, run + transcript reference) and does NOT mark the task done. Full
        detail and permission decisions stay in the JSONL transcript. Each run works in its own Git worktree (branch pmp/task-N-run-M)

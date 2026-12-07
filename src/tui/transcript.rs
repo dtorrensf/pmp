@@ -54,6 +54,25 @@ impl Actor {
     }
 }
 
+/// How a conversation message should be presented.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum MessageKind {
+    /// A spoken message: the agent's answer, a prompt or a follow-up.
+    Message,
+    /// The agent's private reasoning, shown apart from its answer.
+    Thought,
+    /// A lifecycle event: session, turn, permission or close.
+    Event,
+}
+
+/// One message of the conversation, already attributed to its author.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Message {
+    pub actor: Actor,
+    pub kind: MessageKind,
+    pub text: String,
+}
+
 /// What one transcript entry is.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
@@ -228,91 +247,120 @@ fn push_entry_text(output: &mut String, notification: &SessionUpdateNotification
     }
 }
 
-/// The branded conversation: who said or did what, in order.
+/// The conversation as attributable messages, in order.
 ///
-/// Consecutive chunks from the same actor share one label, so a streamed
-/// answer reads as a single `[agent]` block instead of one prefix per chunk.
+/// Consecutive text chunks from the same author and kind are merged, so a
+/// streamed answer is one message instead of one per chunk. Version 2 entries
+/// and legacy bare notifications both produce the same model.
+pub fn messages(jsonl: &str) -> Vec<Message> {
+    let mut messages: Vec<Message> = Vec::new();
+    for entry in parse(jsonl) {
+        let message = match entry {
+            Parsed::Update(notification) => notification_message(&notification),
+            Parsed::Entry(entry) => entry_message(&entry),
+        };
+        let Some(message) = message else {
+            continue;
+        };
+        if let Some(last) = messages.last_mut()
+            && last.actor == message.actor
+            && last.kind == message.kind
+            && message.kind != MessageKind::Event
+        {
+            last.text.push_str(&message.text);
+        } else {
+            messages.push(message);
+        }
+    }
+    messages
+}
+
+fn notification_message(notification: &SessionUpdateNotification) -> Option<Message> {
+    let actor = match notification.update {
+        crate::acp::SessionUpdate::UserMessageChunk { .. } => Actor::User,
+        _ => Actor::Agent,
+    };
+    let kind = match notification.update {
+        crate::acp::SessionUpdate::AgentThoughtChunk { .. } => MessageKind::Thought,
+        _ => MessageKind::Message,
+    };
+    let text = notification.text()?;
+    Some(Message {
+        actor,
+        kind,
+        text: text.to_string(),
+    })
+}
+
+fn entry_message(entry: &Entry) -> Option<Message> {
+    let payload = &entry.payload;
+    let (actor, kind, text) = match entry.entry_type {
+        EntryType::Prompt | EntryType::FollowUp => {
+            (entry.actor, MessageKind::Message, text_of(payload, "text"))
+        }
+        EntryType::SessionUpdate => {
+            let notification =
+                serde_json::from_value::<SessionUpdateNotification>(payload.clone()).ok()?;
+            let message = notification_message(&notification)?;
+            (message.actor, message.kind, message.text)
+        }
+        EntryType::SessionOpen => (
+            Actor::System,
+            MessageKind::Event,
+            format!("session {} opened", text_of(payload, "session")),
+        ),
+        EntryType::TurnEnd => {
+            let outcome = text_of(payload, "outcome");
+            let reason = text_of(payload, "stop_reason");
+            let detail = if reason.is_empty() {
+                outcome
+            } else {
+                format!("{outcome} ({reason})")
+            };
+            (
+                Actor::System,
+                MessageKind::Event,
+                format!("turn {} {detail}", entry.turn),
+            )
+        }
+        EntryType::Permission => (
+            Actor::System,
+            MessageKind::Event,
+            format!(
+                "permission {} \"{}\": {}",
+                text_of(payload, "tool_kind"),
+                text_of(payload, "title"),
+                text_of(payload, "decision")
+            ),
+        ),
+        EntryType::SessionClose => (
+            Actor::System,
+            MessageKind::Event,
+            format!("session closed ({})", text_of(payload, "status")),
+        ),
+    };
+    if text.is_empty() {
+        return None;
+    }
+    Some(Message { actor, kind, text })
+}
+
+/// The branded conversation: who said or did what, in order. Kept for the
+/// closing notes and the legacy text view; the panel renders [`messages`].
 pub fn conversation(jsonl: &str) -> String {
     let mut output = String::new();
-    let mut last: Option<&'static str> = None;
-    for entry in parse(jsonl) {
-        let (label, text) = match entry {
-            Parsed::Update(notification) => {
-                let label = match notification.update {
-                    crate::acp::SessionUpdate::UserMessageChunk { .. } => "user",
-                    crate::acp::SessionUpdate::AgentThoughtChunk { .. } => "agent",
-                    _ => "agent",
-                };
-                let Some(text) = notification.text() else {
-                    continue;
-                };
-                (label, text.to_string())
-            }
-            Parsed::Entry(entry) => {
-                let payload = &entry.payload;
-                match entry.entry_type {
-                    EntryType::Prompt | EntryType::FollowUp => {
-                        let text = payload
-                            .get("text")
-                            .and_then(Value::as_str)
-                            .unwrap_or_default();
-                        (entry.actor.label(), text.to_string())
-                    }
-                    EntryType::SessionUpdate => {
-                        let Ok(notification) =
-                            serde_json::from_value::<SessionUpdateNotification>(payload.clone())
-                        else {
-                            continue;
-                        };
-                        let label = entry.actor.label();
-                        let Some(text) = notification.text() else {
-                            continue;
-                        };
-                        (label, text.to_string())
-                    }
-                    EntryType::SessionOpen => (
-                        "system",
-                        format!("session {} opened\n", text_of(payload, "session")),
-                    ),
-                    EntryType::TurnEnd => {
-                        let outcome = text_of(payload, "outcome");
-                        let reason = text_of(payload, "stop_reason");
-                        let detail = if reason.is_empty() {
-                            outcome
-                        } else {
-                            format!("{outcome} ({reason})")
-                        };
-                        ("system", format!("turn {} {detail}\n", entry.turn))
-                    }
-                    EntryType::Permission => {
-                        let kind = text_of(payload, "tool_kind");
-                        let title = text_of(payload, "title");
-                        let decision = text_of(payload, "decision");
-                        (
-                            "system",
-                            format!("permission {kind} \"{title}\": {decision}\n"),
-                        )
-                    }
-                    EntryType::SessionClose => (
-                        "system",
-                        format!("session closed ({})\n", text_of(payload, "status")),
-                    ),
-                }
-            }
-        };
-        if text.is_empty() {
-            continue;
-        }
-        if last != Some(label) {
+    let mut last: Option<Actor> = None;
+    for message in messages(jsonl) {
+        if last != Some(message.actor) {
             if !output.is_empty() && !output.ends_with("\n\n") {
                 output.push_str(if output.ends_with('\n') { "\n" } else { "\n\n" });
             }
             output.push('[');
-            output.push_str(label);
+            output.push_str(message.actor.label());
             output.push_str("] ");
-            last = Some(label);
+            last = Some(message.actor);
         }
-        output.push_str(&text);
+        output.push_str(&message.text);
     }
     output
 }
@@ -364,7 +412,7 @@ mod tests {
 
     use crate::acp::{ContentBlock, SessionId, SessionUpdate, SessionUpdateNotification};
 
-    use super::{Actor, EntryType, Writer, conversation, extract, read};
+    use super::{Actor, EntryType, MessageKind, Writer, conversation, extract, messages, read};
 
     fn legacy(update: SessionUpdate) -> String {
         serde_json::to_string(&SessionUpdateNotification {
@@ -569,6 +617,92 @@ mod tests {
             rendered.contains("[system] turn 2 finished (end_turn)"),
             "{rendered}"
         );
+    }
+
+    #[test]
+    fn messages_keep_the_participants_and_merge_streamed_chunks() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("1.jsonl");
+        {
+            let mut writer = Writer::open(&path, 7, Vec::new()).unwrap();
+            writer.append(
+                1,
+                Actor::Pmp,
+                EntryType::Prompt,
+                json!({"text": "Implement it"}),
+            );
+            writer.append_update(
+                1,
+                &SessionUpdateNotification {
+                    session_id: SessionId::new("sess-1"),
+                    update: text_update("Reading. "),
+                },
+            );
+            writer.append_update(
+                1,
+                &SessionUpdateNotification {
+                    session_id: SessionId::new("sess-1"),
+                    update: SessionUpdate::AgentThoughtChunk {
+                        content: ContentBlock::text("Check the tests."),
+                        message_id: None,
+                    },
+                },
+            );
+            writer.append_update(
+                1,
+                &SessionUpdateNotification {
+                    session_id: SessionId::new("sess-1"),
+                    update: text_update("Done."),
+                },
+            );
+            writer.append(
+                2,
+                Actor::User,
+                EntryType::FollowUp,
+                json!({"text": "Add tests"}),
+            );
+            writer.append(
+                2,
+                Actor::System,
+                EntryType::TurnEnd,
+                json!({"outcome": "finished", "stop_reason": "end_turn"}),
+            );
+        }
+        let content = std::fs::read_to_string(&path).unwrap();
+        let parsed = messages(&content);
+        let summary: Vec<(Actor, MessageKind, &str)> = parsed
+            .iter()
+            .map(|message| (message.actor, message.kind, message.text.as_str()))
+            .collect();
+        assert_eq!(
+            summary,
+            vec![
+                (Actor::Pmp, MessageKind::Message, "Implement it"),
+                (Actor::Agent, MessageKind::Message, "Reading. "),
+                (Actor::Agent, MessageKind::Thought, "Check the tests."),
+                (Actor::Agent, MessageKind::Message, "Done."),
+                (Actor::User, MessageKind::Message, "Add tests"),
+                (
+                    Actor::System,
+                    MessageKind::Event,
+                    "turn 2 finished (end_turn)"
+                ),
+            ]
+        );
+    }
+
+    #[test]
+    fn messages_read_legacy_notifications_as_agent_text() {
+        let transcript = [
+            legacy(text_update("Reading. ")),
+            legacy(text_update("Done.")),
+        ]
+        .join("\n");
+        let parsed = messages(&transcript);
+        assert_eq!(parsed.len(), 1);
+        assert_eq!(parsed[0].actor, Actor::Agent);
+        assert_eq!(parsed[0].kind, MessageKind::Message);
+        assert_eq!(parsed[0].text, "Reading. Done.");
     }
 
     #[test]

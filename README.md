@@ -113,7 +113,7 @@ working directory is a clean Git repository with at least one commit (see
 missing it explains why and launches nothing. It then creates an isolated
 worktree for the run, starts the configured ACP agent inside it with the same
 implementation prompt the MCP `implement-task` prompt renders, marks the task
-**in progress** and opens the agent panel so the streamed output is readable
+**in progress** and opens the agent detail so the streamed output is readable
 while the turn runs. The compact line above the footer stays as a status summary
 and advertises the **a** shortcut to reopen the panel.
 
@@ -196,18 +196,30 @@ profiles come from
 use. `pmp agents setup` creates a profile and `pmp agents test` verifies it;
 see [Configuring ACP agents](#configuring-acp-agents).
 
-Press **a** on a task to open its agent panel. It has four tabs —**Output**,
-**Plan**, **Tools** and **History**— and opens automatically when a run starts.
-The History tab also shows the selected run's worktree, branch, base commit and
-state; **c** starts its cleanup (see [Git worktrees](#git-worktrees-for-agent-runs)).
-**Tab** (or **←/→**) cycles through them and **1–4** selects one directly.
-Output gets the full panel height, wraps long lines, follows the tail while new
-updates arrive and pauses when you scroll with **↑/↓** or **PageUp/PageDown**;
-**End** resumes following. The **History** tab lists every saved session:
-**↑/↓** selects one, **Enter** loads its complete JSONL transcript into Output
-and **l** returns to the live session. **Ctrl+x** cancels the live turn,
-**Ctrl+d** closes the live session and **Esc** closes the panel without stopping
-anything.
+Press **a** on a task to open its agent detail: a **full screen** with a
+breadcrumb of the task and four tabs —**Output**, **Plan**, **Tools** and
+**History**— that opens automatically when a run starts. **Esc** returns to the
+previous screen without stopping the agent and keeps an unsent follow-up draft
+for the next time you open it. The History tab also shows the selected run's
+worktree, branch, base commit and state; **c** starts its cleanup (see
+[Git worktrees](#git-worktrees-for-agent-runs)). **Tab** (or **←/→**) cycles
+through the tabs and **1–4** selects one directly.
+
+Output is a conversation attributed per participant, not one text blob: **PMP**
+(the implementation brief), **AGENT** (answers), **AGENT · THINKING** (the
+agent's reasoning), **YOU** (your follow-ups) and **SYSTEM** (turn, permission
+and session events) each get a label, a marker and their own style. The labels
+and spacing keep them apart without relying on color, so **NO_COLOR** and
+**PMP_ASCII** stay readable, and long PMP briefs are collapsed to their first
+lines and a count. Live updates and saved JSONL transcripts use the same
+representation. The conversation wraps long lines, follows the tail while new
+updates arrive and pauses when you scroll with **↑/↓** or
+**PageUp/PageDown**; **End** resumes following. The composer sits below the
+conversation, shows its focus, draft and queue state, and **i** focuses it:
+**Enter** sends the follow-up (queued while the agent works). The **History**
+tab lists every saved session: **↑/↓** selects one, **Enter** loads its
+complete transcript into Output and **l** returns to the live session.
+**Ctrl+x** cancels the live turn and **Ctrl+d** closes the live session.
 
 Each session is also recorded in the `agent_runs` table: profile, ACP session,
 status (`running`, `finished`, `failed`, `cancelled`), start and end times, stop

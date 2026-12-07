@@ -75,6 +75,8 @@ pub struct App {
     pending_model_choice: Option<(SessionId, Option<String>)>,
     /// Session panel open for one task, with its persisted history.
     agent_panel: Option<agents::AgentPanel>,
+    /// Unsent follow-up of each task, kept when its panel closes.
+    agent_drafts: BTreeMap<i64, agents::AgentDraft>,
     /// Validated run waiting for the loop to launch it.
     pending_agent_request: Option<AgentRequest>,
     /// Session the loop must ask to stop.
@@ -146,6 +148,7 @@ impl App {
             model_picker: None,
             pending_model_choice: None,
             agent_panel: None,
+            agent_drafts: BTreeMap::new(),
             pending_agent_request: None,
             pending_cancel: None,
             pending_follow_up: None,
@@ -311,7 +314,7 @@ impl App {
 
     /// Context of the active screen as breadcrumb segments, outermost first.
     /// Names that can no longer be loaded fall back to a generic label.
-    pub fn breadcrumb(&self) -> Vec<String> {
+    fn base_breadcrumb(&self) -> Vec<String> {
         let project = |id: i64| {
             self.repo
                 .get_project(id)
@@ -373,6 +376,16 @@ impl App {
             }
         };
         crumbs.into_iter().map(str::to_string).collect()
+    }
+
+    /// The breadcrumb of the active screen, extended with the agent detail
+    /// while the full-screen session is open.
+    pub fn breadcrumb(&self) -> Vec<String> {
+        let mut crumbs = self.base_breadcrumb();
+        if let Some(panel) = &self.agent_panel {
+            crumbs.push(format!("#{} {}", panel.task_id, panel.task_name));
+        }
+        crumbs
     }
 
     /// Returns the version compiled into the running binary, used in the

@@ -2,26 +2,27 @@
 source: src/screens/components/agent.rs
 expression: "render_panel_text(&panel, 90, 24, &UiContext::default())"
 ---
+claude · finished · started 2026-11-29 10:00:00
+Persistir historial de ejecuciones · ended 2026-11-29 10:01:00
+ 1 Output    2 Plan    3 Tools    4 History
+▸ AGENT
+  Implemented the panel.
+  All tests pass.
 
-  ┌Agent · task #208───────────────────────────────────────────────────────────────────┐
-  │claude · finished · started 2026-11-29 10:00:00                                     │
-  │Persistir historial de ejecuciones · ended 2026-11-29 10:01:00                      │
-  │ 1 Output    2 Plan    3 Tools    4 History                                         │
-  │Implemented the panel.                                                              │
-  │All tests pass.                                                                     │
-  │                                                                                    │
-  │                                                                                    │
-  │                                                                                    │
-  │                                                                                    │
-  │                                                                                    │
-  │                                                                                    │
-  │                                                                                    │
-  │                                                                                    │
-  │                                                                                    │
-  │                                                                                    │
-  │                                                                                    │
-  │                                                                                    │
-  │                                                                                    │
-  │                                                                                    │
-  │                      Tab switch  1-4 tab  Esc close  ↑↓ scroll                     │
-  └────────────────────────────────────────────────────────────────────────────────────┘
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+                         Tab switch  1-4 tab  Esc back  ↑↓ scroll
