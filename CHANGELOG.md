@@ -36,6 +36,13 @@
   case. Assistant sessions use the configured agent profile and model picker
   but receive no PMP MCP server, so they cannot create or modify records.
 
+### Build
+
+* Run the test suite on Linux, macOS and Windows (R1) and keep the format,
+  clippy and coverage gates on Linux. A pinned job verifies the declared
+  **Rust 1.88 MSRV**, and a supply-chain job audits advisories plus every
+  dependency license against the AGPL-3.0 allowlist.
+
 ### Performance
 
 * Load the dependency counters of a whole `list_tasks` or `list_ready_tasks`

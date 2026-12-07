@@ -32,3 +32,79 @@ jobs:
 
       - name: Clippy
         run: cargo clippy --all-targets --all-features -- -D warnings
+
+  # ACP launches child processes over pipes and resolves working directories,
+  # so behavior genuinely differs between Linux, macOS and Windows. Run the
+  # whole suite on all three; the Linux gates above stay the single source of
+  # formatting, lint and coverage truth.
+  test:
+    name: test (${{ matrix.os }})
+    runs-on: ${{ matrix.os }}
+    if: ${{ !startsWith(github.head_ref, 'release-please--branches--') }}
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [ubuntu-latest, macos-latest, windows-latest]
+    steps:
+      - name: Checkout
+        uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683 # v4.2.2
+
+      - name: Install Rust toolchain
+        uses: actions-rust-lang/setup-rust-toolchain@166cdcfd11aee3cb47222f9ddb555ce30ddb9659 # v1
+
+      - name: Test
+        run: cargo test --locked
+
+  # The README declares Rust 1.88 as the minimum supported version; Cargo.toml
+  # records it in rust-version. Verify the real dependency graph still builds
+  # there instead of trusting the declaration.
+  msrv:
+    name: MSRV (1.88)
+    runs-on: ubuntu-latest
+    if: ${{ !startsWith(github.head_ref, 'release-please--branches--') }}
+    steps:
+      - name: Checkout
+        uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683 # v4.2.2
+
+      - name: Install Rust 1.88
+        uses: actions-rust-lang/setup-rust-toolchain@166cdcfd11aee3cb47222f9ddb555ce30ddb9659 # v1
+        with:
+          toolchain: "1.88.0"
+
+      - name: Check
+        run: cargo check --all-targets --locked
+
+  # Vulnerabilities and licenses are checked together: a dependency that is
+  # safe today but cannot be redistributed under AGPL-3.0 blocks the release.
+  supply-chain:
+    name: Supply chain
+    runs-on: ubuntu-latest
+    if: ${{ !startsWith(github.head_ref, 'release-please--branches--') }}
+    steps:
+      - name: Checkout
+        uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683 # v4.2.2
+
+      - name: Install cargo-audit
+        uses: taiki-e/install-action@1168f6810a3cb30a3514bf5756a3b7f0422c6df8 # v2.87.28
+        with:
+          tool: cargo-audit
+
+      # Advisories that need a major upgrade outside this task are ignored
+      # explicitly, never silently:
+      # - RUSTSEC-2026-0459: bundled SQLite in libsqlite3-sys; fixing it needs
+      #   a coordinated rusqlite + refinery upgrade (rmcp leaves this task's
+      #   scope intact).
+      # - RUSTSEC-2026-0457 / RUSTSEC-2026-0462: rmcp OAuth and Streamable HTTP
+      #   *client* paths. PMP enables only the server and stdio transport, so
+      #   neither path is compiled or reachable; both are fixed in rmcp 3.x,
+      #   whose SDK migration is tracked separately.
+      # Everything else must stay clean.
+      - name: Audit dependencies
+        run: |
+          cargo audit \
+            --ignore RUSTSEC-2026-0459 \
+            --ignore RUSTSEC-2026-0457 \
+            --ignore RUSTSEC-2026-0462
+
+      - name: Check dependency licenses
+        run: python3 .github/scripts/check-licenses.py
