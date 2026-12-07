@@ -73,7 +73,7 @@ impl PmpServer {
 
     #[tool(
         name = "list_version_summaries",
-        description = "List the summaries of a version, newest first. Results are paginated: use limit (default 100, max 500) and offset, and check has_more/total to fetch the next page. A version holds at most one summary; after compaction its tasks live only in the summary snapshot. Use to review what was frozen.",
+        description = "List the summaries of a version, newest first. Each entry is a light view (id, version_id, generated_at, created_at and a short excerpt of the prose) without the JSON snapshot, so a listing stays small; call read_version_summary for the full prose and frozen snapshot. Results are paginated: use limit (default 100, max 500) and offset, and check has_more/total to fetch the next page. A version holds at most one summary; after compaction its tasks live only in the summary snapshot. Use to review what was frozen.",
         annotations(
             read_only_hint = true,
             destructive_hint = false,

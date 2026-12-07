@@ -232,7 +232,10 @@ violations, …) instead return a JSON-RPC `error` — see
   (`invalid_transition`; clear with `set_task_dependencies` `[]` first).
 - **VersionSummary** (compaction) `{ id, version_id, summary, snapshot_json,
   generated_at, created_at }`. At most one summary per version. `summary` is
-  prose; `snapshot_json` is a `CompactSnapshot` (see below). Compaction
+  prose; `snapshot_json` is a `CompactSnapshot` (see below). Listings return a
+  light **SummaryInfo** `{ id, version_id, summary_excerpt, summary_truncated,
+  generated_at, created_at }` (first 280 characters, `…` when cut) and never
+  the snapshot; use `read_version_summary` for the full record. Compaction
   freezes `done` tasks (with notes and dependencies), deletes them, keeps
   `todo` tasks; version becomes `released` when nothing remains unless
   `mark_released: false`; fails while any task is `in_progress`.
@@ -352,7 +355,7 @@ Metrics shared by projects and versions (`get_project_stats`,
 |---|---|---|---|
 | `preview_compact_version` | `version_id` | `CompactSnapshot`, no changes; **review before `compact_version`** | read-only, idempotent |
 | `compact_version` | `version_id`, `summary`, `mark_released?` (default `true`) | `VersionSummary`; freezes `done` tasks, deletes them, atomic; fails `validation` if any `in_progress`, or nothing to freeze; recompacting must preserve `previous_summary`; `mark_released` ignored while `todo` remain; summary text ≤100,000 bytes | destructive, **not idempotent** |
-| `list_version_summaries` | `version_id`, `limit?`, `offset?` | `SummaryPage { summaries, total, limit, offset, has_more }` newest first; at most one | read-only, idempotent |
+| `list_version_summaries` | `version_id`, `limit?`, `offset?` | `SummaryPage { summaries, total, limit, offset, has_more }` newest first; each item is a light `SummaryInfo` (id, dates, 280-char excerpt) with **no `snapshot_json`**; read the full record with `read_version_summary`; at most one | read-only, idempotent |
 | `read_version_summary` | `version_id`, `summary_id` | `VersionSummary`; version mismatch → `not_found` | read-only, idempotent |
 | `delete_version_summary` | `version_id`, `summary_id` | `{ summary_id }`; frozen tasks are **not** restored; version mismatch → `not_found` | destructive, idempotent |
 | `export_version_summary` | `summary_id` | `{ path }`; self-contained Markdown + Mermaid written inside PMP's exports folder; no destination parameter; does not change records | `readOnly=false, destructive=false, idempotent=false`, **no data change**; still listed as mutating for `--read-only` (hidden/rejected); no `resources/*` notification |

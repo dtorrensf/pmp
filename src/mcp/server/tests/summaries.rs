@@ -155,9 +155,12 @@ async fn list_read_and_delete_version_summaries() {
         .await
         .unwrap();
     let page: serde_json::Value = serde_json::from_str(&tool_text(listed)).unwrap();
-    let summaries: Vec<VersionSummary> = serde_json::from_value(page["summaries"].clone()).unwrap();
+    let summaries = page["summaries"].as_array().unwrap();
     assert_eq!(summaries.len(), 1);
-    let id = summaries[0].id.unwrap();
+    assert!(summaries[0].get("snapshot_json").is_none());
+    assert_eq!(summaries[0]["summary_excerpt"], "Summary");
+    assert_eq!(summaries[0]["summary_truncated"], false);
+    let id = summaries[0]["id"].as_i64().unwrap();
 
     let read = server
         .read_version_summary(Parameters(ReadVersionSummaryParams {
@@ -466,6 +469,42 @@ async fn list_version_summaries_reports_paging_metadata() {
     let page: serde_json::Value = serde_json::from_str(&tool_text(beyond)).unwrap();
     assert!(page["summaries"].as_array().unwrap().is_empty());
     assert_eq!(page["total"], 1);
+}
+
+#[tokio::test]
+async fn list_version_summaries_keeps_the_snapshot_out_of_the_payload() {
+    let (server, repo) = server();
+    let pid = repo.create_project("Alpha", "", None).unwrap().id.unwrap();
+    let vid = repo.create_version(pid, "v1.0.0", "").unwrap().id.unwrap();
+    let snapshot = format!("{{\"payload\":\"{}\"}}", "x".repeat(100_000));
+    let created = repo
+        .create_version_summary(vid, "Short prose", &snapshot)
+        .unwrap();
+    let summary_id = created.id.unwrap();
+
+    let listed = server
+        .list_version_summaries(Parameters(ListVersionSummariesParams {
+            version_id: vid,
+            limit: None,
+            offset: None,
+        }))
+        .await
+        .unwrap();
+    let text = tool_text(listed);
+    assert!(text.len() < 2_000, "listing is {} bytes", text.len());
+    assert!(!text.contains("snapshot_json"));
+    assert!(!text.contains(&"x".repeat(100)));
+
+    let read = server
+        .read_version_summary(Parameters(ReadVersionSummaryParams {
+            version_id: vid,
+            summary_id,
+        }))
+        .await
+        .unwrap();
+    let summary: VersionSummary = serde_json::from_str(&tool_text(read)).unwrap();
+    assert_eq!(summary.snapshot_json, snapshot);
+    assert_eq!(summary.summary, "Short prose");
 }
 
 #[tokio::test]

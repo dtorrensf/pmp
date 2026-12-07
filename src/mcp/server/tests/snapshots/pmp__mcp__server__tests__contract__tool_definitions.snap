@@ -3113,7 +3113,7 @@ expression: tools
   },
   {
     "name": "list_version_summaries",
-    "description": "List the summaries of a version, newest first. Results are paginated: use limit (default 100, max 500) and offset, and check has_more/total to fetch the next page. A version holds at most one summary; after compaction its tasks live only in the summary snapshot. Use to review what was frozen.",
+    "description": "List the summaries of a version, newest first. Each entry is a light view (id, version_id, generated_at, created_at and a short excerpt of the prose) without the JSON snapshot, so a listing stays small; call read_version_summary for the full prose and frozen snapshot. Results are paginated: use limit (default 100, max 500) and offset, and check has_more/total to fetch the next page. A version holds at most one summary; after compaction its tasks live only in the summary snapshot. Use to review what was frozen.",
     "inputSchema": {
       "$schema": "https://json-schema.org/draft/2020-12/schema",
       "properties": {
@@ -3147,8 +3147,8 @@ expression: tools
     },
     "outputSchema": {
       "$defs": {
-        "VersionSummary": {
-          "description": "Frozen summary of a compacted version.\n\nA version may hold at most one summary (`UNIQUE(version_id)`): once it is\ncompacted, its tasks live only inside `snapshot_json` and the human readable\nprose is kept in `summary`.",
+        "SummaryInfo": {
+          "description": "Lightweight view of a summary for listings: identity, dates and a short\nexcerpt, never the `snapshot_json`, which can approach the response limit.",
           "properties": {
             "created_at": {
               "type": "string"
@@ -3163,11 +3163,13 @@ expression: tools
                 "null"
               ]
             },
-            "snapshot_json": {
+            "summary_excerpt": {
+              "description": "First [`SUMMARY_EXCERPT_CHARS`] characters of the prose, with `…` when\nit was cut.",
               "type": "string"
             },
-            "summary": {
-              "type": "string"
+            "summary_truncated": {
+              "description": "True when the summary is longer than the excerpt.",
+              "type": "boolean"
             },
             "version_id": {
               "format": "int64",
@@ -3176,8 +3178,8 @@ expression: tools
           },
           "required": [
             "version_id",
-            "summary",
-            "snapshot_json",
+            "summary_excerpt",
+            "summary_truncated",
             "generated_at",
             "created_at"
           ],
@@ -3201,7 +3203,7 @@ expression: tools
         },
         "summaries": {
           "items": {
-            "$ref": "#/$defs/VersionSummary"
+            "$ref": "#/$defs/SummaryInfo"
           },
           "type": "array"
         },

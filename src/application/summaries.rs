@@ -24,10 +24,52 @@ pub fn list(repo: &dyn Repository, version_id: i64) -> Result<Vec<VersionSummary
     repo.list_version_summaries(version_id)
 }
 
-/// One page of a version's summaries, newest first.
-#[derive(Debug, Clone, PartialEq, Serialize, Deserialize, schemars::JsonSchema)]
+/// Characters of the prose shown by a light summary listing. The full text
+/// stays available through `read_version_summary`.
+pub const SUMMARY_EXCERPT_CHARS: usize = 280;
+
+/// Lightweight view of a summary for listings: identity, dates and a short
+/// excerpt, never the `snapshot_json`, which can approach the response limit.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, schemars::JsonSchema)]
+pub struct SummaryInfo {
+    pub id: Option<i64>,
+    pub version_id: i64,
+    /// First [`SUMMARY_EXCERPT_CHARS`] characters of the prose, with `…` when
+    /// it was cut.
+    pub summary_excerpt: String,
+    /// True when the summary is longer than the excerpt.
+    pub summary_truncated: bool,
+    pub generated_at: String,
+    pub created_at: String,
+}
+
+impl SummaryInfo {
+    fn from_summary(summary: VersionSummary) -> Self {
+        let (summary_excerpt, summary_truncated) = excerpt(&summary.summary);
+        Self {
+            id: summary.id,
+            version_id: summary.version_id,
+            summary_excerpt,
+            summary_truncated,
+            generated_at: summary.generated_at,
+            created_at: summary.created_at,
+        }
+    }
+}
+
+/// Cuts `text` to [`SUMMARY_EXCERPT_CHARS`] characters, marking a truncation
+/// with an ellipsis. Multibyte characters are never split.
+fn excerpt(text: &str) -> (String, bool) {
+    match text.char_indices().nth(SUMMARY_EXCERPT_CHARS) {
+        Some((cut, _)) => (format!("{}…", &text[..cut]), true),
+        None => (text.to_string(), false),
+    }
+}
+
+/// One page of light summary entries, newest first.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, schemars::JsonSchema)]
 pub struct SummaryPage {
-    pub summaries: Vec<VersionSummary>,
+    pub summaries: Vec<SummaryInfo>,
     #[serde(flatten)]
     pub meta: PageMeta,
 }
@@ -40,7 +82,13 @@ pub fn page(
 ) -> Result<SummaryPage, AppError> {
     let summaries = list(repo, version_id)?;
     let (summaries, meta) = window(summaries, clamp_limit(limit), offset);
-    Ok(SummaryPage { summaries, meta })
+    Ok(SummaryPage {
+        summaries: summaries
+            .into_iter()
+            .map(SummaryInfo::from_summary)
+            .collect(),
+        meta,
+    })
 }
 
 pub fn get(repo: &dyn Repository, summary_id: i64) -> Result<VersionSummary, AppError> {
@@ -113,12 +161,14 @@ pub fn export_markdown(repo: &dyn Repository, summary_id: i64) -> Result<PathBuf
 
 #[cfg(test)]
 mod tests {
-    use crate::db::repository::{ProjectRepository, TaskRepository, VersionRepository};
+    use crate::db::repository::{
+        ProjectRepository, SummaryRepository, TaskRepository, VersionRepository,
+    };
     use crate::db::stub::StubRepository;
     use crate::domain::task::{Priority, Status};
     use crate::domain::version::VersionStatus;
 
-    use super::{compact, delete, list, preview, read};
+    use super::{SUMMARY_EXCERPT_CHARS, compact, delete, excerpt, list, page, preview, read};
 
     struct Fixture {
         repo: StubRepository,
@@ -213,5 +263,47 @@ mod tests {
     fn compact_requires_an_existing_version() {
         let f = fixture(&[]);
         assert!(compact(&f.repo, 999, "x", true).is_err());
+    }
+
+    #[test]
+    fn page_returns_light_entries_without_the_snapshot() {
+        let f = fixture(&[Status::Done]);
+        let snapshot = format!("{{\"payload\":\"{}\"}}", "x".repeat(100_000));
+        f.repo
+            .create_version_summary(f.version_id, "A short release summary", &snapshot)
+            .unwrap();
+
+        let page = page(&f.repo, f.version_id, None, 0).unwrap();
+        assert_eq!(page.meta.total, 1);
+        let info = &page.summaries[0];
+        assert_eq!(info.version_id, f.version_id);
+        assert_eq!(info.summary_excerpt, "A short release summary");
+        assert!(!info.summary_truncated);
+        assert!(info.id.is_some());
+        assert!(!info.generated_at.is_empty());
+        assert!(!info.created_at.is_empty());
+
+        let json = serde_json::to_string(&page).unwrap();
+        assert!(!json.contains("snapshot_json"));
+        assert!(!json.contains("\"payload\""));
+        assert!(json.len() < 1_000, "light page is {} bytes", json.len());
+    }
+
+    #[test]
+    fn excerpt_cuts_long_prose_on_a_character_boundary() {
+        let long = "é".repeat(SUMMARY_EXCERPT_CHARS + 40);
+        let (text, truncated) = excerpt(&long);
+        assert!(truncated);
+        assert!(text.ends_with('…'));
+        assert_eq!(text.chars().count(), SUMMARY_EXCERPT_CHARS + 1);
+        assert_eq!(
+            text.trim_end_matches('…'),
+            "é".repeat(SUMMARY_EXCERPT_CHARS)
+        );
+
+        let exact = "a".repeat(SUMMARY_EXCERPT_CHARS);
+        let (text, truncated) = excerpt(&exact);
+        assert!(!truncated);
+        assert_eq!(text, exact);
     }
 }

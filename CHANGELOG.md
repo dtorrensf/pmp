@@ -41,6 +41,10 @@
 * Load the dependency counters of a whole `list_tasks` or `list_ready_tasks`
   page with one aggregated query (M9) instead of two queries per task, keeping
   the same output and cutting the work done under the database lock.
+* Make `list_version_summaries` a light listing (M10): each entry has id,
+  version, dates and a 280-character excerpt instead of the full
+  `snapshot_json`, so pages no longer approach the response limit; the full
+  record stays available through `read_version_summary`.
 
 ### Features
 
