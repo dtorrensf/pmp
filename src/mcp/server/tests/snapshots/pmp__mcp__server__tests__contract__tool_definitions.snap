@@ -4134,7 +4134,7 @@ expression: tools
   },
   {
     "name": "update_task_status",
-    "description": "Change the status of a task to todo, in_progress or done. Call with in_progress when you start working on a task and with done when it is finished. Marking a task done fails with a validation error while it has incomplete dependencies; finish those first. Unknown task ids return task not found.",
+    "description": "Change the status of a task to todo, in_progress or done. Call with in_progress when you start working on a task and with done when it is finished. Marking a task done fails with a validation error while it has incomplete dependencies; finish those first. An MCP server injected into a PMP ACP run rejects done for the task it is implementing with completion_requires_user, so the user validates the work; an external server gets task_has_active_run instead while PMP manages that task. Unknown task ids return task not found.",
     "inputSchema": {
       "$defs": {
         "Status": {

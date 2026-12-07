@@ -553,7 +553,15 @@ fn task_run_streams_json_and_persists_the_run() {
     assert_eq!(server["command"], env!("CARGO_BIN_EXE_pmp"));
     assert_eq!(
         server["args"],
-        json!(["mcp", "--project", sandbox.project_id.to_string()])
+        json!([
+            "mcp",
+            "--project",
+            sandbox.project_id.to_string(),
+            "--run-id",
+            finish["run_id"].as_i64().unwrap().to_string(),
+            "--task-id",
+            sandbox.task_id.to_string()
+        ])
     );
     assert_eq!(server["env"][0]["name"], "XDG_DATA_HOME");
     assert_eq!(

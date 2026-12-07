@@ -30,8 +30,8 @@ use rmcp::model::{CallToolResult, ErrorCode, ReadResourceResult, ResourceContent
 
 use crate::application::tasks::TaskSummary;
 use crate::db::repository::{
-    DependencyRepository, NoteRepository, ProjectRepository, SnapshotRepository, SummaryRepository,
-    TaskRepository, VersionRepository,
+    DependencyRepository, NoteRepository, ProjectRepository, RunRepository, SnapshotRepository,
+    SummaryRepository, TaskRepository, VersionRepository,
 };
 use crate::db::stub::StubRepository;
 use crate::domain::error::AppError;

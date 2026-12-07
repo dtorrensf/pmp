@@ -15,11 +15,15 @@ Usage:
 
 Options:
   --project <id>   Restrict tools and resources to this project id
+  --run-id <id>    ACP run that owns this server (with --task-id)
+  --task-id <id>   Task the run is implementing (with --run-id)
   --read-only      Hide mutating tools and reject their calls
   -h, --help       Print help information
 
 Without --project the server sees every project. Without --read-only it
 allows every tool. A project-scoped server cannot create new projects.
+--run-id/--task-id mark the server as injected into an ACP run: that
+agent cannot mark its own task done.
 ";
 
 /// Server access options resolved from the command line.
@@ -27,6 +31,10 @@ allows every tool. A project-scoped server cannot create new projects.
 pub struct McpOptions {
     /// When set, tools and resources only see this project.
     pub project_id: Option<i64>,
+    /// ACP run this server was injected into, when known.
+    pub run_id: Option<i64>,
+    /// Task that run is implementing, when known.
+    pub task_id: Option<i64>,
     /// When set, mutating tools are hidden and rejected.
     pub read_only: bool,
 }
@@ -45,6 +53,8 @@ pub enum Command {
 pub fn parse_args(args: &[String]) -> Result<Command, String> {
     let mut options = McpOptions::default();
     let mut project_seen = false;
+    let mut run_seen = false;
+    let mut task_seen = false;
     let mut read_only_seen = false;
     let mut index = 0;
 
@@ -69,6 +79,44 @@ pub fn parse_args(args: &[String]) -> Result<Command, String> {
                     .ok_or_else(|| "--project needs a project id".to_string())?;
                 options.project_id = Some(parse_project_id(value)?);
             }
+            "--run-id" | "--task-id" => {
+                let run = arg == "--run-id";
+                if (run && run_seen) || (!run && task_seen) {
+                    return Err(format!("{arg} was given more than once"));
+                }
+                if run {
+                    run_seen = true;
+                } else {
+                    task_seen = true;
+                }
+                index += 1;
+                let value = args
+                    .get(index)
+                    .ok_or_else(|| format!("{arg} needs an id"))?;
+                let id = parse_positive_id(value, arg)?;
+                if run {
+                    options.run_id = Some(id);
+                } else {
+                    options.task_id = Some(id);
+                }
+            }
+            other if other.starts_with("--run-id=") => {
+                if run_seen {
+                    return Err("--run-id was given more than once".to_string());
+                }
+                run_seen = true;
+                options.run_id = Some(parse_positive_id(&other["--run-id=".len()..], "--run-id")?);
+            }
+            other if other.starts_with("--task-id=") => {
+                if task_seen {
+                    return Err("--task-id was given more than once".to_string());
+                }
+                task_seen = true;
+                options.task_id = Some(parse_positive_id(
+                    &other["--task-id=".len()..],
+                    "--task-id",
+                )?);
+            }
             other if other.starts_with("--project=") => {
                 if project_seen {
                     return Err("--project was given more than once".to_string());
@@ -85,15 +133,22 @@ pub fn parse_args(args: &[String]) -> Result<Command, String> {
         index += 1;
     }
 
+    if options.run_id.is_some() != options.task_id.is_some() {
+        return Err("--run-id and --task-id must be given together".to_string());
+    }
     Ok(Command::Serve(options))
 }
 
 fn parse_project_id(value: &str) -> Result<i64, String> {
+    parse_positive_id(value, "--project")
+}
+
+fn parse_positive_id(value: &str, option: &str) -> Result<i64, String> {
     value
         .parse::<i64>()
         .ok()
         .filter(|id| *id > 0)
-        .ok_or_else(|| "--project needs a positive integer project id".to_string())
+        .ok_or_else(|| format!("{option} needs a positive integer id"))
 }
 
 #[cfg(test)]
@@ -115,7 +170,7 @@ mod tests {
         let joined = parse_args(&args(&["--project=3"])).unwrap();
         let expected = Command::Serve(McpOptions {
             project_id: Some(3),
-            read_only: false,
+            ..McpOptions::default()
         });
         assert_eq!(spaced, expected);
         assert_eq!(joined, expected);
@@ -128,6 +183,7 @@ mod tests {
             Command::Serve(McpOptions {
                 project_id: Some(7),
                 read_only: true,
+                ..McpOptions::default()
             })
         );
     }
@@ -150,6 +206,24 @@ mod tests {
         assert!(parse_args(&args(&["--project=abc"])).is_err());
         assert!(parse_args(&args(&["--project", "1", "--project=2"])).is_err());
         assert!(parse_args(&args(&["--read-only", "--read-only"])).is_err());
+        assert!(parse_args(&args(&["--run-id"])).is_err());
+        assert!(parse_args(&args(&["--run-id", "0", "--task-id", "1"])).is_err());
+        assert!(parse_args(&args(&["--run-id", "1"])).is_err());
+        assert!(parse_args(&args(&["--task-id", "1"])).is_err());
+        assert!(parse_args(&args(&["--run-id", "1", "--task-id", "2", "--run-id", "3"])).is_err());
+    }
+
+    #[test]
+    fn parses_the_injected_run_context() {
+        assert_eq!(
+            parse_args(&args(&["--project", "3", "--run-id", "7", "--task-id=9"])).unwrap(),
+            Command::Serve(McpOptions {
+                project_id: Some(3),
+                run_id: Some(7),
+                task_id: Some(9),
+                read_only: false,
+            })
+        );
     }
 
     #[test]
@@ -168,6 +242,8 @@ mod tests {
     fn help_documents_every_option() {
         assert!(HELP.contains("--project <id>"));
         assert!(HELP.contains("--read-only"));
+        assert!(HELP.contains("--run-id"));
+        assert!(HELP.contains("--task-id"));
         assert!(HELP.contains("pmp mcp"));
     }
 }

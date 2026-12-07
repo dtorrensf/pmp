@@ -140,11 +140,20 @@ pub struct AgentRun {
     pub closing: bool,
 }
 
-/// The question shown when another task is launched while a session waits for
-/// a reply. The prepared run is kept until the user answers.
+/// What the user is confirming when a running session blocks an action.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum ConfirmationAction {
+    /// Close the waiting session and launch the prepared run.
+    StartTask(PreparedRun),
+    /// Cancel the running turn, close its session and then mark the task done.
+    CompleteTask { task_id: i64 },
+}
+
+/// Question shown when a session must be closed before an explicit user
+/// action. Nothing changes until the user answers `y`.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct AgentConfirmation {
-    pub prepared: PreparedRun,
+    pub action: ConfirmationAction,
     pub text: String,
 }
 
@@ -471,7 +480,10 @@ impl App {
                 "Agent {} is waiting for a reply on #{} {}. Close its session and start #{} {}? y continue · n cancel",
                 run.agent, run.task_id, run.task_name, prepared.task_id, prepared.task_name
             );
-            self.agent_confirmation = Some(AgentConfirmation { prepared, text });
+            self.agent_confirmation = Some(AgentConfirmation {
+                action: ConfirmationAction::StartTask(prepared),
+                text,
+            });
             return;
         }
         let prepared = match runs::prepare(self.repo.as_ref(), task_id) {
@@ -514,9 +526,81 @@ impl App {
         let Some(confirmation) = self.agent_confirmation.take() else {
             return;
         };
-        if let KeyCode::Char('y' | 'Y') = code {
-            self.pending_run_after_close = Some(confirmation.prepared);
-            self.request_session_close();
+        if !matches!(code, KeyCode::Char('y' | 'Y')) {
+            return;
+        }
+        match confirmation.action {
+            ConfirmationAction::StartTask(prepared) => {
+                self.pending_run_after_close = Some(prepared);
+                self.request_session_close();
+            }
+            ConfirmationAction::CompleteTask { task_id } => {
+                self.pending_done_after_close = Some(task_id);
+                if self
+                    .active_run
+                    .as_ref()
+                    .is_some_and(|run| run.session.is_none())
+                {
+                    // The launch has not produced a session yet: there is
+                    // nothing to cancel, so settle the user's action now.
+                    self.active_run = None;
+                    self.pending_agent_request = None;
+                    self.apply_pending_done();
+                } else {
+                    self.request_session_close();
+                }
+            }
+        }
+    }
+
+    /// Marks the task done only after its ACP session is gone. Called by the
+    /// explicit TUI action; MCP writes never take this path.
+    fn apply_pending_done(&mut self) {
+        let Some(task_id) = self.pending_done_after_close.take() else {
+            return;
+        };
+        let screen = self.screen.clone();
+        let result = super::task_actions::update_status(
+            self.repo.as_ref(),
+            task_id,
+            crate::domain::task::Status::Done,
+            screen,
+        );
+        if let Some(action) = self.settle(result) {
+            self.dispatch(action);
+        }
+    }
+
+    /// Explicit TUI action: mark `task_id` done. A live session must be
+    /// resolved first: idle sessions close silently, a working turn asks for
+    /// confirmation. Returns `true` when the status update was deferred, so
+    /// the caller must not write it now.
+    pub(crate) fn defer_done_for_agent(&mut self, task_id: i64) -> bool {
+        let Some(run) = self
+            .active_run
+            .as_ref()
+            .filter(|run| run.task_id == task_id)
+        else {
+            return false;
+        };
+        match run.state {
+            AgentRunState::WaitingReply => {
+                self.pending_done_after_close = Some(task_id);
+                self.request_session_close();
+                true
+            }
+            state if state.is_busy() => {
+                self.agent_confirmation = Some(AgentConfirmation {
+                    action: ConfirmationAction::CompleteTask { task_id },
+                    text: format!(
+                        "Agent {} is still working on #{} {}. Marking it done cancels the turn, \
+                         closes the session and discards queued follow-ups. Continue? y mark done · n cancel",
+                        run.agent, run.task_id, run.task_name
+                    ),
+                });
+                true
+            }
+            _ => false,
         }
     }
 
@@ -859,6 +943,7 @@ impl App {
             self.agent_drafts.remove(&task_id);
             self.refresh_agent_panel(task_id);
         }
+        self.apply_pending_done();
         self.launch_pending_after_close();
     }
 
@@ -902,6 +987,17 @@ impl App {
             panel.input_cursor = 0;
             panel.input_focused = false;
         }
+        if let Some(error) = &closed.finish_error {
+            // The process is gone but the run row is still open: do not claim
+            // the close succeeded, and do not apply a deferred `done`.
+            self.pending_done_after_close = None;
+            self.push_error(format!(
+                "The agent process closed but its run could not be finished: {error}. \
+                 The task status was not changed."
+            ));
+            return;
+        }
+        self.apply_pending_done();
         self.launch_pending_after_close();
         self.push_success(closed.summary.clone());
     }
@@ -1584,6 +1680,7 @@ impl App {
                 panel.input_cursor = 0;
                 panel.input_focused = false;
             }
+            self.apply_pending_done();
             self.launch_pending_after_close();
             match &finished.outcome {
                 crate::tui::events::AgentRunOutcome::Failed(message) => {

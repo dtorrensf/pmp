@@ -24,6 +24,10 @@ pub(super) const NOTE_NOT_FOUND: &str = "note not found";
 pub(super) const SUMMARY_NOT_FOUND: &str = "summary not found";
 pub(super) const VERSION_OR_SUMMARY_NOT_FOUND: &str = "version or summary not found";
 pub(super) const RESOURCE_NOT_FOUND_MESSAGE: &str = "resource not found";
+/// Stable code: an injected ACP agent cannot validate its own work.
+pub(super) const COMPLETION_REQUIRES_USER: &str = "completion_requires_user";
+/// Stable code: an external writer met a PMP-managed ACP run.
+pub(super) const TASK_HAS_ACTIVE_RUN: &str = "task_has_active_run";
 
 /// Resource URIs. Each template is listed to clients and parsed by
 /// `read_resource`; the test `every_listed_template_is_readable` keeps them in sync.
@@ -171,6 +175,18 @@ pub(super) fn paginate_page<T>(
     let page = items.drain(start..end).collect();
     let next_cursor = (end < total).then(|| end.to_string());
     Ok((page, next_cursor))
+}
+
+/// Tool failure with a stable code that is not a domain [`AppError`].
+pub(super) fn tool_error(code: &str, message: &str) -> Result<CallToolResult, ErrorData> {
+    Ok(CallToolResult::error(vec![
+        ContentBlock::text(message.to_string()),
+        json_content(&serde_json::json!({
+            "code": code,
+            "message": message,
+            "retryable": false,
+        }))?,
+    ]))
 }
 
 pub(super) fn tool_success<T: Serialize>(value: &T) -> Result<CallToolResult, ErrorData> {

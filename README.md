@@ -191,9 +191,14 @@ distinguish *starting*, *running*, *waiting permission*, *waiting reply*,
 *cancelling* and the closed session, and closing an idle session keeps its
 worktree and branch for review.
 
-PMP does not change the task status again: the agent may have marked the task
-done through MCP after its own verification, and the final review stays with
-you. The closing note is written **once, when the session closes**, and keeps
+The injected MCP server refuses `done` for the task the agent is implementing
+(`completion_requires_user`): the final validation is yours, so the agent
+leaves it `in_progress` after its own checks. Marking it done from the TUI
+closes the task's session first (quietly if it waits for a reply, after a
+confirmation that explains the cancellation if a turn is still running). An
+external MCP writer keeps the normal `done` rules, but gets
+`task_has_active_run` while PMP manages that task, without closing anything.
+The closing note is written **once, when the session closes**, and keeps
 only the agent's text, never your prompts. It is compacted to **1–2 KiB** under
 predictable headings (`Result`, `Changes`, `Verification`, `Next`) from the
 `pmp-summary` block the prompt asks the agent to end with, and it names the run
@@ -681,6 +686,8 @@ the code instead of matching message text:
 | `invalid_transition` | no | The state change is not allowed (for example, moving a task that has edges). |
 | `confirmation_required` | no | A destructive change would remove active work or dependents; `blockers` lists them. Retry with `confirm: true`. |
 | `no_ready_task` | no | `claim_next_task`: no todo task with every dependency done matches; nothing changed. |
+| `completion_requires_user` | no | An injected ACP agent tried to mark its own task done; it stays in progress and the user validates. |
+| `task_has_active_run` | no | An external writer tried to mark done a task with a running PMP ACP session; nothing changed. |
 | `db_busy` | yes | The store is locked; retrying later may succeed. |
 | `agent_unavailable` | yes | The configured agent could not be started. |
 | `agent_failed` | no | The agent started but the session failed. |

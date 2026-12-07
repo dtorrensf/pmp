@@ -375,7 +375,12 @@ summary, transcript_path`), cascade-deleted with its task. A row covers one
 once (**Ctrl+d** anywhere, the **120 s idle timeout**, a failed connection or
 leaving the TUI) with a single **closing note** on the task in the same
 transaction;
-**closing a run never changes task status**; retrying `finish` is safe, so the
+**closing a run never changes task status**; the agent's injected MCP server
+rejects `done` for its own task (`completion_requires_user`), so an external
+`update_task_status(done)` gets `task_has_active_run` while PMP still runs it,
+and the user marking the task done from the TUI closes the session first
+(orderly close when idle; a confirmation that cancels the turn when it is still
+running); retrying `finish` is safe, so the
 note is never duplicated. The note is deterministic and brief (at most 2 KiB):
 it prefers the `pmp-summary` block the implementation prompt asks the agent to
 end with, renders it as `Result`, `Changes` (up to five bullets), `Verification`

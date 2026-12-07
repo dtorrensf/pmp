@@ -76,6 +76,8 @@ impl PmpServer {
     /// calling a builder twice cannot leave stale disabled tools behind.
     pub fn with_options(mut self, options: McpOptions) -> Self {
         self.project_id = options.project_id;
+        self.run_id = options.run_id;
+        self.task_id = options.task_id;
         self.read_only = options.read_only;
         self.rebuild_tool_router();
         self
@@ -101,6 +103,11 @@ impl PmpServer {
 
     pub fn is_read_only(&self) -> bool {
         self.read_only
+    }
+
+    /// The ACP run this server was injected into, when it is a run server.
+    pub fn run_context(&self) -> Option<(i64, i64)> {
+        self.run_id.zip(self.task_id)
     }
 
     fn rebuild_tool_router(&mut self) {

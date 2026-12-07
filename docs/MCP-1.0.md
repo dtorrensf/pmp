@@ -129,6 +129,12 @@ Both are startup flags; nothing at runtime widens them.
 - Calling a hidden mutating tool anyway returns a tool-level error result
   (`isError: true`) with `code = "read_only"`:
   `{"code":"read_only","tool":"<name>"}` and a human message naming the tool.
+- PMP injects `pmp mcp --project <id> --run-id <run> --task-id <task>` into
+  every ACP run. The injected server rejects `done` for that task
+  (`completion_requires_user`) but never restricts other tools or other tasks.
+- An external `pmp mcp` server keeps the normal `done` rules. If the task has
+  a `running` PMP ACP run it returns `task_has_active_run` instead, without
+  changing status or closing the process.
 - Read tools, resources, prompts and subscriptions are unaffected. No
   `notifications/resources/*` are emitted for rejected calls.
 - Combines with `--project`. The server `instructions` note read-only mode.
@@ -320,7 +326,7 @@ Metrics shared by projects and versions (`get_project_stats`,
 | `create_task` | `project_id`, `version_id`, `name`, `context`, `requirements`, `benefits`, `priority?` (`Low/Medium/High`, default `Medium`) | `Task`, `todo`; project + version checked; `version_id` must belong to `project_id` | additive; **use only when the user asks** |
 | `create_tasks_batch` | `project_id`, `version_id`, `tasks[]` (each: `key`, `name`, `context`, `requirements`, `benefits`, `priority?`, `depends_on?`: strings = keys of tasks in this call, numbers = ids of existing tasks of the version), at most 500 | `{ tasks:[{ key, task }] }`, all `todo`; **atomic**: one transaction, validated as a whole (names, sections, keys, same-version dependencies, no cycles); any failure stores nothing and returns the code plus `index` of the offending task | additive; **not idempotent**; use to plan a whole version in one call |
 | `update_task` | `task_id`, `name?`, `context?`, `requirements?`, `benefits?` | `Task`; omitted kept; section-merge; status/priority/dependencies **not** changed here | destructive, idempotent |
-| `update_task_status` | `task_id`, `status` | `Task`; `todo→in_progress→done`, any transition allowed **except** `done` with incomplete dependencies → `dependency_blocked` + `blockers`; unknown id → `not_found`; **mark `in_progress` when you start, `done` only after verification** | destructive, idempotent |
+| `update_task_status` | `task_id`, `status` | `Task`; `todo→in_progress→done`, any transition allowed **except** `done` with incomplete dependencies → `dependency_blocked` + `blockers`; unknown id → `not_found`; an injected ACP run cannot mark its own task done → `completion_requires_user`; an external server gets `task_has_active_run` while PMP runs that task; **mark `in_progress` when you start, `done` only after verification** | destructive, idempotent |
 | `update_task_priority` | `task_id`, `priority` | `Task` | destructive, idempotent |
 | `move_task` | `task_id`, `version_id` (target, same project) | `Task`; only version changes; no-op if already there; fails if any dependency/dependent exists → `invalid_transition`, clear first with `set_task_dependencies []`; cross-project target → `not_found`/`validation` | destructive, idempotent |
 | `delete_task` | `task_id`, `confirm?` | `{ kind:"task", id, removed:{ versions:0, tasks:{…1}, summaries:0 } }`; notes and dependency links cascade | destructive, idempotent; **irreversible**; `confirmation_required` while `in_progress` or other tasks depend on it, unless `confirm`; `blockers` lists dependent ids; **prefer `done` to retire work** |
@@ -474,6 +480,8 @@ PMP code is in `data`. (`data.code` values `not_found`, `db_busy`, `internal`,
 | `confirmation_required` | no | **yes** | tool | Destructive change would remove active work/dependents; `blockers` lists affected ids; **retry with `confirm: true`** (`delete_project`/`delete_version`/`delete_task`). |
 | `invalid_transition` | no | no | tool | State change not allowed (e.g. `move_task` with dependency edges; re-clear them first). |
 | `no_ready_task` | no | no | tool | `claim_next_task`: no `todo` task with all dependencies `done` matches; nothing changed. |
+| `completion_requires_user` | no | no | tool | The MCP server injected into a PMP ACP run tried to mark its own task `done`; the task stays `in_progress`, the session stays open, and the user validates the work. Other tools and statuses keep working. |
+| `task_has_active_run` | no | no | tool | An external MCP writer tried to mark `done` a task with a PMP-managed ACP run still `running`; nothing changed and the run was not closed. Finish or close it from the TUI first. |
 | `db_busy` | **yes** | no | protocol | Store is locked past the retry budget; **retry later**. See [locking](CONFIGURATION.md#shared-database-and-locking). |
 | `agent_unavailable` | **yes** | no | tool + CLI | Configured agent binary couldn't be started (`pmp task run`, TUI; ACP). Retry later/install agent. (Not produced by pure MCP tools.) |
 | `agent_failed` | no | no | tool + CLI | Agent started but session/turn failed. |

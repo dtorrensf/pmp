@@ -80,7 +80,10 @@ MCP 1.0 contract (pmp mcp):
   prompts
   implement-task, plan-version, review-version, release-notes; stable error
   codes; --project scoping; --read-only; change notifications.
-  Full catalog: docs/MCP-1.0.md. `pmp mcp --help` lists flags.
+  An ACP run gets --run-id/--task-id and cannot mark its own task done
+  (completion_requires_user); external writers get task_has_active_run while
+  PMP runs that task. Full catalog: docs/MCP-1.0.md. `pmp mcp --help` lists
+  flags.
 
 Configuration:
   ~/.config/pmp/config.toml   Theme, timeouts, logging, database, MCP and

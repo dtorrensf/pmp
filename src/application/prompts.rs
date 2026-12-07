@@ -67,6 +67,7 @@ pub fn implement_task(detail: &TaskDetail, dependencies: &DependencyView) -> Str
          - `get_task`, `list_tasks`, `list_versions` and `get_task_dependencies` for context.\n\
          - `add_task_note` only for milestones, decisions and verification evidence; never repeat progress chatter or the closing summary.\n\
          - `update_task_status` for status changes; `list_agent_runs` for previous attempts.\n\
+         Do not mark this task done: the injected server rejects it with `completion_requires_user`; leave it in_progress so the user can review and validate the work.\n\
          Never edit `pmp.db` or call the SQLite file directly. The TUI watches the same store and refreshes as you write.\n\
          PMP records the closing summary when this turn ends, so do not duplicate that summary as a note.\n\n",
         task.project_id

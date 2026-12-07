@@ -296,6 +296,8 @@ impl AgentSessions {
         let mcp_server = pmp_mcp_server(
             &mcp_executable,
             prepared.project_id,
+            run_id,
+            prepared.task_id,
             self.mcp_data_dir.as_deref(),
         );
         let response = match open_session(&client, &workspace.path, vec![mcp_server]).await {
@@ -742,7 +744,7 @@ impl AgentSessions {
                 }),
             );
         }
-        if let Err(error) = runs::finish(
+        let finish_error = match runs::finish(
             ctx.repo.as_ref(),
             ctx.run_id,
             status,
@@ -750,14 +752,19 @@ impl AgentSessions {
             &summary,
             &note,
         ) {
-            tracing::warn!(%error, run = ctx.run_id, "cannot finish the agent run");
-        }
+            Ok(_) => None,
+            Err(error) => {
+                tracing::warn!(%error, run = ctx.run_id, "cannot finish the agent run");
+                Some(error.user_message())
+            }
+        };
         Some(AgentSessionClosed {
             session: ctx.session.clone(),
             task_id: ctx.task_id,
             status,
             summary,
             turns,
+            finish_error,
         })
     }
 

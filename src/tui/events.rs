@@ -213,6 +213,8 @@ pub struct AgentSessionClosed {
     pub summary: String,
     /// Turns the session ran before closing.
     pub turns: u32,
+    /// Why the run row could not be finished, when that failed.
+    pub finish_error: Option<String>,
 }
 
 /// Where the loop gets its events from. Tests implement it with a script so

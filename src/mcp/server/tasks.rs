@@ -11,6 +11,7 @@ use crate::application;
 use crate::application::records::{Deleted, TaskDetail};
 use crate::application::tasks::TaskPage;
 use crate::db::repository::TaskFilter;
+use crate::domain::agent_run::AgentRunStatus;
 use crate::domain::task::{Priority, Status, Task};
 use crate::domain::task_batch::TaskBatchItem;
 use crate::domain::task_description::compose_description;
@@ -307,7 +308,7 @@ impl PmpServer {
 
     #[tool(
         name = "update_task_status",
-        description = "Change the status of a task to todo, in_progress or done. Call with in_progress when you start working on a task and with done when it is finished. Marking a task done fails with a validation error while it has incomplete dependencies; finish those first. Unknown task ids return task not found.",
+        description = "Change the status of a task to todo, in_progress or done. Call with in_progress when you start working on a task and with done when it is finished. Marking a task done fails with a validation error while it has incomplete dependencies; finish those first. An MCP server injected into a PMP ACP run rejects done for the task it is implementing with completion_requires_user, so the user validates the work; an external server gets task_has_active_run instead while PMP manages that task. Unknown task ids return task not found.",
         annotations(
             read_only_hint = false,
             destructive_hint = true,
@@ -322,6 +323,30 @@ impl PmpServer {
     ) -> Result<CallToolResult, ErrorData> {
         let task_id = params.task_id;
         let new_status = params.status;
+        if new_status == Status::Done {
+            if self
+                .run_context()
+                .is_some_and(|(_, context_task)| context_task == task_id)
+            {
+                return completion_requires_user(task_id);
+            }
+            // An external writer must not race a PMP-managed ACP session on
+            // the same task. A run-injected server only owns its own task, so
+            // it never reaches this branch for another task.
+            if self.run_context().is_none() {
+                let runs = execute_repository(self.repo.clone(), self.timeout, move |repo| {
+                    repo.list_agent_runs(task_id)
+                })
+                .await?
+                .map_err(app_error_to_mcp)?;
+                if let Some(run) = runs
+                    .iter()
+                    .find(|run| run.status == AgentRunStatus::Running)
+                {
+                    return task_has_active_run(task_id, run);
+                }
+            }
+        }
         run_tool(
             self.repo.clone(),
             self.timeout,
@@ -379,4 +404,28 @@ impl PmpServer {
         .await?;
         tool_result(result, TASK_NOT_FOUND)
     }
+}
+
+fn completion_requires_user(task_id: i64) -> Result<CallToolResult, ErrorData> {
+    tool_error(
+        COMPLETION_REQUIRES_USER,
+        &format!(
+            "task #{task_id} is being implemented by an ACP agent; the agent cannot mark its \
+             own task done. Leave it in_progress and let the user validate the work."
+        ),
+    )
+}
+
+fn task_has_active_run(
+    task_id: i64,
+    run: &crate::domain::agent_run::AgentRun,
+) -> Result<CallToolResult, ErrorData> {
+    let run_id = run.id.unwrap_or_default();
+    tool_error(
+        TASK_HAS_ACTIVE_RUN,
+        &format!(
+            "task #{task_id} has an active ACP run managed by PMP (run #{run_id}); finish or \
+             close that run from the TUI before marking the task done. Nothing changed."
+        ),
+    )
 }

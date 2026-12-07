@@ -28,6 +28,14 @@
   and the MCP tool `export_release_notes` generate a clean Markdown document
   with an executive summary, version metrics (M6), completed changes, remaining
   work and a Changelog entry from a version and its compacted summary chain.
+- Human validation vs agent self-evaluation: the MCP server injected into an
+  ACP run now receives `--run-id`/`--task-id` and rejects `done` for that task
+  with `completion_requires_user`, keeping it `in_progress` and the session
+  open. External MCP writers keep the normal `done` rules, but a task with a
+  `running` PMP run returns `task_has_active_run` without changing state.
+  Marking a task done from the TUI closes its session first: orderly close
+  when waiting, or a confirmation that explains the cancellation when a turn
+  is still running; rejecting it changes nothing.
 - Idle ACP sessions close themselves after 120 s waiting for a reply
   (`[agent] idle_timeout_secs`, `0` disables; `PMP_AGENT_IDLE_TIMEOUT_SECS`).
   The strip and the detail show the countdown, any draft or focused composer

@@ -75,6 +75,8 @@ pub struct App {
     agent_confirmation: Option<AgentConfirmation>,
     /// Validated run to launch once the waiting session is closed.
     pending_run_after_close: Option<PreparedRun>,
+    /// Task the user marked done, applied once its session closes.
+    pending_done_after_close: Option<i64>,
     /// Profile picker open while choosing the agent for a validated run.
     agent_picker: Option<AgentPicker>,
     /// Model picker open before the first prompt of a session (C21).
@@ -155,6 +157,7 @@ impl App {
             agent_idle_timeout: crate::config::DEFAULT_AGENT_IDLE_TIMEOUT,
             agent_confirmation: None,
             pending_run_after_close: None,
+            pending_done_after_close: None,
             agent_picker: None,
             model_picker: None,
             pending_model_choice: None,
@@ -563,6 +566,13 @@ impl App {
             } => {
                 // Only dashboards list tasks, so only they can change a status.
                 if !self.on_dashboard() {
+                    return None;
+                }
+                // This is the explicit user action: unlike a generic MCP write,
+                // it resolves the task's ACP session before changing status.
+                if new_status == crate::domain::task::Status::Done
+                    && self.defer_done_for_agent(task_id)
+                {
                     return None;
                 }
                 let refresh = self.screen.clone();

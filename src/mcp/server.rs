@@ -48,6 +48,10 @@ pub struct PmpServer {
     pub(super) tool_router: ToolRouter<Self>,
     /// When set, tools and resources only see this project.
     pub(super) project_id: Option<i64>,
+    /// ACP run that owns this injected server, when it is one.
+    pub(super) run_id: Option<i64>,
+    /// Task that injected run is implementing, when known.
+    pub(super) task_id: Option<i64>,
     /// When set, mutating tools are hidden and rejected.
     pub(super) read_only: bool,
     /// Resource URIs the client subscribed to during this session.
@@ -61,6 +65,8 @@ impl PmpServer {
             timeout: DEFAULT_MCP_TIMEOUT,
             tool_router: Self::tool_router(),
             project_id: None,
+            run_id: None,
+            task_id: None,
             read_only: false,
             subscriptions: Mutex::new(HashSet::new()),
         }

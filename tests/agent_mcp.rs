@@ -302,7 +302,15 @@ async fn an_acp_agent_uses_the_injected_scoped_pmp_mcp_server() {
     assert_eq!(server["command"], env!("CARGO_BIN_EXE_pmp"));
     assert_eq!(
         server["args"],
-        json!(["mcp", "--project", project_id.to_string()])
+        json!([
+            "mcp",
+            "--project",
+            project_id.to_string(),
+            "--run-id",
+            started.run_id.to_string(),
+            "--task-id",
+            task_id.to_string()
+        ])
     );
     assert_eq!(server["env"][0]["name"], "XDG_DATA_HOME");
     assert_eq!(
@@ -328,11 +336,15 @@ async fn an_acp_agent_uses_the_injected_scoped_pmp_mcp_server() {
         "2024-11-05"
     );
 
+    assert_eq!(
+        mcp["status"]["result"]["isError"], true,
+        "the injected server rejects the agent's own done"
+    );
     let task = repo.get_task(task_id).unwrap();
     assert_eq!(
         task.status,
-        Status::Done,
-        "the agent updated PMP through MCP"
+        Status::InProgress,
+        "the agent cannot validate its own work; the user keeps the decision"
     );
     let notes = repo.list_task_notes(task_id).unwrap();
     assert!(

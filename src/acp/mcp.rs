@@ -25,7 +25,13 @@ pub const XDG_DATA_HOME_ENV: &str = "XDG_DATA_HOME";
 /// `XDG_DATA_HOME` must point to for `pmp mcp` to discover the same
 /// `pmp.db`. When it is unknown the child inherits PMP's environment, which
 /// resolves the same paths in the normal case.
-pub fn pmp_mcp_server(executable: &Path, project_id: i64, data_dir: Option<&Path>) -> McpServer {
+pub fn pmp_mcp_server(
+    executable: &Path,
+    project_id: i64,
+    run_id: i64,
+    task_id: i64,
+    data_dir: Option<&Path>,
+) -> McpServer {
     let env = data_dir
         .and_then(Path::parent)
         .filter(|data_home| !data_home.as_os_str().is_empty())
@@ -44,6 +50,10 @@ pub fn pmp_mcp_server(executable: &Path, project_id: i64, data_dir: Option<&Path
             "mcp".to_string(),
             "--project".to_string(),
             project_id.to_string(),
+            "--run-id".to_string(),
+            run_id.to_string(),
+            "--task-id".to_string(),
+            task_id.to_string(),
         ],
         env,
     }
@@ -56,17 +66,20 @@ mod tests {
 
     #[test]
     fn the_server_is_scoped_to_the_project_and_reuses_the_executable() {
-        let server = pmp_mcp_server(Path::new("/usr/bin/pmp"), 42, None);
+        let server = pmp_mcp_server(Path::new("/usr/bin/pmp"), 42, 7, 9, None);
         assert_eq!(server.name, "pmp");
         assert_eq!(server.command, "/usr/bin/pmp");
-        assert_eq!(server.args, ["mcp", "--project", "42"]);
+        assert_eq!(
+            server.args,
+            ["mcp", "--project", "42", "--run-id", "7", "--task-id", "9"]
+        );
         assert!(server.env.is_empty());
         assert_eq!(
             serde_json::to_value(&server).unwrap(),
             json!({
                 "name": "pmp",
                 "command": "/usr/bin/pmp",
-                "args": ["mcp", "--project", "42"]
+                "args": ["mcp", "--project", "42", "--run-id", "7", "--task-id", "9"]
             })
         );
     }
@@ -76,6 +89,8 @@ mod tests {
         let server = pmp_mcp_server(
             Path::new("/usr/bin/pmp"),
             7,
+            11,
+            13,
             Some(Path::new("/home/me/.local/share/pmp")),
         );
         assert_eq!(
@@ -93,7 +108,7 @@ mod tests {
 
     #[test]
     fn a_data_dir_without_parent_does_not_invent_an_environment() {
-        let server = pmp_mcp_server(Path::new("pmp"), 1, Some(Path::new("pmp")));
+        let server = pmp_mcp_server(Path::new("pmp"), 1, 2, 3, Some(Path::new("pmp")));
         assert!(server.env.is_empty());
     }
 }

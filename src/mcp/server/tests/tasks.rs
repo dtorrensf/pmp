@@ -2,6 +2,7 @@
 // SPDX-License-Identifier: AGPL-3.0-or-later
 
 use super::*;
+use crate::domain::agent_run::AgentRunStatus;
 use crate::domain::task_batch::BatchDependency;
 
 #[tokio::test]
@@ -873,4 +874,116 @@ async fn create_tasks_batch_reports_a_bad_name_with_its_index() {
     assert_eq!(info["code"], "validation");
     assert_eq!(info["index"], 1);
     assert!(tool_text(result).contains("item 1"));
+}
+
+#[tokio::test]
+async fn an_injected_run_cannot_mark_its_own_task_done() {
+    let (server, repo, pid) = seeded_server();
+    let task_id = repo
+        .list_tasks_by_project(pid)
+        .unwrap()
+        .iter()
+        .find(|task| task.status == Status::Todo)
+        .unwrap()
+        .id
+        .unwrap();
+    repo.update_task_status(task_id, Status::InProgress)
+        .unwrap();
+    let server = server.with_options(crate::mcp::cli::McpOptions {
+        project_id: Some(pid),
+        run_id: Some(11),
+        task_id: Some(task_id),
+        ..Default::default()
+    });
+
+    let result = server
+        .update_task_status(Parameters(UpdateTaskStatusParams {
+            task_id,
+            status: Status::Done,
+        }))
+        .await
+        .unwrap();
+
+    assert_eq!(result.is_error, Some(true));
+    assert_eq!(tool_error_info(&result)["code"], "completion_requires_user");
+    assert_eq!(
+        repo.get_task(task_id).unwrap().status,
+        Status::InProgress,
+        "the agent cannot validate its own work"
+    );
+
+    // Only `done` of its own task is restricted; the agent can keep working.
+    let result = server
+        .update_task_status(Parameters(UpdateTaskStatusParams {
+            task_id,
+            status: Status::InProgress,
+        }))
+        .await
+        .unwrap();
+    assert_ne!(result.is_error, Some(true));
+}
+
+#[tokio::test]
+async fn an_external_writer_conflicts_with_a_pmp_managed_run() {
+    let (server, repo) = server();
+    let project = repo.create_project("Alpha", "", None).unwrap();
+    let pid = project.id.unwrap();
+    let task = repo
+        .create_task(
+            pid,
+            repo.default_version_id(pid).unwrap(),
+            "Busy task",
+            "",
+            Status::InProgress,
+            Priority::High,
+        )
+        .unwrap();
+    let task_id = task.id.unwrap();
+    let run = repo.begin_agent_run(task_id, "claude", "sess-1").unwrap();
+
+    let result = server
+        .update_task_status(Parameters(UpdateTaskStatusParams {
+            task_id,
+            status: Status::Done,
+        }))
+        .await
+        .unwrap();
+
+    assert_eq!(result.is_error, Some(true));
+    let info = tool_error_info(&result);
+    assert_eq!(info["code"], "task_has_active_run");
+    assert!(
+        tool_text(result).contains(&format!("run #{}", run.id.unwrap())),
+        "the conflict names the run"
+    );
+    assert_eq!(repo.get_task(task_id).unwrap().status, Status::InProgress);
+    assert_eq!(
+        repo.list_agent_runs(task_id).unwrap()[0].status,
+        AgentRunStatus::Running,
+        "the conflict never closes the PMP run"
+    );
+}
+
+#[tokio::test]
+async fn an_external_writer_can_finish_a_task_without_a_run() {
+    let (server, repo, pid) = seeded_server();
+    let task_id = repo
+        .list_tasks_by_project(pid)
+        .unwrap()
+        .iter()
+        .find(|task| task.status == Status::Todo)
+        .unwrap()
+        .id
+        .unwrap();
+
+    let result = server
+        .update_task_status(Parameters(UpdateTaskStatusParams {
+            task_id,
+            status: Status::Done,
+        }))
+        .await
+        .unwrap();
+
+    assert_ne!(result.is_error, Some(true));
+    assert_eq!(repo.get_task(task_id).unwrap().status, Status::Done);
 }

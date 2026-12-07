@@ -20,8 +20,8 @@ use crate::db::repository::{
 use crate::db::stub::StubRepository;
 use crate::domain::agent_run::AgentRunStatus;
 use crate::domain::task::{Priority, Status};
-use crate::screens::Action;
 use crate::screens::components::agent::AgentRunState;
+use crate::screens::{Action, Screen};
 use crate::tui::events::{AgentEvent, AgentFinished, AgentRunOutcome};
 
 use super::*;
@@ -683,6 +683,7 @@ fn closing_a_session_refreshes_an_open_panel() {
         status: AgentRunStatus::Finished,
         summary: "Agent run finished with claude (end_turn).".to_string(),
         turns: 1,
+        finish_error: None,
     });
 
     let view = app.agent_panel_view().expect("the panel stays open");
@@ -1255,6 +1256,8 @@ fn waiting_app(
     app.dispatch(Action::ImplementTask { task_id });
     let session = SessionId::new("sess-1");
     app.agent_session_started(session.clone(), None);
+    repo.update_task_status(task_id, Status::InProgress)
+        .unwrap();
     let _ = app.take_agent_request();
     app.finish_agent_turn(&finished(task_id, &session, 7, "Done."));
     (repo, app, task_id, session, clock, workspace)
@@ -1434,6 +1437,7 @@ fn starting_another_task_from_a_waiting_session_asks_first() {
         status: AgentRunStatus::Finished,
         summary: "closed".to_string(),
         turns: 1,
+        finish_error: None,
     });
     let active = app.agent_run().expect("the queued task starts");
     assert_eq!(active.task_id, next);
@@ -1468,4 +1472,123 @@ fn starting_another_task_while_the_agent_works_is_refused() {
             .is_some_and(|error| error.contains("in progress"))
     );
     assert_eq!(app.agent_run().unwrap().task_id, task_id);
+}
+
+#[test]
+fn the_user_marking_done_closes_a_waiting_session_first() {
+    let (repo, mut app, task_id, session, _clock, _workspace) =
+        waiting_app(std::time::Duration::from_secs(10));
+    let task = repo.get_task(task_id).unwrap();
+    app.dispatch(Action::Navigate(Screen::ProjectDashboard {
+        project_id: task.project_id,
+    }));
+
+    app.dispatch(Action::UpdateTaskStatus {
+        task_id,
+        new_status: Status::Done,
+    });
+
+    assert_eq!(app.take_session_close(), Some(session.clone()));
+    assert_eq!(
+        repo.get_task(task_id).unwrap().status,
+        Status::InProgress,
+        "the status waits for the orderly close"
+    );
+
+    app.agent_session_closed(&crate::tui::events::AgentSessionClosed {
+        session,
+        task_id,
+        status: AgentRunStatus::Finished,
+        summary: "closed".to_string(),
+        turns: 1,
+        finish_error: None,
+    });
+
+    assert_eq!(repo.get_task(task_id).unwrap().status, Status::Done);
+    assert!(app.agent_run().is_none());
+}
+
+#[test]
+fn the_user_marking_done_while_the_agent_works_asks_first() {
+    let (repo, mut app, task_id, session, _clock, _workspace) =
+        waiting_app(std::time::Duration::from_secs(10));
+    let task = repo.get_task(task_id).unwrap();
+    app.dispatch(Action::Navigate(Screen::ProjectDashboard {
+        project_id: task.project_id,
+    }));
+    app.active_run.as_mut().unwrap().state = AgentRunState::Running;
+    app.active_run.as_mut().unwrap().queued = 1;
+
+    app.dispatch(Action::UpdateTaskStatus {
+        task_id,
+        new_status: Status::Done,
+    });
+
+    let question = app
+        .agent_confirmation()
+        .expect("the turn must be confirmed");
+    assert!(question.contains("cancels the turn"), "{question}");
+    assert_eq!(repo.get_task(task_id).unwrap().status, Status::InProgress);
+    assert_eq!(app.agent_run().unwrap().state, AgentRunState::Running);
+
+    assert!(app.handle_agent_key(KeyCode::Char('n'), KeyModifiers::NONE));
+    assert!(app.agent_confirmation().is_none());
+    assert_eq!(
+        app.take_session_close(),
+        None,
+        "rejecting does not interrupt"
+    );
+    assert_eq!(repo.get_task(task_id).unwrap().status, Status::InProgress);
+
+    app.dispatch(Action::UpdateTaskStatus {
+        task_id,
+        new_status: Status::Done,
+    });
+    assert!(app.handle_agent_key(KeyCode::Char('y'), KeyModifiers::NONE));
+
+    assert_eq!(app.take_session_close(), Some(session.clone()));
+    assert!(!app.can_reply(), "queued follow-ups are blocked");
+    assert_eq!(repo.get_task(task_id).unwrap().status, Status::InProgress);
+
+    app.agent_session_closed(&crate::tui::events::AgentSessionClosed {
+        session,
+        task_id,
+        status: AgentRunStatus::Cancelled,
+        summary: "cancelled".to_string(),
+        turns: 1,
+        finish_error: None,
+    });
+    assert_eq!(repo.get_task(task_id).unwrap().status, Status::Done);
+}
+
+#[test]
+fn a_failed_run_finish_does_not_apply_a_deferred_done_or_claim_success() {
+    let (repo, mut app, task_id, session, _clock, _workspace) =
+        waiting_app(std::time::Duration::from_secs(10));
+    let task = repo.get_task(task_id).unwrap();
+    app.dispatch(Action::Navigate(Screen::ProjectDashboard {
+        project_id: task.project_id,
+    }));
+    app.dispatch(Action::UpdateTaskStatus {
+        task_id,
+        new_status: Status::Done,
+    });
+    assert!(app.take_session_close().is_some());
+
+    app.agent_session_closed(&crate::tui::events::AgentSessionClosed {
+        session,
+        task_id,
+        status: AgentRunStatus::Finished,
+        summary: "closed".to_string(),
+        turns: 1,
+        finish_error: Some("database is busy".to_string()),
+    });
+
+    assert_eq!(repo.get_task(task_id).unwrap().status, Status::InProgress);
+    assert!(
+        app.error()
+            .is_some_and(|error| error.contains("could not be finished")),
+        "{:?}",
+        app.error()
+    );
 }
