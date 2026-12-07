@@ -28,6 +28,15 @@
   and the MCP tool `export_release_notes` generate a clean Markdown document
   with an executive summary, version metrics (M6), completed changes, remaining
   work and a Changelog entry from a version and its compacted summary chain.
+- Idle ACP sessions close themselves after 120 s waiting for a reply
+  (`[agent] idle_timeout_secs`, `0` disables; `PMP_AGENT_IDLE_TIMEOUT_SECS`).
+  The strip and the detail show the countdown, any draft or focused composer
+  pauses it, `o` keeps that wait open, and a follow-up cancels it. Idle closes
+  reuse the orderly close: process reaped, one closing note, run finished,
+  worktree and branch retained; an idle close is not a cancellation. Ctrl+d
+  closes a waiting session from the status strip too, and starting another
+  task asks before closing the idle session. A session running a turn is never
+  closed automatically.
 - Full-screen agent detail: the session is no longer a popup but a screen
   with a task breadcrumb, and Output is a conversation attributed per
   participant (PMP, agent, agent thinking, you, system) with labels, markers

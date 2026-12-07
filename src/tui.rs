@@ -128,6 +128,7 @@ pub async fn run(mut app: App, config: &Config) -> anyhow::Result<()> {
     // The resolved profiles are part of the composition root; screens and the
     // loop never read the environment or the configuration file themselves.
     app.set_agent_profiles(config.agents.clone());
+    app.set_agent_idle_timeout(config.agent.idle_timeout);
     let _cancel_update_check = CancelUpdateCheckOnDrop(app.update_check_cancel_handle());
     install_panic_hook();
     let _terminal_guard = TerminalGuard::install()?;
@@ -321,10 +322,11 @@ where
         {
             app.agent_follow_up_failed(error.user_message());
         }
-        if let Some(session) = app.take_session_close()
-            && let Some(closed) = sessions.close(&session).await
-        {
-            app.agent_session_closed(&closed);
+        if let Some(session) = app.take_session_close() {
+            match sessions.close(&session).await {
+                Some(closed) => app.agent_session_closed(&closed),
+                None => app.agent_session_missing(&session),
+            }
         }
         if let Some((session, value)) = app.take_model_choice() {
             if sessions.contains_assistant(&session) {
@@ -534,6 +536,9 @@ fn render_app_frame(app: &mut App, frame: &mut Frame, ui: &UiContext) {
         && let Some(agent_status) = app.agent_status()
     {
         agent::render_status(frame, status, &agent_status, ui);
+    }
+    if let Some(text) = app.agent_confirmation() {
+        agent::render_confirmation(frame, area, text, ui);
     }
     if let Some((agents, selected)) = app.agent_picker() {
         agent::render_picker(frame, area, agents, selected, ui);

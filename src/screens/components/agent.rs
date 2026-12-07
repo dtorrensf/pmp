@@ -77,6 +77,8 @@ pub struct AgentStatus<'a> {
     pub last_text: Option<&'a str>,
     /// Effective model of the live session, when the agent announced one.
     pub model: Option<&'a str>,
+    /// Automatic close of the idle session, when one is configured.
+    pub idle: Option<IdleCountdown>,
 }
 
 /// One step of the plan reported by the agent.
@@ -143,6 +145,19 @@ impl AgentPanelTab {
     }
 }
 
+/// Countdown of the automatic close of an idle session.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct IdleCountdown {
+    /// The idle timeout is configured; zero disables the automatic close.
+    pub enabled: bool,
+    /// The user chose to keep this wait open.
+    pub keep_open: bool,
+    /// A focused composer or a non-empty draft froze the countdown.
+    pub paused: bool,
+    /// Time left before the session closes; `None` when disabled or kept open.
+    pub remaining: Option<std::time::Duration>,
+}
+
 /// The live session a panel shows, borrowed from the app.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct ActiveSession<'a> {
@@ -162,6 +177,8 @@ pub struct ActiveSession<'a> {
     pub output: &'a str,
     /// The conversation attributed per participant.
     pub messages: &'a [Message],
+    /// Automatic close of the idle session, when one is configured.
+    pub idle: Option<IdleCountdown>,
 }
 
 /// The follow-up box under the live output.
@@ -217,15 +234,25 @@ pub fn render_status(frame: &mut Frame, area: Rect, status: &AgentStatus<'_>, ui
         | AgentRunState::ChoosingModel
         | AgentRunState::WaitingPermission => (ui.spinner_glyph(), ui.accent_style()),
     };
-    let hint = match status.state {
+    let mut hint = match status.state {
         AgentRunState::Starting => "a details · please wait".to_string(),
         AgentRunState::Running => "a details · Ctrl+x cancel".to_string(),
         AgentRunState::ChoosingModel => "a details · choose a model".to_string(),
         AgentRunState::WaitingPermission => "a details · permission asked".to_string(),
-        AgentRunState::WaitingReply => "a details · i reply".to_string(),
+        AgentRunState::WaitingReply => "a details · i reply · Ctrl+d close".to_string(),
         AgentRunState::Cancelling => "a details · stopping…".to_string(),
         AgentRunState::Finished => "a details · session closed".to_string(),
     };
+    if let Some(label) = idle_label(status.idle) {
+        hint.push_str(" · ");
+        hint.push_str(&label);
+        if status
+            .idle
+            .is_some_and(|idle| idle.enabled && !idle.keep_open)
+        {
+            hint.push_str(" · o keep open");
+        }
+    }
     let model = status
         .model
         .filter(|model| !model.is_empty())
@@ -333,7 +360,15 @@ fn render_panel_header(frame: &mut Frame, area: Rect, panel: &AgentPanelView<'_>
                             ui.text_style().add_modifier(Modifier::BOLD),
                         ),
                     ]),
-                    Line::styled(panel.task_name.to_string(), ui.muted_style()),
+                    Line::from(vec![
+                        Span::styled(panel.task_name.to_string(), ui.muted_style()),
+                        Span::styled(
+                            idle_label(active.idle)
+                                .map(|label| format!(" · {label}"))
+                                .unwrap_or_default(),
+                            ui.warning_style(),
+                        ),
+                    ]),
                 ]
             }
             None => vec![
@@ -424,6 +459,13 @@ fn render_panel_footer(frame: &mut Frame, area: Rect, panel: &AgentPanelView<'_>
     }
     if panel.follow_up.is_some() && !focused {
         hints.push("i reply");
+    }
+    if panel.active.is_some_and(|active| {
+        active
+            .idle
+            .is_some_and(|idle| idle.enabled && !idle.keep_open)
+    }) {
+        hints.push("o keep open");
     }
     if panel.active.is_some() {
         hints.push("Ctrl+d close");
@@ -702,6 +744,32 @@ fn displayed_text(message: &Message, ui: &UiContext) -> String {
     text
 }
 
+/// Human label for the idle countdown, shared by the strip, the header and the
+/// footer. `None` when there is nothing to say.
+fn idle_label(idle: Option<IdleCountdown>) -> Option<String> {
+    let idle = idle?;
+    if !idle.enabled {
+        return Some("auto-close off".to_string());
+    }
+    if idle.keep_open {
+        return Some("staying open".to_string());
+    }
+    if idle.paused {
+        return Some(match idle.remaining {
+            Some(remaining) => format!("auto-close paused · {} left", countdown(remaining)),
+            None => "auto-close paused".to_string(),
+        });
+    }
+    idle.remaining
+        .map(|remaining| format!("closes in {}", countdown(remaining)))
+}
+
+/// `m:ss` for a remaining duration, rounding up so the last second is shown.
+fn countdown(remaining: std::time::Duration) -> String {
+    let secs = remaining.as_secs() + u64::from(remaining.subsec_nanos() > 0);
+    format!("{}:{:02}", secs / 60, secs % 60)
+}
+
 /// Renders already-built rows, scrolling them as one text block.
 fn render_scrolled_lines(frame: &mut Frame, area: Rect, lines: Vec<Line<'_>>, scroll: usize) {
     let total = lines.len();
@@ -835,6 +903,20 @@ fn render_history_list(frame: &mut Frame, area: Rect, panel: &AgentPanelView<'_>
 }
 
 /// Renders the profile picker shown when more than one agent is configured.
+/// Renders the question asked before closing a waiting session to start
+/// another task. It floats over the current screen and takes `y` or any other
+/// key as the answer.
+pub fn render_confirmation(frame: &mut Frame, area: Rect, text: &str, ui: &UiContext) {
+    let popup_area = centered_rect(68, 5, area);
+    let inner = render_popup_scaffold(frame, popup_area, "Start another task", ui);
+    frame.render_widget(
+        Paragraph::new(text)
+            .style(ui.text_style())
+            .wrap(Wrap { trim: true }),
+        inner,
+    );
+}
+
 pub fn render_picker(
     frame: &mut Frame,
     area: Rect,
@@ -1064,6 +1146,7 @@ mod tests {
             updates: 3,
             last_text: Some("Reading the repository"),
             model: Some("sonnet"),
+            idle: None,
         }
     }
 
@@ -1196,6 +1279,7 @@ mod tests {
             tools: &tools,
             output,
             messages: &messages,
+            idle: None,
         };
         let panel = AgentPanelView {
             task_id: 208,
@@ -1311,6 +1395,7 @@ mod tests {
             tools: &[],
             output: &output,
             messages: &messages,
+            idle: None,
         };
         let panel = AgentPanelView {
             task_id: 208,
@@ -1352,6 +1437,7 @@ mod tests {
             tools: &[],
             output: &output,
             messages: &messages,
+            idle: None,
         };
         let panel = AgentPanelView {
             task_id: 208,
@@ -1418,6 +1504,7 @@ mod tests {
             tools: &[],
             output: &output,
             messages: &messages,
+            idle: None,
         };
         let panel = AgentPanelView {
             task_id: 208,
@@ -1487,6 +1574,7 @@ mod tests {
             tools: &tools,
             output: &output,
             messages: &messages,
+            idle: None,
         };
         let panel = AgentPanelView {
             task_id: 208,
@@ -1624,6 +1712,7 @@ mod follow_up_tests {
                 tools: &[],
                 output,
                 messages: &[],
+                idle: None,
             }),
             history: &[],
             selected_run: 0,
@@ -1703,6 +1792,67 @@ mod follow_up_tests {
     }
 
     #[test]
+    fn the_idle_label_reports_the_countdown_and_every_pause_reason() {
+        let idle =
+            |enabled: bool, keep_open: bool, paused: bool, secs: Option<u64>| IdleCountdown {
+                enabled,
+                keep_open,
+                paused,
+                remaining: secs.map(std::time::Duration::from_secs),
+            };
+        assert_eq!(idle_label(None), None);
+        assert_eq!(
+            idle_label(Some(idle(false, false, false, None))).as_deref(),
+            Some("auto-close off")
+        );
+        assert_eq!(
+            idle_label(Some(idle(true, true, false, None))).as_deref(),
+            Some("staying open")
+        );
+        assert_eq!(
+            idle_label(Some(idle(true, false, true, Some(61)))).as_deref(),
+            Some("auto-close paused · 1:01 left")
+        );
+        assert_eq!(
+            idle_label(Some(idle(true, false, false, Some(61)))).as_deref(),
+            Some("closes in 1:01")
+        );
+    }
+
+    #[test]
+    fn the_status_strip_shows_the_countdown_and_the_manual_close() {
+        let status = AgentStatus {
+            agent: "claude",
+            task_id: 264,
+            task_name: "Idle sessions",
+            state: AgentRunState::WaitingReply,
+            updates: 4,
+            last_text: Some("What now?"),
+            model: None,
+            idle: Some(IdleCountdown {
+                enabled: true,
+                keep_open: false,
+                paused: false,
+                remaining: Some(std::time::Duration::from_secs(61)),
+            }),
+        };
+        let backend = TestBackend::new(120, 4);
+        let mut terminal = Terminal::new(backend).unwrap();
+        terminal
+            .draw(|frame| render_status(frame, frame.area(), &status, &UiContext::default()))
+            .unwrap();
+        let buffer: String = terminal
+            .backend()
+            .buffer()
+            .content()
+            .iter()
+            .map(|cell| cell.symbol())
+            .collect();
+        assert!(buffer.contains("closes in 1:01"), "{buffer}");
+        assert!(buffer.contains("Ctrl+d close"), "{buffer}");
+    }
+
+    #[test]
     fn waiting_reply_strip_and_panel_report_the_idle_session() {
         let status = AgentStatus {
             agent: "claude",
@@ -1712,6 +1862,7 @@ mod follow_up_tests {
             updates: 9,
             last_text: Some("What should I test?"),
             model: None,
+            idle: None,
         };
         let backend = TestBackend::new(80, 4);
         let mut terminal = Terminal::new(backend).unwrap();

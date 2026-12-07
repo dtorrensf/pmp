@@ -14,6 +14,7 @@
 
 use std::collections::BTreeMap;
 use std::path::Path;
+use std::time::{Duration, Instant};
 
 use crossterm::event::{KeyCode, KeyModifiers};
 
@@ -26,7 +27,7 @@ use crate::domain::agent_run::{AgentRun as RunRecord, AgentRunStatus, CleanupSta
 use crate::domain::error::AppError;
 use crate::screens::components::agent::{
     ActiveSession, AgentPanelTab, AgentPanelView, AgentRunState, AgentStatus, FollowUpView,
-    PERMISSION_CHOICES, PermissionDialog, PlanStep, ToolCallView,
+    IdleCountdown, PERMISSION_CHOICES, PermissionDialog, PlanStep, ToolCallView,
 };
 use crate::tui::events::{
     AgentEvent, AgentSessionClosed, AgentTurnFinished, AgentTurnStarted, PermissionAsk,
@@ -129,6 +130,22 @@ pub struct AgentRun {
     pub model: Option<String>,
     /// The user asked to cancel before the session existed.
     pub cancel_requested: bool,
+    /// When the idle session closes itself; `None` while busy or disabled.
+    pub idle_deadline: Option<Instant>,
+    /// The user chose to keep this wait open; cleared by the next turn.
+    pub idle_keep_open: bool,
+    /// When the countdown was paused by a focused composer or a draft.
+    pub idle_paused_since: Option<Instant>,
+    /// A close was requested and the loop has not processed it yet.
+    pub closing: bool,
+}
+
+/// The question shown when another task is launched while a session waits for
+/// a reply. The prepared run is kept until the user answers.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct AgentConfirmation {
+    pub prepared: PreparedRun,
+    pub text: String,
 }
 
 /// Largest streamed output kept for the panel, in bytes. Older text is
@@ -205,6 +222,7 @@ impl App {
             updates: activity.map_or(0, |activity| activity.updates),
             last_text: activity.and_then(|activity| activity.last_text.as_deref()),
             model: run.model.as_deref(),
+            idle: self.idle_countdown(run),
         })
     }
 
@@ -312,6 +330,7 @@ impl App {
                     tools: activity.map_or(&[], |activity| activity.tools.as_slice()),
                     output: activity.map_or("", |activity| activity.output.as_str()),
                     messages: activity.map_or(&[], |activity| activity.messages.as_slice()),
+                    idle: self.idle_countdown(run),
                 }
             });
         let follow_up = active.as_ref().map(|active| FollowUpView {
@@ -339,6 +358,54 @@ impl App {
 
     pub fn is_agent_panel_open(&self) -> bool {
         self.agent_panel.is_some()
+    }
+
+    /// Sets how long a finished turn waits for a reply. Zero disables the
+    /// automatic close. The composition root injects the configured value.
+    pub fn set_agent_idle_timeout(&mut self, timeout: Duration) {
+        self.agent_idle_timeout = timeout;
+    }
+
+    /// The configured idle timeout.
+    pub fn agent_idle_timeout(&self) -> Duration {
+        self.agent_idle_timeout
+    }
+
+    /// The question shown before closing a waiting session to start another
+    /// task, when there is one.
+    pub fn agent_confirmation(&self) -> Option<&str> {
+        self.agent_confirmation
+            .as_ref()
+            .map(|confirmation| confirmation.text.as_str())
+    }
+
+    /// Whether the countdown is paused because the user is composing a reply.
+    pub(crate) fn idle_paused(&self, task_id: i64) -> bool {
+        let panel_draft = self.agent_panel.as_ref().is_some_and(|panel| {
+            panel.task_id == task_id && (panel.input_focused || !panel.input.is_empty())
+        });
+        let saved_draft = self
+            .agent_drafts
+            .get(&task_id)
+            .is_some_and(|draft| !draft.text.is_empty());
+        panel_draft || saved_draft
+    }
+
+    /// The countdown data for the header, the strip and the panel.
+    fn idle_countdown(&self, run: &AgentRun) -> Option<IdleCountdown> {
+        if run.state != AgentRunState::WaitingReply || run.closing {
+            return None;
+        }
+        let paused = self.idle_paused(run.task_id);
+        let remaining = run
+            .idle_deadline
+            .map(|deadline| deadline.saturating_duration_since((self.clock)()));
+        Some(IdleCountdown {
+            enabled: !self.agent_idle_timeout.is_zero(),
+            keep_open: run.idle_keep_open,
+            paused,
+            remaining,
+        })
     }
 
     /// Reloads the panel history after a run of the same task finishes.
@@ -380,11 +447,31 @@ impl App {
     /// Validates `task_id` and either queues the run or opens the profile
     /// picker. Every refusal becomes an error toast; nothing is launched.
     pub(crate) fn request_task_run(&mut self, task_id: i64) {
-        if self.active_run.is_some() {
-            self.push_error("an agent run is already in progress");
+        if self.agent_picker.is_some() {
             return;
         }
-        if self.agent_picker.is_some() {
+        if let Some(run) = self.active_run.as_ref() {
+            if run.state != AgentRunState::WaitingReply {
+                self.push_error(
+                    "an agent run is already in progress; wait for its turn or press \
+                     Ctrl+x to cancel it before starting another task",
+                );
+                return;
+            }
+            // The previous turn is idle: validate the new task now and ask
+            // before closing a session the user may still want to reply to.
+            let prepared = match runs::prepare(self.repo.as_ref(), task_id) {
+                Ok(prepared) => prepared,
+                Err(error) => {
+                    self.push_error(error.user_message());
+                    return;
+                }
+            };
+            let text = format!(
+                "Agent {} is waiting for a reply on #{} {}. Close its session and start #{} {}? y continue · n cancel",
+                run.agent, run.task_id, run.task_name, prepared.task_id, prepared.task_name
+            );
+            self.agent_confirmation = Some(AgentConfirmation { prepared, text });
             return;
         }
         let prepared = match runs::prepare(self.repo.as_ref(), task_id) {
@@ -394,6 +481,11 @@ impl App {
                 return;
             }
         };
+        self.launch_prepared(prepared);
+    }
+
+    /// Picks the profile for a validated run and queues it.
+    fn launch_prepared(&mut self, prepared: PreparedRun) {
         let agents: Vec<String> = self.agent_profiles.keys().cloned().collect();
         match agents.len() {
             0 => self.push_error(
@@ -408,6 +500,23 @@ impl App {
                     selected: 0,
                 });
             }
+        }
+    }
+
+    /// Hands the pending run to the picker once the previous session is gone.
+    fn launch_pending_after_close(&mut self) {
+        if let Some(prepared) = self.pending_run_after_close.take() {
+            self.launch_prepared(prepared);
+        }
+    }
+
+    fn handle_agent_confirmation_key(&mut self, code: KeyCode) {
+        let Some(confirmation) = self.agent_confirmation.take() else {
+            return;
+        };
+        if let KeyCode::Char('y' | 'Y') = code {
+            self.pending_run_after_close = Some(confirmation.prepared);
+            self.request_session_close();
         }
     }
 
@@ -427,6 +536,10 @@ impl App {
             state: AgentRunState::Starting,
             model: None,
             cancel_requested: false,
+            idle_deadline: None,
+            idle_keep_open: false,
+            idle_paused_since: None,
+            closing: false,
         });
         // Follow the stream from the moment the run is queued. Esc closes the
         // panel but leaves the run alive; `a` opens it again.
@@ -569,6 +682,10 @@ impl App {
         run.turn = started.turn;
         run.state = AgentRunState::Running;
         run.cancel_requested = false;
+        run.idle_deadline = None;
+        run.idle_keep_open = false;
+        run.idle_paused_since = None;
+        run.closing = false;
         if started.turn > 1 {
             // The queue drains one follow-up per turn.
             run.queued = run.queued.saturating_sub(1);
@@ -577,9 +694,9 @@ impl App {
 
     /// Whether the live session accepts a follow-up now.
     pub fn can_reply(&self) -> bool {
-        self.active_run
-            .as_ref()
-            .is_some_and(|run| run.session.is_some() && run.state != AgentRunState::Finished)
+        self.active_run.as_ref().is_some_and(|run| {
+            run.session.is_some() && run.state != AgentRunState::Finished && !run.closing
+        })
     }
 
     /// Handles the keys of the focused follow-up box. Returns `true` when the
@@ -642,6 +759,9 @@ impl App {
         let Some(run) = self.active_run.as_ref() else {
             return;
         };
+        if run.closing || run.state == AgentRunState::Finished {
+            return;
+        }
         let Some(session) = run.session.clone() else {
             return;
         };
@@ -653,6 +773,9 @@ impl App {
         self.push_user_message(&session, &agent, &text);
         if let Some(run) = self.active_run.as_mut() {
             run.cancel_requested = false;
+            run.idle_deadline = None;
+            run.idle_keep_open = false;
+            run.idle_paused_since = None;
             if busy {
                 run.queued += 1;
             } else {
@@ -701,16 +824,42 @@ impl App {
     }
 
     /// Asks the loop to close the live session without closing the panel.
-    fn request_session_close(&mut self) {
+    pub(crate) fn request_session_close(&mut self) {
         let Some(session) = self.active_run.as_ref().and_then(|run| run.session.clone()) else {
             return;
         };
+        if let Some(run) = self.active_run.as_mut() {
+            run.closing = true;
+            run.idle_deadline = None;
+            run.idle_paused_since = None;
+        }
         self.pending_session_close = Some(session);
     }
 
     /// The session the loop must close, exactly once.
     pub fn take_session_close(&mut self) -> Option<SessionId> {
         self.pending_session_close.take()
+    }
+
+    /// The loop found nothing to close: the session had already ended, so the
+    /// run is cleared and a queued task may start. Closing twice is safe.
+    pub fn agent_session_missing(&mut self, session: &SessionId) {
+        if self
+            .active_run
+            .as_ref()
+            .is_none_or(|run| run.session.as_ref() != Some(session))
+        {
+            return;
+        }
+        let task_id = self.active_run.as_ref().map(|run| run.task_id);
+        self.active_run = None;
+        self.agents.remove(session);
+        self.drop_permissions_for(session);
+        if let Some(task_id) = task_id {
+            self.agent_drafts.remove(&task_id);
+            self.refresh_agent_panel(task_id);
+        }
+        self.launch_pending_after_close();
     }
 
     /// The follow-up could not be sent: the session is gone or closed, so the
@@ -724,6 +873,7 @@ impl App {
             self.drop_permissions_for(&session);
             self.agents.remove(&session);
         }
+        self.agent_drafts.remove(&run.task_id);
         self.refresh_agent_panel(run.task_id);
         if let Some(panel) = self.agent_panel.as_mut() {
             panel.input.clear();
@@ -745,12 +895,14 @@ impl App {
         self.model_picker = None;
         self.drop_permissions_for(&closed.session);
         self.agents.remove(&closed.session);
+        self.agent_drafts.remove(&closed.task_id);
         self.refresh_agent_panel(closed.task_id);
         if let Some(panel) = self.agent_panel.as_mut() {
             panel.input.clear();
             panel.input_cursor = 0;
             panel.input_focused = false;
         }
+        self.launch_pending_after_close();
         self.push_success(closed.summary.clone());
     }
 
@@ -918,6 +1070,10 @@ impl App {
             }
             return true;
         }
+        if self.agent_confirmation.is_some() {
+            self.handle_agent_confirmation_key(code);
+            return true;
+        }
         if self.agent_picker.is_some() {
             self.handle_picker_key(code);
             return true;
@@ -944,6 +1100,20 @@ impl App {
                 }
                 if code == KeyCode::Char('d') && modifiers == KeyModifiers::CONTROL {
                     self.request_session_close();
+                    return true;
+                }
+                if code == KeyCode::Char('o')
+                    && modifiers == KeyModifiers::NONE
+                    && self
+                        .active_run
+                        .as_ref()
+                        .is_some_and(|run| run.state == AgentRunState::WaitingReply && !run.closing)
+                {
+                    if let Some(run) = self.active_run.as_mut() {
+                        run.idle_keep_open = true;
+                        run.idle_deadline = None;
+                        run.idle_paused_since = None;
+                    }
                     return true;
                 }
                 if code == KeyCode::Char('i')
@@ -1049,6 +1219,34 @@ impl App {
                 }
                 return true;
             }
+        }
+        if self.agent_panel.is_none()
+            && code == KeyCode::Char('o')
+            && modifiers == KeyModifiers::NONE
+            && self
+                .active_run
+                .as_ref()
+                .is_some_and(|run| run.state == AgentRunState::WaitingReply && !run.closing)
+        {
+            if let Some(run) = self.active_run.as_mut() {
+                run.idle_keep_open = true;
+                run.idle_deadline = None;
+                run.idle_paused_since = None;
+            }
+            return true;
+        }
+        // A waiting session can be closed from anywhere, not only inside the
+        // detail: the strip advertises it and the task list keeps the shortcut.
+        if self.agent_panel.is_none()
+            && code == KeyCode::Char('d')
+            && modifiers == KeyModifiers::CONTROL
+            && self
+                .active_run
+                .as_ref()
+                .is_some_and(|run| run.state == AgentRunState::WaitingReply && !run.closing)
+        {
+            self.request_session_close();
+            return true;
         }
         let Some(run) = self.active_run.as_mut() else {
             return false;
@@ -1386,6 +1584,7 @@ impl App {
                 panel.input_cursor = 0;
                 panel.input_focused = false;
             }
+            self.launch_pending_after_close();
             match &finished.outcome {
                 crate::tui::events::AgentRunOutcome::Failed(message) => {
                     self.push_error(message.clone());
@@ -1394,11 +1593,21 @@ impl App {
             }
             return;
         }
+        let timeout = self.agent_idle_timeout;
+        let now = (self.clock)();
         if let Some(run) = self.active_run.as_mut() {
             run.turn = finished.turn;
             run.queued = finished.queued;
             run.cancel_requested = false;
             run.state = AgentRunState::WaitingReply;
+            run.idle_deadline = if timeout.is_zero() {
+                None
+            } else {
+                now.checked_add(timeout)
+            };
+            run.idle_keep_open = false;
+            run.idle_paused_since = None;
+            run.closing = false;
         }
         self.refresh_agent_panel(finished.task_id);
         self.push_success(format!(

@@ -4,7 +4,7 @@ use std::collections::{BTreeMap, VecDeque};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::AtomicBool;
 use std::sync::{Arc, OnceLock};
-use std::time::Instant;
+use std::time::{Duration, Instant};
 
 use crossterm::event::{KeyCode, KeyModifiers};
 
@@ -12,6 +12,7 @@ use crate::acp::{Allowlist, SessionId};
 use crate::config::AgentProfile;
 use crate::db::repository::Repository;
 use crate::domain::error::AppError;
+use crate::screens::components::agent::AgentRunState;
 use crate::screens::components::toast::{Severity, Toasts};
 use crate::screens::{
     Action, Component, ProjectDashboard, ProjectForm, ProjectListScreen, Screen, TaskForm,
@@ -27,7 +28,8 @@ mod summary_actions;
 mod task_actions;
 mod version_actions;
 
-use agents::{AgentActivity, AgentPicker, AgentRequest, AgentRun};
+use crate::application::runs::PreparedRun;
+use agents::{AgentActivity, AgentConfirmation, AgentPicker, AgentRequest, AgentRun};
 use outcome::Outcome;
 
 /// Returns the current time. Boxed so tests can substitute their own clock.
@@ -67,6 +69,12 @@ pub struct App {
     agent_profiles: BTreeMap<String, AgentProfile>,
     /// The task currently being implemented by an agent, if any.
     active_run: Option<AgentRun>,
+    /// How long a finished turn waits for a reply before closing its session.
+    agent_idle_timeout: Duration,
+    /// Question shown before closing a waiting session to start another task.
+    agent_confirmation: Option<AgentConfirmation>,
+    /// Validated run to launch once the waiting session is closed.
+    pending_run_after_close: Option<PreparedRun>,
     /// Profile picker open while choosing the agent for a validated run.
     agent_picker: Option<AgentPicker>,
     /// Model picker open before the first prompt of a session (C21).
@@ -144,6 +152,9 @@ impl App {
             agents: BTreeMap::new(),
             agent_profiles: BTreeMap::new(),
             active_run: None,
+            agent_idle_timeout: crate::config::DEFAULT_AGENT_IDLE_TIMEOUT,
+            agent_confirmation: None,
+            pending_run_after_close: None,
             agent_picker: None,
             model_picker: None,
             pending_model_choice: None,
@@ -278,6 +289,49 @@ impl App {
     pub fn tick(&mut self) {
         let now = (self.clock)();
         self.toasts.tick(now);
+        self.tick_agent_idle(now);
+    }
+
+    /// Closes a finished turn once its idle timeout expires. Focused composers
+    /// and non-empty drafts freeze the countdown, so typing never races it.
+    fn tick_agent_idle(&mut self, now: Instant) {
+        if self.agent_idle_timeout.is_zero() {
+            return;
+        }
+        let Some(task_id) = self.active_run.as_ref().and_then(|run| {
+            (run.state == AgentRunState::WaitingReply
+                && !run.closing
+                && !run.idle_keep_open
+                && run.queued == 0)
+                .then_some(run.task_id)
+        }) else {
+            return;
+        };
+        let paused = self.idle_paused(task_id);
+        let due = {
+            let Some(run) = self.active_run.as_mut() else {
+                return;
+            };
+            match (paused, run.idle_paused_since) {
+                (true, None) => run.idle_paused_since = Some(now),
+                (false, Some(since)) => {
+                    if let Some(deadline) = run.idle_deadline.as_mut() {
+                        *deadline = deadline
+                            .checked_add(now.saturating_duration_since(since))
+                            .unwrap_or(*deadline);
+                    }
+                    run.idle_paused_since = None;
+                }
+                _ => {}
+            }
+            !paused && run.idle_deadline.is_some_and(|deadline| now >= deadline)
+        };
+        if due {
+            if let Some(run) = self.active_run.as_mut() {
+                run.idle_deadline = None;
+            }
+            self.request_session_close();
+        }
     }
 
     /// How long the toast on screen has been queued, if there is one.

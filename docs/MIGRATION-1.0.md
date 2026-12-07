@@ -241,10 +241,13 @@ for moving between machines / a second backup. See `pmp snapshot --help`.
 
 No migration needed. `config.toml` is optional; unknown keys/wrong types are
 ignored with warnings; previously-existing keys keep meaning. 1.0.0 **adds**
-`[mcp]`, `[database]`, `[logging]`, `[agents.<name>]`, `[appearance.*]`
+`[mcp]`, `[agent]`, `[database]`, `[logging]`, `[agents.<name>]`,
+`[appearance.*]`
 (0.6.x already had `[appearance]`/`[database]`/`[logging]` partially —
 `pmp config list` shows what's effective; `pmp config` can rewrite preserving
-comments). Env overrides unchanged + new `PMP_MCP_TIMEOUT_SECS`. `theme.toml`
+comments). Env overrides unchanged + new `PMP_MCP_TIMEOUT_SECS` and
+`PMP_AGENT_IDLE_TIMEOUT_SECS` (the 120 s idle close of a finished agent session
+is new; set `[agent] idle_timeout_secs = 0` to keep the old behavior). `theme.toml`
 still works. **`pmp agents setup`** creates `[agents.*]`. Keep credentials
 in `agents.<name>.env`, `0600`, untracked. See
 [CONFIGURATION.md](CONFIGURATION.md).

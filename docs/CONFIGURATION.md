@@ -76,6 +76,9 @@ retry_max_delay_ms = 250 # backoff ceiling; >0
 [mcp]
 timeout_secs = 30        # deadline for ONE MCP repository operation; >0
 
+[agent]
+idle_timeout_secs = 120  # close a finished session after this idle time; 0 = off
+
 [logging]
 level = "warn"           # trace | debug | info | warn | error (case-insens.)
 file = "pmp.log"         # relative to logs dir, or absolute; "" disables
@@ -102,6 +105,7 @@ model = "sonnet-4.5"             # optional default model
 | `database.retry_base_delay_ms` | u64 | `10` | `0` → default. `PMP_DB_RETRY_BASE_DELAY_MS`. |
 | `database.retry_max_delay_ms` | u64 | `250` | `0` → default. `PMP_DB_RETRY_MAX_DELAY_MS`. |
 | `mcp.timeout_secs` | u64 | `30` | `0` → default. `PMP_MCP_TIMEOUT_SECS`. |
+| `agent.idle_timeout_secs` | u64 | `120` | Auto-close of a session waiting for a reply; `0` disables it. `PMP_AGENT_IDLE_TIMEOUT_SECS`. |
 | `logging.level` | string | `warn` | `trace/debug/info/warn/error`, case-insensitive, trimmed; invalid → keep previous. `PMP_LOG`. |
 | `logging.file` | string | `pmp.log` | empty → no file logging; `PMP_LOG_FILE`. |
 | `agents.<name>.command` | string | — | **required**; trimmed; empty → profile skipped. |
@@ -149,6 +153,7 @@ each value: `default`, `config.toml`, `theme.toml`, `environment`.
 | `PMP_DB_RETRY_BASE_DELAY_MS` | `database.retry_base_delay_ms` | invalid → keep. |
 | `PMP_DB_RETRY_MAX_DELAY_MS` | `database.retry_max_delay_ms` | invalid → keep. |
 | `PMP_MCP_TIMEOUT_SECS` | `mcp.timeout_secs` | positive int, invalid → keep. |
+| `PMP_AGENT_IDLE_TIMEOUT_SECS` | `agent.idle_timeout_secs` | int; `0` disables, invalid → keep. |
 | `PMP_LOG` | `logging.level` | invalid → keep. |
 | `PMP_LOG_FILE` | `logging.file` | name. |
 | `XDG_CONFIG_HOME` | config dir | `$XDG_CONFIG_HOME/pmp/...`. |
@@ -367,8 +372,9 @@ running|finished|failed|cancelled, started_at, finished_at, stop_reason,
 summary, transcript_path`), cascade-deleted with its task. A row covers one
 **session**, not one turn: it is created before the first prompt, stays
 `running` across follow-ups while the TUI keeps the session open, and closes
-once (explicit **Ctrl+d**, a failed connection or leaving the TUI) with a single
-**closing note** on the task in the same transaction;
+once (**Ctrl+d** anywhere, the **120 s idle timeout**, a failed connection or
+leaving the TUI) with a single **closing note** on the task in the same
+transaction;
 **closing a run never changes task status**; retrying `finish` is safe, so the
 note is never duplicated. The note is deterministic and brief (at most 2 KiB):
 it prefers the `pmp-summary` block the implementation prompt asks the agent to

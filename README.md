@@ -177,10 +177,19 @@ to **waiting reply** and you can keep the conversation. Press **i** to write a
 follow-up; **Enter** sends it immediately when the session is idle or queues it
 while the agent is still working, and PMP sends the queue in order as each turn
 ends. **Ctrl+x** asks the agent to stop the current turn without closing the
-session, and **Ctrl+d** closes the session explicitly (PMP cancels the running
-turn, reaps the process and writes the closing note once). The status strip and
-the panel distinguish *starting*, *running*, *waiting permission*, *waiting
-reply*, *cancelling* and the closed session.
+session, and **Ctrl+d** closes it explicitly from the panel or from the status
+strip (PMP cancels a running turn, reaps the process and writes the closing
+note once). A session that finishes a turn and waits for a reply closes itself
+after **120 s idle** by default; set `[agent] idle_timeout_secs` to change it or
+to `0` to disable it. Any typed draft or a focused composer pauses the
+countdown and resumes it with the time that was left, **o** keeps that wait
+open, and sending a follow-up cancels it. The
+strip shows the remaining time. If you start another task while the session is
+waiting, PMP asks before closing it and continuing; a session that is still
+running a turn is never closed behind your back. The status strip and the panel
+distinguish *starting*, *running*, *waiting permission*, *waiting reply*,
+*cancelling* and the closed session, and closing an idle session keeps its
+worktree and branch for review.
 
 PMP does not change the task status again: the agent may have marked the task
 done through MCP after its own verification, and the final review stays with
@@ -321,6 +330,9 @@ retry_max_delay_ms = 250
 
 [mcp]
 timeout_secs = 30    # deadline for one MCP repository operation
+
+[agent]
+idle_timeout_secs = 120  # close a finished session after this idle time; 0 = off
 
 [logging]
 level = "warn"       # trace | debug | info | warn | error

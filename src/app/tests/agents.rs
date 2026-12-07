@@ -1237,3 +1237,235 @@ fn clean_agent_app() -> (Arc<StubRepository>, App, tempfile::TempDir, i64) {
     let (repo, app, task_id, workspace) = ready_app(&[("claude", "true")]);
     (repo, app, workspace, task_id)
 }
+
+/// Sends a task to an agent and leaves the session waiting for a reply.
+fn waiting_app(
+    timeout: std::time::Duration,
+) -> (
+    Arc<StubRepository>,
+    App,
+    i64,
+    SessionId,
+    Arc<std::sync::atomic::AtomicU64>,
+    tempfile::TempDir,
+) {
+    let (repo, mut app, task_id, workspace) = ready_app(&[("claude", "unused")]);
+    let clock = manual_clock(&mut app);
+    app.set_agent_idle_timeout(timeout);
+    app.dispatch(Action::ImplementTask { task_id });
+    let session = SessionId::new("sess-1");
+    app.agent_session_started(session.clone(), None);
+    let _ = app.take_agent_request();
+    app.finish_agent_turn(&finished(task_id, &session, 7, "Done."));
+    (repo, app, task_id, session, clock, workspace)
+}
+
+#[test]
+fn an_idle_session_closes_when_its_timeout_expires() {
+    let (_repo, mut app, _task_id, session, clock, _workspace) =
+        waiting_app(std::time::Duration::from_secs(10));
+
+    set_millis(&clock, 9_999);
+    app.tick();
+    assert_eq!(app.take_session_close(), None, "not yet");
+
+    set_millis(&clock, 10_000);
+    app.tick();
+    assert_eq!(app.take_session_close(), Some(session.clone()));
+    assert!(!app.can_reply(), "the closing session takes no follow-ups");
+
+    // Ticking again and closing a session that is already gone stays
+    // idempotent: no second close request and no second run.
+    app.tick();
+    assert_eq!(app.take_session_close(), None);
+    app.agent_session_missing(&session);
+    assert!(app.agent_run().is_none());
+    assert!(app.take_agent_request().is_none());
+}
+
+#[test]
+fn a_zero_timeout_keeps_the_session_open() {
+    let (_repo, mut app, _task_id, _session, clock, _workspace) =
+        waiting_app(std::time::Duration::ZERO);
+
+    set_millis(&clock, 60 * 60 * 1000);
+    app.tick();
+    assert_eq!(app.take_session_close(), None);
+    assert!(app.can_reply());
+}
+
+#[test]
+fn a_focused_composer_or_a_draft_pauses_the_countdown() {
+    let (_repo, mut app, _task_id, _session, clock, _workspace) =
+        waiting_app(std::time::Duration::from_secs(10));
+
+    assert!(app.handle_agent_key(KeyCode::Char('i'), KeyModifiers::NONE));
+    for character in "half a thought".chars() {
+        app.handle_agent_key(KeyCode::Char(character), KeyModifiers::NONE);
+    }
+    set_millis(&clock, 5_000);
+    app.tick();
+
+    for millis in [9_000, 20_000] {
+        set_millis(&clock, millis);
+        app.tick();
+        assert_eq!(app.take_session_close(), None, "paused at {millis}");
+    }
+
+    // Clear the draft and leave the composer: the countdown resumes where it
+    // stopped instead of restarting, so the user keeps the time already used.
+    for _ in 0.."half a thought".chars().count() {
+        app.handle_agent_key(KeyCode::Backspace, KeyModifiers::NONE);
+    }
+    app.handle_agent_key(KeyCode::Esc, KeyModifiers::NONE);
+    set_millis(&clock, 25_000);
+    app.tick();
+    assert_eq!(app.take_session_close(), None, "the deadline moved to 35s");
+
+    set_millis(&clock, 35_000);
+    app.tick();
+    assert!(app.take_session_close().is_some());
+}
+
+#[test]
+fn a_follow_up_cancels_the_idle_countdown() {
+    let (_repo, mut app, _task_id, _session, clock, _workspace) =
+        waiting_app(std::time::Duration::from_secs(10));
+
+    app.handle_agent_key(KeyCode::Char('i'), KeyModifiers::NONE);
+    for character in "keep going".chars() {
+        app.handle_agent_key(KeyCode::Char(character), KeyModifiers::NONE);
+    }
+    app.handle_agent_key(KeyCode::Enter, KeyModifiers::NONE);
+    assert!(app.take_follow_up().is_some());
+
+    set_millis(&clock, 60_000);
+    app.tick();
+    assert_eq!(app.take_session_close(), None);
+    assert_eq!(app.agent_run().unwrap().state, AgentRunState::Running);
+}
+
+#[test]
+fn keeping_the_session_open_disables_its_countdown() {
+    let (_repo, mut app, _task_id, _session, clock, _workspace) =
+        waiting_app(std::time::Duration::from_secs(10));
+
+    assert!(app.handle_agent_key(KeyCode::Char('o'), KeyModifiers::NONE));
+    let view = app.agent_panel_view().unwrap();
+    let idle = view
+        .active
+        .unwrap()
+        .idle
+        .expect("the idle state is visible");
+    assert!(idle.keep_open);
+
+    // The same action works from the strip, without opening the detail.
+    app.handle_agent_key(KeyCode::Esc, KeyModifiers::NONE);
+    assert!(app.handle_agent_key(KeyCode::Char('o'), KeyModifiers::NONE));
+
+    set_millis(&clock, 60_000);
+    app.tick();
+    assert_eq!(app.take_session_close(), None);
+    assert!(app.can_reply());
+}
+
+#[test]
+fn an_idle_session_can_be_closed_from_outside_its_detail() {
+    let (_repo, mut app, _task_id, session, _clock, _workspace) =
+        waiting_app(std::time::Duration::from_secs(10));
+
+    assert!(app.handle_agent_key(KeyCode::Esc, KeyModifiers::NONE));
+    assert!(!app.is_agent_panel_open());
+    assert!(app.handle_agent_key(KeyCode::Char('d'), KeyModifiers::CONTROL));
+
+    assert_eq!(app.take_session_close(), Some(session));
+}
+
+#[test]
+fn a_permission_or_a_queued_follow_up_never_triggers_the_idle_close() {
+    let (_repo, mut app, _task_id, _session, clock, _workspace) =
+        waiting_app(std::time::Duration::from_secs(10));
+
+    app.active_run.as_mut().unwrap().state = AgentRunState::WaitingPermission;
+    set_millis(&clock, 60_000);
+    app.tick();
+    assert_eq!(app.take_session_close(), None);
+
+    let run = app.active_run.as_mut().unwrap();
+    run.state = AgentRunState::Running;
+    run.queued = 1;
+    app.tick();
+    assert_eq!(app.take_session_close(), None);
+}
+
+#[test]
+fn starting_another_task_from_a_waiting_session_asks_first() {
+    let (repo, mut app, task_id, session, _clock, _workspace) =
+        waiting_app(std::time::Duration::from_secs(10));
+    let task = repo.get_task(task_id).unwrap();
+    let next = repo
+        .create_task(
+            task.project_id,
+            task.version_id,
+            "Implement C24",
+            "## Context\n\nctx\n\n## Requirements\n\nreq\n\n## Benefits\n\nben",
+            Status::Todo,
+            Priority::Medium,
+        )
+        .unwrap()
+        .id
+        .unwrap();
+
+    app.dispatch(Action::ImplementTask { task_id: next });
+    let question = app.agent_confirmation().expect("the user must decide");
+    assert!(question.contains(&format!("#{next}")), "{question}");
+    assert_eq!(app.agent_run().unwrap().task_id, task_id);
+
+    assert!(app.handle_agent_key(KeyCode::Char('y'), KeyModifiers::NONE));
+    assert_eq!(app.take_session_close(), Some(session.clone()));
+    assert!(
+        app.take_agent_request().is_none(),
+        "the next run waits for the close"
+    );
+
+    app.agent_session_closed(&crate::tui::events::AgentSessionClosed {
+        session,
+        task_id,
+        status: AgentRunStatus::Finished,
+        summary: "closed".to_string(),
+        turns: 1,
+    });
+    let active = app.agent_run().expect("the queued task starts");
+    assert_eq!(active.task_id, next);
+    assert_eq!(active.state, AgentRunState::Starting);
+    assert_eq!(app.take_agent_request().unwrap().prepared.task_id, next);
+}
+
+#[test]
+fn starting_another_task_while_the_agent_works_is_refused() {
+    let (repo, mut app, task_id, _session, _clock, _workspace) =
+        waiting_app(std::time::Duration::from_secs(10));
+    app.active_run.as_mut().unwrap().state = AgentRunState::Running;
+    let task = repo.get_task(task_id).unwrap();
+    let next = repo
+        .create_task(
+            task.project_id,
+            task.version_id,
+            "Implement C25",
+            "ctx",
+            Status::Todo,
+            Priority::Medium,
+        )
+        .unwrap()
+        .id
+        .unwrap();
+
+    app.dispatch(Action::ImplementTask { task_id: next });
+
+    assert!(app.agent_confirmation().is_none());
+    assert!(
+        app.error()
+            .is_some_and(|error| error.contains("in progress"))
+    );
+    assert_eq!(app.agent_run().unwrap().task_id, task_id);
+}

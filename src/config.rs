@@ -24,6 +24,9 @@
 //! [mcp]
 //! timeout_secs = 30
 //!
+//! [agent]
+//! idle_timeout_secs = 120   # 0 keeps finished sessions open until Ctrl+d
+//!
 //! [logging]
 //! level = "warn"       # trace | debug | info | warn | error
 //! file = "pmp.log"     # relative to the logs directory; empty disables it
@@ -40,8 +43,8 @@
 //! 2. The legacy `~/.config/pmp/theme.toml` (palette and color overrides).
 //! 3. `config.toml`.
 //! 4. The environment (`NO_COLOR`, `PMP_THEME`, `PMP_ASCII`,
-//!    `PMP_REDUCED_MOTION`, `PMP_DB_*`, `PMP_MCP_TIMEOUT_SECS`, `PMP_LOG`,
-//!    `PMP_LOG_FILE`).
+//!    `PMP_REDUCED_MOTION`, `PMP_DB_*`, `PMP_MCP_TIMEOUT_SECS`,
+//!    `PMP_AGENT_IDLE_TIMEOUT_SECS`, `PMP_LOG`, `PMP_LOG_FILE`).
 //!
 //! [`Config::load`] reads the files and the environment once, at startup. The
 //! TUI, the MCP server and the repository receive the resolved values, so no
@@ -70,6 +73,12 @@ pub const DEFAULT_MCP_TIMEOUT: Duration = Duration::from_secs(30);
 /// Environment variable that overrides the MCP timeout, in seconds.
 pub const MCP_TIMEOUT_ENV: &str = "PMP_MCP_TIMEOUT_SECS";
 
+/// How long a finished turn waits for a follow-up before the session closes.
+pub const DEFAULT_AGENT_IDLE_TIMEOUT: Duration = Duration::from_secs(120);
+
+/// Environment variable that overrides `[agent] idle_timeout_secs`.
+pub const AGENT_IDLE_TIMEOUT_ENV: &str = "PMP_AGENT_IDLE_TIMEOUT_SECS";
+
 /// Logging level used when the file does not set a valid one.
 pub const DEFAULT_LOG_LEVEL: &str = "warn";
 
@@ -94,6 +103,8 @@ pub struct Config {
     pub appearance: AppearanceConfig,
     pub database: DatabaseConfig,
     pub mcp: McpConfig,
+    /// Lifecycle of the interactive ACP sessions.
+    pub agent: AgentConfig,
     pub logging: LoggingConfig,
     /// Agent profiles usable by the ACP client, keyed by profile name.
     pub agents: BTreeMap<String, AgentProfile>,
@@ -133,6 +144,7 @@ impl Config {
             appearance: AppearanceConfig::resolve(raw.appearance, &legacy, &lookup),
             database: DatabaseConfig::resolve(raw.database, &lookup),
             mcp: McpConfig::resolve(raw.mcp, &lookup),
+            agent: AgentConfig::resolve(raw.agent, &lookup),
             logging: LoggingConfig::resolve(raw.logging, &lookup),
             agents: agent_profiles(raw.agents),
         }
@@ -266,6 +278,42 @@ impl McpConfig {
             }
         }
         McpConfig { timeout }
+    }
+}
+
+/// Interactive ACP session lifecycle.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct AgentConfig {
+    /// Idle time before a finished turn closes its session; `Duration::ZERO`
+    /// disables the automatic close.
+    pub idle_timeout: Duration,
+}
+
+impl Default for AgentConfig {
+    fn default() -> Self {
+        Self {
+            idle_timeout: DEFAULT_AGENT_IDLE_TIMEOUT,
+        }
+    }
+}
+
+impl AgentConfig {
+    fn resolve(raw: RawAgentConfig, lookup: &impl Fn(&str) -> Option<String>) -> AgentConfig {
+        let mut idle_timeout = raw
+            .idle_timeout_secs
+            .map(Duration::from_secs)
+            .unwrap_or(DEFAULT_AGENT_IDLE_TIMEOUT);
+        if let Some(value) = lookup(AGENT_IDLE_TIMEOUT_ENV) {
+            match value.trim().parse::<u64>() {
+                Ok(secs) => idle_timeout = Duration::from_secs(secs),
+                Err(_) => tracing::warn!(
+                    variable = AGENT_IDLE_TIMEOUT_ENV,
+                    value,
+                    "invalid value; keeping the configured timeout"
+                ),
+            }
+        }
+        AgentConfig { idle_timeout }
     }
 }
 
@@ -443,6 +491,7 @@ struct RawConfig {
     database: RawDatabase,
     mcp: RawMcp,
     logging: RawLogging,
+    agent: RawAgentConfig,
     agents: BTreeMap<String, RawAgent>,
 }
 
@@ -473,6 +522,12 @@ struct RawMcp {
 
 #[derive(Debug, Default, Deserialize)]
 #[serde(default)]
+struct RawAgentConfig {
+    idle_timeout_secs: Option<u64>,
+}
+
+#[derive(Debug, Default, Deserialize)]
+#[serde(default)]
 struct RawLogging {
     level: Option<String>,
     file: Option<String>,
@@ -490,6 +545,7 @@ struct RawAgent {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::config::AGENT_IDLE_TIMEOUT_ENV;
     use crate::db::busy::{
         BUSY_TIMEOUT_ENV, DEFAULT_ATTEMPTS, DEFAULT_BUSY_TIMEOUT, RETRY_ATTEMPTS_ENV,
         RETRY_BASE_DELAY_ENV, RETRY_MAX_DELAY_ENV,
@@ -538,6 +594,7 @@ mod tests {
         assert_eq!(config.appearance, AppearanceConfig::default());
         assert_eq!(config.database.busy, BusyOptions::default());
         assert_eq!(config.mcp.timeout, DEFAULT_MCP_TIMEOUT);
+        assert_eq!(config.agent.idle_timeout, DEFAULT_AGENT_IDLE_TIMEOUT);
         assert_eq!(config.logging.level, DEFAULT_LOG_LEVEL);
         assert_eq!(config.logging.file, None);
         assert!(config.agents.is_empty());
@@ -563,6 +620,9 @@ mod tests {
 
             [mcp]
             timeout_secs = 12
+
+            [agent]
+            idle_timeout_secs = 30
 
             [logging]
             level = "DEBUG"
@@ -593,6 +653,7 @@ mod tests {
         assert_eq!(config.database.busy.base_delay, Duration::from_millis(7));
         assert_eq!(config.database.busy.max_delay, Duration::from_millis(90));
         assert_eq!(config.mcp.timeout, Duration::from_secs(12));
+        assert_eq!(config.agent.idle_timeout, Duration::from_secs(30));
         assert_eq!(config.logging.level, "debug");
         assert_eq!(config.logging.file.as_deref(), Some("pmp.log"));
 
@@ -639,6 +700,9 @@ mod tests {
 
             [mcp]
             timeout_secs = 12
+
+            [agent]
+            idle_timeout_secs = 30
         "#;
         let env = lookup(&[
             (THEME_ENV, "default"),
@@ -650,6 +714,7 @@ mod tests {
             (RETRY_BASE_DELAY_ENV, "5"),
             (RETRY_MAX_DELAY_ENV, "80"),
             (MCP_TIMEOUT_ENV, "45"),
+            (AGENT_IDLE_TIMEOUT_ENV, "7"),
         ]);
 
         let config = Config::from_sources(Some(config_file), Some(theme_file), env);
@@ -668,6 +733,23 @@ mod tests {
         assert_eq!(config.database.busy.base_delay, Duration::from_millis(5));
         assert_eq!(config.database.busy.max_delay, Duration::from_millis(80));
         assert_eq!(config.mcp.timeout, Duration::from_secs(45));
+        assert_eq!(config.agent.idle_timeout, Duration::from_secs(7));
+    }
+
+    #[test]
+    fn zero_disables_the_agent_idle_timeout() {
+        let config = Config::from_sources(Some("[agent]\nidle_timeout_secs = 0\n"), None, no_env);
+        assert_eq!(config.agent.idle_timeout, Duration::ZERO);
+    }
+
+    #[test]
+    fn an_invalid_idle_timeout_environment_keeps_the_file_value() {
+        let file = "[agent]\nidle_timeout_secs = 15\n";
+        let env = lookup(&[(AGENT_IDLE_TIMEOUT_ENV, "soon")]);
+
+        let config = Config::from_sources(Some(file), None, env);
+
+        assert_eq!(config.agent.idle_timeout, Duration::from_secs(15));
     }
 
     #[test]
@@ -741,6 +823,7 @@ mod tests {
         assert_eq!(config.database.busy.busy_timeout, DEFAULT_BUSY_TIMEOUT);
         assert_eq!(config.database.busy.max_attempts, DEFAULT_ATTEMPTS);
         assert_eq!(config.mcp.timeout, DEFAULT_MCP_TIMEOUT);
+        assert_eq!(config.agent.idle_timeout, DEFAULT_AGENT_IDLE_TIMEOUT);
         assert_eq!(config.logging.level, DEFAULT_LOG_LEVEL);
         assert_eq!(
             config.logging.file,
