@@ -28,13 +28,21 @@ pub fn runner() -> Runner {
 }
 
 /// Every bundled migration, oldest first.
+///
+/// [`embed_migrations!`](refinery::embed_migrations) collects the files in
+/// `readdir` order, which is neither sorted nor stable across filesystems, so
+/// the list is sorted here once (refinery does the same before applying).
+/// Everything else —`latest_version`, `pending` and the backup target— relies
+/// on this order.
 pub fn bundled() -> Vec<Migration> {
-    runner().get_migrations().clone()
+    let mut migrations = runner().get_migrations().clone();
+    migrations.sort();
+    migrations
 }
 
 /// Schema version this build migrates to.
 pub fn latest_version() -> u32 {
-    bundled().last().map(Migration::version).unwrap_or(0)
+    bundled().iter().map(Migration::version).max().unwrap_or(0)
 }
 
 /// True when refinery's bookkeeping table exists, i.e. migrations ran on this
@@ -100,6 +108,14 @@ mod tests {
         let dir = tempfile::tempdir().unwrap();
         let conn = Connection::open(dir.path().join("schema.db")).unwrap();
         (dir, conn)
+    }
+
+    #[test]
+    fn bundled_migrations_are_sorted_by_version() {
+        let versions: Vec<u32> = bundled().iter().map(Migration::version).collect();
+        assert!(!versions.is_empty());
+        assert!(versions.windows(2).all(|pair| pair[0] < pair[1]));
+        assert_eq!(latest_version(), *versions.last().unwrap());
     }
 
     #[test]
