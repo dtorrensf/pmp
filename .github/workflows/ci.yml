@@ -92,7 +92,7 @@ jobs:
       # Every advisory must be fixed in the dependency tree; exceptions are
       # documented in `.cargo/audit.toml`, never passed as loose `--ignore`.
       - name: Audit dependencies
-        run: cargo audit
+        run: cargo audit --deny warnings
 
       - name: Check dependency licenses
         run: python3 .github/scripts/check-licenses.py

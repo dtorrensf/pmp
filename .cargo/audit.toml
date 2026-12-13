@@ -1,0 +1,13 @@
+# Supply-chain policy for PMP.
+#
+# `cargo audit --deny warnings` must stay clean: no vulnerabilities, no
+# unmaintained crates and no yanked versions. CI never passes `--ignore`
+# flags; a warning that cannot be fixed yet is recorded here with the reason
+# and the date by which it must be revisited, so every exception expires.
+#
+# Example:
+#   ignore = [
+#     "RUSTSEC-0000-0000", # why it does not affect PMP; revisit by 2027-01-31
+#   ]
+[advisories]
+ignore = []

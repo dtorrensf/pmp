@@ -60,11 +60,27 @@
   case. Assistant sessions use the configured agent profile and model picker
   but receive no PMP MCP server, so they cannot create or modify records.
 
+### Security
+
+- Upgrade `rusqlite` to 0.43 and `refinery` to 0.10, which move the bundled
+  SQLite to `libsqlite3-sys` 0.40 and fix RUSTSEC-2026-0459 (uninitialised
+  page-cache memory). The resulting dependency tree raises the declared
+  **MSRV to 1.92**.
+- Upgrade `rmcp` to 3.13 with `default-features = false`, fixing
+  RUSTSEC-2026-0457 and RUSTSEC-2026-0462 and dropping the unmaintained
+  `chrono` (RUSTSEC-2026-0543) from the graph. The server implements MCP
+  `2026-07-28` `subscriptions/listen` alongside the legacy
+  `resources/subscribe`, and advertises the `2026-07-28` result shape
+  (`resultType`, cache hints) to peers that request it.
+- `cargo audit --deny warnings` runs over the final lock without any ignored
+  advisory, and `.cargo/audit.toml` is the only place where a future
+  exception may be justified with a review date.
+
 ### Build
 
 * Run the test suite on Linux, macOS and Windows (R1) and keep the format,
   clippy and coverage gates on Linux. A pinned job verifies the declared
-  **Rust 1.88 MSRV**, and a supply-chain job audits advisories plus every
+  **Rust 1.92 MSRV**, and a supply-chain job audits advisories plus every
   dependency license against the AGPL-3.0 allowlist.
 
 ### Performance
