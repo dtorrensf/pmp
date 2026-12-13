@@ -4,7 +4,7 @@
   <p><strong>Manage your projects and tasks from the terminal with style and efficiency.</strong></p>
 
   [![License: AGPL 3.0](https://img.shields.io/badge/License-AGPL_3.0-blue.svg)](LICENSE)
-  [![Rust](https://img.shields.io/badge/Rust-1.88%2B-orange.svg)](https://www.rust-lang.org/)
+  [![Rust](https://img.shields.io/badge/Rust-1.92%2B-orange.svg)](https://www.rust-lang.org/)
 </div>
 
 ---
@@ -48,7 +48,7 @@ With PMP, you get a local, blazing-fast, keyboard-driven project manager powered
 
 Install the `pmp` binary with Cargo. You need:
 
-- **Rust 1.88 or newer**. Edition 2024 needs 1.85, but the UI dependency tree (ratatui 0.30) raises the minimum to 1.88; the CI checks it with a pinned job. [rustup](https://rustup.rs/) is the usual way to get it.
+- **Rust 1.92 or newer**. Edition 2024 needs 1.85, but the dependency tree raises the minimum to 1.92: ratatui 0.30 for the TUI, and rusqlite 0.43 with refinery 0.10 for the embedded SQLite and its migrations. The CI checks it with a pinned job. [rustup](https://rustup.rs/) is the usual way to get it.
 - A **C compiler**, because `rusqlite` builds embedded SQLite: `build-essential` on Linux, Xcode Command Line Tools on macOS, and Visual Studio Build Tools on Windows.
 
 `cargo install --git` uses your active toolchain and does **not** apply `rust-toolchain.toml`. The **1.98.1** pin is for contributors and CI.

@@ -42,7 +42,14 @@ pub fn bundled() -> Vec<Migration> {
 
 /// Schema version this build migrates to.
 pub fn latest_version() -> u32 {
-    bundled().iter().map(Migration::version).max().unwrap_or(0)
+    bundled().iter().map(migration_version).max().unwrap_or(0)
+}
+
+/// refinery 0.10 widened `SchemaVersion` to `i32`; PMP's versions are the
+/// positive numeric prefixes of the migration files, so the conversion back to
+/// the `u32` used by the rest of the app is lossless.
+fn migration_version(migration: &Migration) -> u32 {
+    u32::try_from(migration.version()).unwrap_or(0)
 }
 
 /// True when refinery's bookkeeping table exists, i.e. migrations ran on this
@@ -62,7 +69,7 @@ pub fn applied_version(conn: &mut Connection) -> Result<u32, AppError> {
         return Ok(0);
     }
     let applied = runner().get_applied_migrations(conn).map_err(error)?;
-    Ok(applied.iter().map(Migration::version).max().unwrap_or(0))
+    Ok(applied.iter().map(migration_version).max().unwrap_or(0))
 }
 
 /// Migrations bundled in this build but not applied to `conn` yet, oldest
@@ -75,11 +82,11 @@ pub fn pending(conn: &mut Connection) -> Result<Vec<Migration>, AppError> {
         .get_applied_migrations(conn)
         .map_err(error)?
         .into_iter()
-        .map(|migration| migration.version())
+        .map(|migration| migration_version(&migration))
         .collect();
     Ok(bundled()
         .into_iter()
-        .filter(|migration| !applied.contains(&migration.version()))
+        .filter(|migration| !applied.contains(&migration_version(migration)))
         .collect())
 }
 
@@ -112,7 +119,7 @@ mod tests {
 
     #[test]
     fn bundled_migrations_are_sorted_by_version() {
-        let versions: Vec<u32> = bundled().iter().map(Migration::version).collect();
+        let versions: Vec<u32> = bundled().iter().map(migration_version).collect();
         assert!(!versions.is_empty());
         assert!(versions.windows(2).all(|pair| pair[0] < pair[1]));
         assert_eq!(latest_version(), *versions.last().unwrap());
@@ -145,12 +152,16 @@ mod tests {
             .unwrap();
         assert_eq!(applied_version(&mut conn).unwrap(), 6);
         let pending = pending(&mut conn).unwrap();
-        assert!(pending.iter().all(|migration| migration.version() > 6));
+        assert!(
+            pending
+                .iter()
+                .all(|migration| migration_version(migration) > 6)
+        );
         assert_eq!(
             pending.len(),
             bundled()
                 .iter()
-                .filter(|migration| migration.version() > 6)
+                .filter(|migration| migration_version(migration) > 6)
                 .count()
         );
     }
