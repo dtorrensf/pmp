@@ -862,6 +862,9 @@ fn a_catalog_conflict_is_shown_by_a_dry_run_without_writing() {
 
 // --- setup + test integration (C15) ----------------------------------------
 
+// Every caller below is Unix-only, so the helper is too: otherwise the Windows
+// CI job fails the build on dead code.
+#[cfg(unix)]
 fn setup_verified(
     config: &Config,
     config_file: &Path,

@@ -3,9 +3,14 @@
 //! Process lifecycle tests: a profile that cannot start, a child that exits
 //! on its own, and a client that is dropped without an orderly shutdown.
 
+// Only the Unix-only lifecycle tests below need these, and CI compiles the
+// suite for Windows too with warnings denied.
+#[cfg(unix)]
 use std::time::Duration;
 
-use crate::acp::{AcpClient, AcpEvent};
+use crate::acp::AcpClient;
+#[cfg(unix)]
+use crate::acp::AcpEvent;
 use crate::config::AgentProfile;
 use crate::domain::error::ErrorCode;
 

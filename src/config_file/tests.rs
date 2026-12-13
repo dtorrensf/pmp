@@ -202,8 +202,10 @@ fn conflicts_can_be_rejected_preserved_or_replaced() {
     let error = rejected.expect_err("a differing profile is a conflict");
     assert!(error.contains("'sim'"), "{error}");
     assert!(error.contains("already exists"), "{error}");
+    // The value is quoted in TOML and a path never is, so this cannot trip on a
+    // directory whose name happens to contain it (macOS uses `/var/folders/...`).
     assert!(
-        !error.contains("old"),
+        !error.contains("\"old\""),
         "the conflict must not echo values:\n{error}"
     );
     assert_eq!(read(&config_file), original);

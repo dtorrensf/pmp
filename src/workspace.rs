@@ -159,6 +159,22 @@ pub fn check_ready(dir: &Path) -> Result<PathBuf, AppError> {
     Ok(root)
 }
 
+/// `path` with its deepest existing ancestor resolved, so two spellings of the
+/// same directory compare equal: macOS reports `/private/var/...` for a
+/// `/var/...` directory, and a symlink inside a project points elsewhere than
+/// it reads. Components that do not exist yet are kept as they are, because the
+/// worktrees directory is only created once the check has passed.
+fn resolved(path: &Path) -> PathBuf {
+    let absolute = std::path::absolute(path).unwrap_or_else(|_| path.to_path_buf());
+    for ancestor in absolute.ancestors() {
+        if let Ok(canonical) = ancestor.canonicalize() {
+            let rest = absolute.strip_prefix(ancestor).unwrap_or(Path::new(""));
+            return canonical.join(rest);
+        }
+    }
+    absolute
+}
+
 /// Creates the worktree and branch of one run from the checkout's HEAD.
 ///
 /// `worktrees_dir` must live outside the checkout. Both names embed the run id,
@@ -172,7 +188,7 @@ pub fn create(
 ) -> Result<Workspace, AppError> {
     ensure_clean(root)?;
     let base_commit = head_commit(root)?;
-    if worktrees_dir.starts_with(root) {
+    if resolved(worktrees_dir).starts_with(resolved(root)) {
         return Err(AppError::Validation(format!(
             "the worktree directory '{}' is inside the checkout '{}'; PMP keeps worktrees outside the project",
             worktrees_dir.display(),
@@ -476,6 +492,24 @@ mod tests {
             Err(AppError::Validation(message)) if message.contains("inside the checkout")
         ));
         assert!(!branch_exists(&root, "pmp/task-1-run-1"));
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn create_refuses_a_worktree_inside_the_checkout_through_a_symlink() {
+        let (_temp, root, _worktrees) = fixture();
+        // The trap macOS sets for the plain check: a temporary directory reads
+        // as `/var/...` while Git reports `/private/var/...`. A symlink is the
+        // same aliasing on any Unix.
+        let alias = root.parent().unwrap().join("alias");
+        std::os::unix::fs::symlink(&root, &alias).unwrap();
+
+        assert!(matches!(
+            create(&root, &alias.join(".pmp-worktrees"), 1, 2),
+            Err(AppError::Validation(message)) if message.contains("inside the checkout")
+        ));
+        assert!(!root.join(".pmp-worktrees").exists());
+        assert!(!branch_exists(&root, "pmp/task-1-run-2"));
     }
 
     #[test]
