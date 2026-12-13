@@ -10,11 +10,12 @@ use rmcp::handler::server::ServerHandler;
 use rmcp::handler::server::router::tool::ToolRouter;
 use rmcp::handler::server::tool::ToolCallContext;
 use rmcp::model::{
-    CallToolRequestParams, CallToolResult, ListResourceTemplatesResult, ListResourcesResult,
-    ReadResourceRequestParams, ReadResourceResult, ResourceUpdatedNotificationParam,
-    ServerCapabilities, ServerInfo, SubscribeRequestParams, UnsubscribeRequestParams,
+    CallToolRequestParams, CallToolResponse, ListResourceTemplatesResult, ListResourcesResult,
+    ReadResourceRequestParams, ReadResourceResponse, ResourceUpdatedNotificationParam,
+    ServerCapabilities, ServerConfig, SubscribeRequestParams, SubscriptionFilter,
+    UnsubscribeRequestParams,
 };
-use rmcp::service::{Peer, RequestContext, RoleServer};
+use rmcp::service::{Peer, RequestContext, RoleServer, SubscriptionContext};
 use rmcp::{prompt_handler, tool_handler};
 
 use crate::config::DEFAULT_MCP_TIMEOUT;
@@ -54,8 +55,12 @@ pub struct PmpServer {
     pub(super) task_id: Option<i64>,
     /// When set, mutating tools are hidden and rejected.
     pub(super) read_only: bool,
-    /// Resource URIs the client subscribed to during this session.
+    /// Resource URIs the client subscribed to with the legacy `resources/subscribe`
+    /// request (protocol versions before 2026-07-28).
     subscriptions: Mutex<HashSet<String>>,
+    /// Active `subscriptions/listen` streams (protocol 2026-07-28). Each sink
+    /// filters the notifications its client asked for.
+    listeners: Mutex<Vec<rmcp::service::SubscriptionSink>>,
 }
 
 impl PmpServer {
@@ -69,6 +74,7 @@ impl PmpServer {
             task_id: None,
             read_only: false,
             subscriptions: Mutex::new(HashSet::new()),
+            listeners: Mutex::new(Vec::new()),
         }
     }
 
@@ -105,6 +111,25 @@ impl PmpServer {
     /// Tells the client that stored resources changed, then pushes the new
     /// content of the URIs it subscribed to.
     async fn notify_change(&self, peer: &Peer<RoleServer>, uris: Vec<String>) {
+        let listeners = self
+            .listeners
+            .lock()
+            .unwrap_or_else(|error| error.into_inner())
+            .clone();
+        if !listeners.is_empty() {
+            // 2026-07-28 subscriptions receive their own stream of filtered
+            // notifications; a sink silently drops what its client did not opt in to.
+            for sink in listeners {
+                let _ = sink.notify_resource_list_changed().await;
+                for uri in &uris {
+                    let _ = sink.notify_resource_updated(uri.clone()).await;
+                }
+            }
+            return;
+        }
+
+        // Legacy sessions keep the peer-level notifications of older protocol
+        // versions, which carry no subscription id.
         if let Err(error) = peer.notify_resource_list_changed().await {
             tracing::warn!(%error, "failed to send resources/list_changed");
         }
@@ -146,8 +171,35 @@ impl ServerHandler for PmpServer {
         &self,
         request: ReadResourceRequestParams,
         _context: RequestContext<RoleServer>,
-    ) -> Result<ReadResourceResult, ErrorData> {
-        self.read_resource(&request.uri).await
+    ) -> Result<ReadResourceResponse, ErrorData> {
+        self.read_resource(&request.uri)
+            .await
+            .map(ReadResourceResponse::Complete)
+    }
+
+    fn accepted_subscription_filter(
+        &self,
+        requested: &SubscriptionFilter,
+    ) -> Option<SubscriptionFilter> {
+        // The SDK intersects this with the capabilities advertised in
+        // `get_info`, so accepting the whole request here means accepting
+        // exactly what this server supports.
+        Some(requested.clone())
+    }
+
+    async fn listen(&self, context: SubscriptionContext) -> Result<(), ErrorData> {
+        let sink = context.sink().clone();
+        let id = sink.id().clone();
+        self.listeners
+            .lock()
+            .unwrap_or_else(|error| error.into_inner())
+            .push(sink);
+        context.cancelled().await;
+        self.listeners
+            .lock()
+            .unwrap_or_else(|error| error.into_inner())
+            .retain(|listener| listener.id() != &id);
+        Ok(())
     }
 
     async fn subscribe(
@@ -179,10 +231,10 @@ impl ServerHandler for PmpServer {
         &self,
         request: CallToolRequestParams,
         context: RequestContext<RoleServer>,
-    ) -> Result<CallToolResult, ErrorData> {
+    ) -> Result<CallToolResponse, ErrorData> {
         let tool = request.name.to_string();
         if self.read_only && access::is_mutating(&tool) {
-            return Self::read_only_error(&tool);
+            return Self::read_only_error(&tool).map(Into::into);
         }
 
         let arguments = request.arguments.clone();
@@ -193,7 +245,7 @@ impl ServerHandler for PmpServer {
             .call(ToolCallContext::new(self, request, context))
             .await;
 
-        if let Ok(result) = &result
+        if let Ok(CallToolResponse::Complete(result)) = &result
             && result.is_error != Some(true)
             && access::changes_data(&tool)
         {
@@ -203,7 +255,7 @@ impl ServerHandler for PmpServer {
         result
     }
 
-    fn get_info(&self) -> ServerInfo {
+    fn get_info(&self) -> ServerConfig {
         let mut capabilities = ServerCapabilities::builder()
             .enable_resources()
             .enable_tools()
@@ -237,7 +289,7 @@ Only change status for tasks you are actually working on. Use create_task only w
             );
         }
 
-        ServerInfo::new(capabilities).with_instructions(instructions)
+        ServerConfig::new(capabilities).with_instructions(instructions)
     }
 }
 

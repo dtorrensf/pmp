@@ -383,6 +383,8 @@ async fn scoped_read_only_scopes_reads_and_hides_mutations() {
 }
 
 #[tokio::test]
+// The legacy `resources/subscribe` path must keep working for older clients.
+#[allow(deprecated)]
 async fn subscription_accepts_known_uris_and_rejects_others() {
     let seed = seed();
     let mut server = scoped(&seed);
@@ -475,7 +477,7 @@ async fn get_prompt(
     let result = ServerHandler::get_prompt(running.service(), request, context).await;
     drop(client);
     drop(running);
-    result
+    result.map(completed_prompt)
 }
 
 #[tokio::test]

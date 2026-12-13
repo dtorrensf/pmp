@@ -62,14 +62,23 @@ client -> initialize                 (protocolVersion, capabilities, clientInfo)
 server <- initialize result          (protocolVersion, capabilities, serverInfo, instructions)
 client -> notifications/initialized
 client -> tools/list | tools/call | resources/list | resources/templates/list
-        | resources/read | resources/subscribe | resources/unsubscribe
+        | resources/read | subscriptions/listen        (protocol 2026-07-28)
+        | resources/subscribe | resources/unsubscribe  (legacy protocols)
         | prompts/list | prompts/get
-server <- notifications/resources/list_changed | notifications/resources/updated
+server <- notifications/subscriptions/acknowledged
+        | notifications/resources/list_changed | notifications/resources/updated
 ```
 
-- `protocolVersion`: the server speaks MCP protocol `2024-11-05` and answers
-  `initialize` accordingly.
-- `serverInfo`: `{ "name": "rmcp", "version": "2.1.0" }` in PMP 1.0.0 (the
+- `protocolVersion`: the server negotiates the version in `initialize`. It
+  echoes any of `2024-11-05`, `2025-03-26`, `2025-06-18` or `2025-11-25`, and
+  answers a newer request (including `2026-07-28`) with `2025-11-25`, the
+  newest revision that still has the handshake. Protocol `2026-07-28` is
+  reached with the inline lifecycle: a request carries its own `_meta`
+  (`io.modelcontextprotocol/protocolVersion`,
+  `io.modelcontextprotocol/clientCapabilities`, optional `clientInfo`) and the
+  server answers with the 2026-07-28 result shape (`resultType: "complete"`,
+  cache hints — `ttlMs`, `cacheScope`). Legacy peers get neither.
+- `serverInfo`: `{ "name": "rmcp", "version": "3.13.0" }` in PMP 1.0.0 (the
   MCP SDK PMP is built with). PMP's own version is what `pmp --version` and
   `pmp doctor` print; **PMP's MCP *contract* version is `1.0`**, independent
   of the SDK version.
@@ -153,7 +162,9 @@ A successful `tools/call` returns `CallToolResult`:
 
 - `content[0]` is always a text block with the value as JSON;
   `structuredContent` carries the identical value (and must match
-  `outputSchema`).
+  `outputSchema`). On protocol `2026-07-28` the result also carries
+  `"resultType": "complete"` and cache hints (`ttlMs`, `cacheScope`); legacy
+  peers receive only the envelope shown above.
 - Results that are a bare array on the text channel are wrapped as
   `{ "items": [...] }` in `structuredContent` (`list_projects`,
   `list_versions`, `list_agent_runs`); list tools that return pages use their
@@ -418,13 +429,23 @@ capped at 1 MiB.
 Read with `resources/read { uri }`. `pmp://projects/{id}/tasks` and
 `pmp://versions/{id}/tasks` return full `Task`s, not summaries.
 
-**Subscriptions** (`resources/subscribe { uri }` / `resources/unsubscribe`):
-subscribable URIs are `pmp://projects`, `pmp://projects/{id}`,
-`pmp://projects/{id}/tasks`, `pmp://projects/{id}/versions`,
-`pmp://projects/{id}/stats`, `pmp://versions/{id}/tasks`,
-`pmp://versions/{id}/summaries`, `pmp://versions/{id}/stats`,
-`pmp://summaries/{id}`; out-of-scope or unknown URIs are rejected
-(`not_found`/`invalid_params`). Subscriptions live for the session.
+**Subscriptions.** Two mechanisms, chosen by the negotiated protocol:
+
+- **Legacy (`resources/subscribe { uri }` / `resources/unsubscribe`):**
+  subscribable URIs are `pmp://projects`, `pmp://projects/{id}`,
+  `pmp://projects/{id}/tasks`, `pmp://projects/{id}/versions`,
+  `pmp://projects/{id}/stats`, `pmp://versions/{id}/tasks`,
+  `pmp://versions/{id}/summaries`, `pmp://versions/{id}/stats`,
+  `pmp://summaries/{id}`; out-of-scope or unknown URIs are rejected
+  (`not_found`/`invalid_params`). Subscriptions live for the session.
+- **Protocol `2026-07-28` (`subscriptions/listen`):** one long-lived request
+  whose `notifications` filter opts in to `resourcesListChanged` and/or lists
+  `resourceSubscriptions` URIs (the same `pmp://…` set as legacy; URIs that
+  never change are simply never notified). The server
+  acknowledges with `notifications/subscriptions/acknowledged` (the accepted
+  filter plus `io.modelcontextprotocol/subscriptionId`), streams the accepted
+  notifications with that id in `_meta`, and closes the stream with a
+  `subscriptions/listen` result when the request is cancelled.
 
 ---
 
@@ -537,9 +558,14 @@ Ctrl+C. Same error `code` strings.
 After **every successful mutating call** (`access::changes_data`), and only
 then, the server sends:
 
-1. `notifications/resources/list_changed` (always), and
+1. `notifications/resources/list_changed` (when the client opted in), and
 2. `notifications/resources/updated` for each affected URI the client
    **subscribed** to.
+
+An open `subscriptions/listen` stream (protocol `2026-07-28`) receives both,
+filtered by its accepted filter and tagged with its subscription id. Without
+such a stream, legacy `resources/subscribe` clients receive the same
+notifications at peer level.
 
 Affected URIs: `pmp://projects`, `pmp://projects/{id}`,
 `pmp://projects/{id}/tasks`, `pmp://projects/{id}/versions`,

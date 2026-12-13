@@ -13,7 +13,7 @@ crossterm = "0.29"
 dirs = "5"
 ratatui = "0.30.2"
 refinery = { version = "0.10", features = ["rusqlite"] }
-rmcp = { version = "2.1.0", default-features = false, features = ["server", "transport-io", "macros"] }
+rmcp = { version = "3.13", default-features = false, features = ["server", "transport-io", "macros"] }
 rusqlite = { version = "0.43", features = ["bundled", "functions"] }
 schemars = "1.2.1"
 serde = { version = "1", features = ["derive"] }

@@ -579,7 +579,10 @@ The server advertises `resources.listChanged` and `resources.subscribe`. After
 every successful project, version, task, note, dependency or summary change it
 sends `notifications/resources/list_changed`, plus
 `notifications/resources/updated` for the resource URIs the client subscribed
-to. This keeps a listening client in sync while it works through the tools.
+to. Legacy clients subscribe with `resources/subscribe`; clients on protocol
+`2026-07-28` open a `subscriptions/listen` stream with the URI filter and get
+the same notifications tagged with their subscription id. This keeps a
+listening client in sync while it works through the tools.
 
 **MCP 1.0 contract.** PMP 1.0.0 freezes its MCP surface: **39 tools** with
 full JSON Schemas, `annotations` (`readOnlyHint`/`destructiveHint`/

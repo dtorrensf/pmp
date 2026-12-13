@@ -19,6 +19,7 @@ async fn call_tool_dispatches_list_tasks_with_json_params() {
 
     let result = rmcp::ServerHandler::call_tool(running.service(), request, context)
         .await
+        .map(completed_tool)
         .unwrap();
     drop(client);
     drop(running);
@@ -30,6 +31,8 @@ async fn call_tool_dispatches_list_tasks_with_json_params() {
 }
 
 #[tokio::test]
+// Older clients still negotiate `resources/subscribe`.
+#[allow(deprecated)]
 async fn subscribed_resource_gets_an_updated_notification_after_a_mutation() {
     use rmcp::ServerHandler;
     use rmcp::model::SubscribeRequestParams;
@@ -71,6 +74,7 @@ async fn subscribed_resource_gets_an_updated_notification_after_a_mutation() {
     );
     let result = ServerHandler::call_tool(running.service(), request, context)
         .await
+        .map(completed_tool)
         .unwrap();
     assert_ne!(result.is_error, Some(true));
 
@@ -297,4 +301,145 @@ async fn mcp_server_e2e_lifecycle_and_list_tasks() {
     drop(writer);
     drop(reader);
     server.await.unwrap();
+}
+
+/// Opens a 2026-07-28 `subscriptions/listen` stream next to a legacy session,
+/// then checks the mutation arrives as an acknowledged, filtered notification
+/// carrying the subscription id.
+#[tokio::test]
+async fn subscriptions_listen_delivers_filtered_notifications_with_the_subscription_id() {
+    let (server, repo, pid) = seeded_server();
+    let version_id = repo.default_version_id(pid).unwrap();
+    let task = repo
+        .create_task(
+            pid,
+            version_id,
+            "Notify me",
+            "",
+            Status::Todo,
+            Priority::Low,
+        )
+        .unwrap();
+    let task_id = task.id.unwrap();
+    let uri = format!("pmp://projects/{pid}/tasks");
+    let subscribed_uri = uri.clone();
+
+    let (client, server_stream) = tokio::io::duplex(8192);
+    let running = tokio::spawn(async move {
+        rmcp::service::serve_server(server, server_stream)
+            .await
+            .expect("server should initialize")
+    });
+    let (reader, mut writer) = tokio::io::split(client);
+    let mut reader = tokio::io::BufReader::new(reader);
+
+    tokio::time::timeout(std::time::Duration::from_secs(10), async move {
+        write_json_line(
+            &mut writer,
+            &serde_json::json!({
+                "jsonrpc": "2.0",
+                "id": 1,
+                "method": "initialize",
+                "params": {
+                    "protocolVersion": "2024-11-05",
+                    "capabilities": {},
+                    "clientInfo": { "name": "test", "version": "1.0" }
+                }
+            }),
+        )
+        .await;
+        let init_response = read_json_line(&mut reader).await;
+        assert_eq!(init_response["id"], 1);
+        write_json_line(
+            &mut writer,
+            &serde_json::json!({ "jsonrpc": "2.0", "method": "notifications/initialized" }),
+        )
+        .await;
+
+        // The request declares 2026-07-28 in its own `_meta`, which selects the
+        // inline lifecycle even though the session started with `initialize`.
+        write_json_line(
+            &mut writer,
+            &serde_json::json!({
+                "jsonrpc": "2.0",
+                "id": 2,
+                "method": "subscriptions/listen",
+                "params": {
+                    "_meta": {
+                        "io.modelcontextprotocol/protocolVersion": "2026-07-28",
+                        "io.modelcontextprotocol/clientInfo": { "name": "test", "version": "1.0" },
+                        "io.modelcontextprotocol/clientCapabilities": {}
+                    },
+                    "notifications": {
+                        "resourcesListChanged": true,
+                        "resourceSubscriptions": [subscribed_uri]
+                    }
+                }
+            }),
+        )
+        .await;
+        let ack = read_json_line(&mut reader).await;
+        assert_eq!(ack["method"], "notifications/subscriptions/acknowledged");
+        assert_eq!(ack["params"]["notifications"]["resourcesListChanged"], true);
+        assert_eq!(
+            ack["params"]["notifications"]["resourceSubscriptions"],
+            serde_json::json!([uri])
+        );
+        assert_eq!(
+            ack["params"]["_meta"]["io.modelcontextprotocol/subscriptionId"],
+            2
+        );
+
+        write_json_line(
+            &mut writer,
+            &serde_json::json!({
+                "jsonrpc": "2.0",
+                "id": 3,
+                "method": "tools/call",
+                "params": {
+                    "name": "update_task_status",
+                    "arguments": { "task_id": task_id, "status": "in_progress" }
+                }
+            }),
+        )
+        .await;
+
+        let mut notifications = Vec::new();
+        let response = loop {
+            let line = read_json_line(&mut reader).await;
+            match line["method"].as_str() {
+                Some(method) => {
+                    assert_eq!(
+                        line["params"]["_meta"]["io.modelcontextprotocol/subscriptionId"], 2,
+                        "every streamed notification names its subscription"
+                    );
+                    notifications.push((method.to_string(), line["params"]["uri"].clone()));
+                }
+                None => break line,
+            }
+        };
+        assert_eq!(response["id"], 3);
+        assert_ne!(
+            response["result"]["isError"], true,
+            "the mutation should succeed: {response}"
+        );
+        assert_eq!(
+            notifications,
+            [
+                (
+                    "notifications/resources/list_changed".to_string(),
+                    serde_json::Value::Null
+                ),
+                (
+                    "notifications/resources/updated".to_string(),
+                    serde_json::json!(uri)
+                ),
+            ],
+            "the stream carries only the accepted notifications"
+        );
+    })
+    .await
+    .expect("the subscription flow should not hang");
+
+    running.abort();
 }

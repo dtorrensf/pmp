@@ -57,7 +57,7 @@ async fn get_prompt(
     let result = ServerHandler::get_prompt(running.service(), request, context).await;
     drop(client);
     drop(running);
-    result
+    result.map(completed_prompt)
 }
 
 fn prompt_text(result: &GetPromptResult) -> &str {

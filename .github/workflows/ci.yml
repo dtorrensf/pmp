@@ -89,18 +89,10 @@ jobs:
         with:
           tool: cargo-audit
 
-      # Advisories that need a major upgrade outside this task are ignored
-      # explicitly, never silently:
-      # - RUSTSEC-2026-0457 / RUSTSEC-2026-0462: rmcp OAuth and Streamable HTTP
-      #   *client* paths. PMP enables only the server and stdio transport, so
-      #   neither path is compiled or reachable; both are fixed in rmcp 3.x,
-      #   whose SDK migration is tracked separately.
-      # Everything else must stay clean.
+      # Every advisory must be fixed in the dependency tree; exceptions are
+      # documented in `.cargo/audit.toml`, never passed as loose `--ignore`.
       - name: Audit dependencies
-        run: |
-          cargo audit \
-            --ignore RUSTSEC-2026-0457 \
-            --ignore RUSTSEC-2026-0462
+        run: cargo audit
 
       - name: Check dependency licenses
         run: python3 .github/scripts/check-licenses.py

@@ -125,12 +125,7 @@ pub(super) fn json_content<T: Serialize>(value: &T) -> Result<ContentBlock, Erro
 /// Generates the `outputSchema` declared by a tool. MCP requires an object at
 /// the root; tool results that are arrays are wrapped in `{"items": [...]}`.
 pub(super) fn output_schema<T: JsonSchema + 'static>() -> Arc<JsonObject> {
-    rmcp::handler::server::tool::schema_for_output::<T>().unwrap_or_else(|error| {
-        panic!(
-            "invalid MCP output schema for {}: {error}",
-            std::any::type_name::<T>()
-        )
-    })
+    rmcp::handler::server::tool::schema_for_output::<T>()
 }
 
 /// Converts a tool result to the object stored in `structuredContent`.

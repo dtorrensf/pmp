@@ -26,7 +26,10 @@ use std::sync::Arc;
 
 use rmcp::ErrorData;
 use rmcp::handler::server::wrapper::Parameters;
-use rmcp::model::{CallToolResult, ErrorCode, ReadResourceResult, ResourceContents};
+use rmcp::model::{
+    CallToolResponse, CallToolResult, ErrorCode, GetPromptResponse, GetPromptResult,
+    ReadResourceResult, ResourceContents,
+};
 
 use crate::application::tasks::TaskSummary;
 use crate::db::repository::{
@@ -106,6 +109,23 @@ fn tool_error_info(result: &CallToolResult) -> serde_json::Value {
     serde_json::from_str(&raw).expect("structured block should be json")
 }
 
+/// Unwraps a completed `tools/call` response. PMP tools never ask the client
+/// for extra input, so an MRTR round-trip would be a bug in the server.
+fn completed_tool(response: CallToolResponse) -> CallToolResult {
+    match response {
+        CallToolResponse::Complete(result) => result,
+        other => panic!("expected a completed tool response, got {other:?}"),
+    }
+}
+
+/// Unwraps a completed `prompts/get` response.
+fn completed_prompt(response: GetPromptResponse) -> GetPromptResult {
+    match response {
+        GetPromptResponse::Complete(result) => result,
+        other => panic!("expected a completed prompt response, got {other:?}"),
+    }
+}
+
 /// Runs one tool through the real `ServerHandler::call_tool` entry point, so
 /// the access guard, read-only rejection and notifications are exercised.
 async fn call_tool(
@@ -125,7 +145,7 @@ async fn call_tool(
     let result = rmcp::ServerHandler::call_tool(running.service(), request, context).await;
     drop(client);
     drop(running);
-    result
+    result.map(completed_tool)
 }
 
 fn tool_text(result: CallToolResult) -> String {

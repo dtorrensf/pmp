@@ -3,6 +3,7 @@ source: src/mcp/server/tests/resources.rs
 expression: result
 ---
 {
+  "resultType": "complete",
   "contents": [
     {
       "uri": "pmp://projects",
