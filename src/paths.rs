@@ -1,24 +1,27 @@
 // Copyright (C) 2026 Diego Torréns Farias
 // SPDX-License-Identifier: AGPL-3.0-or-later
-//! Filesystem locations, resolved once from the XDG directories.
+//! Filesystem locations, resolved once at startup.
 //!
 //! One [`Paths`] value is built in the composition root and passed to the
 //! repository, the logger and `pmp doctor`, so every component agrees on where
 //! the configuration, the database and the logs live.
 
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 
 use anyhow::Context;
 
 use crate::config::CONFIG_FILE;
+
+/// Environment variable that overrides the complete PMP data directory.
+pub const PMP_DATA_DIR_ENV: &str = "PMP_DATA_DIR";
 
 /// Every path PMP reads or writes.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Paths {
     /// `~/.config/pmp/config.toml`; `None` when no config directory is known.
     pub config_file: Option<PathBuf>,
-    /// `~/.local/share/pmp`, holding the database, its backups, the exports
-    /// and the logs.
+    /// `~/.local/share/pmp` (or the platform equivalent), holding the database,
+    /// its backups, the exports and the logs.
     pub data_dir: PathBuf,
     /// `~/.local/share/pmp/logs`, where the structured logs are written.
     pub logs_dir: PathBuf,
@@ -30,11 +33,10 @@ pub struct Paths {
 }
 
 impl Paths {
-    /// Resolves the XDG directories for this process.
+    /// Resolves the platform directories for this process.
     pub fn discover() -> anyhow::Result<Self> {
-        let data_dir = dirs::data_dir()
-            .context("locate data directory")?
-            .join("pmp");
+        let override_dir = std::env::var_os(PMP_DATA_DIR_ENV);
+        let data_dir = resolve_data_dir(override_dir.as_deref().map(Path::new), dirs::data_dir())?;
         Ok(Self {
             config_file: dirs::config_dir().map(|dir| dir.join(CONFIG_FILE)),
             logs_dir: data_dir.join("logs"),
@@ -60,5 +62,50 @@ impl Paths {
             worktrees_dir: data_dir.join("worktrees"),
             data_dir,
         }
+    }
+}
+
+/// Picks the data directory from an explicit `PMP_DATA_DIR` override or the
+/// platform data directory. Pure so tests never need to mutate the process
+/// environment.
+fn resolve_data_dir(
+    override_dir: Option<&Path>,
+    platform_data_dir: Option<PathBuf>,
+) -> anyhow::Result<PathBuf> {
+    if let Some(dir) = override_dir.filter(|dir| !dir.as_os_str().is_empty()) {
+        return Ok(dir.to_path_buf());
+    }
+    platform_data_dir
+        .map(|dir| dir.join("pmp"))
+        .context("locate data directory")
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn an_override_uses_the_complete_data_directory() {
+        let resolved = resolve_data_dir(
+            Some(Path::new("/custom/pmp-data")),
+            Some(PathBuf::from("/home/me/.local/share")),
+        )
+        .unwrap();
+        assert_eq!(resolved, PathBuf::from("/custom/pmp-data"));
+    }
+
+    #[test]
+    fn an_empty_override_falls_back_to_the_platform_data_directory() {
+        let resolved = resolve_data_dir(
+            Some(Path::new("")),
+            Some(PathBuf::from("/home/me/.local/share")),
+        )
+        .unwrap();
+        assert_eq!(resolved, PathBuf::from("/home/me/.local/share/pmp"));
+    }
+
+    #[test]
+    fn a_missing_override_and_platform_directory_is_an_error() {
+        assert!(resolve_data_dir(None, None).is_err());
     }
 }

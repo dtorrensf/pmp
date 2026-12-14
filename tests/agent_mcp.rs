@@ -312,10 +312,10 @@ async fn an_acp_agent_uses_the_injected_scoped_pmp_mcp_server() {
             task_id.to_string()
         ])
     );
-    assert_eq!(server["env"][0]["name"], "XDG_DATA_HOME");
+    assert_eq!(server["env"][0]["name"], "PMP_DATA_DIR");
     assert_eq!(
         server["env"][0]["value"],
-        data_dir.parent().unwrap().to_string_lossy().as_ref()
+        data_dir.to_string_lossy().as_ref()
     );
 
     let prompt: Value =

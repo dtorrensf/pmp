@@ -106,7 +106,8 @@ Environment (wins over the files):
   PMP_LOG          Log level: trace, debug, info, warn, error
   PMP_LOG_FILE     Log file name (relative to the logs directory)
   XDG_CONFIG_HOME  Config directory base
-  XDG_DATA_HOME    Data directory base
+  PMP_DATA_DIR     Complete data directory (default: platform data dir/pmp)
+  XDG_DATA_HOME    Data directory base (Linux fallback when PMP_DATA_DIR is unset)
 
 Safe upgrade from 0.6.x:
   Stop PMP; back up ~/.local/share/pmp (and pmp.db); `pmp snapshot export`;

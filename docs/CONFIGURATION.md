@@ -35,15 +35,16 @@ See also: [MCP contract](MCP-1.0.md) · [Migration from 0.6.x](MIGRATION-1.0.md)
 |---|---|
 | `~/.config/pmp/config.toml` | everything below; `$XDG_CONFIG_HOME/pmp/config.toml` when `XDG_CONFIG_HOME` is set. `pmp config path` prints it. |
 | `~/.config/pmp/theme.toml` | legacy palette file, still honored below `config.toml`. |
-| `~/.local/share/pmp/` | data dir; `$XDG_DATA_HOME/pmp`. Holds `pmp.db`, `backups/`, `exports/`, `runs/`, `worktrees/`, `logs/`. |
+| `~/.local/share/pmp/` | data dir: `$PMP_DATA_DIR` when set; otherwise the platform data dir joined with `pmp` (`$XDG_DATA_HOME/pmp` on Linux, `~/Library/Application Support/pmp` on macOS, `%APPDATA%\pmp` on Windows). Holds `pmp.db`, `backups/`, `exports/`, `runs/`, `worktrees/`, `logs/`. |
 | `~/.local/share/pmp/pmp.db` | shared SQLite store (WAL). Never edit directly; use MCP/tools. |
 | `~/.local/share/pmp/backups/` | automatic pre-migration backups; snapshot default output is `exports/`. |
 | `~/.local/share/pmp/runs/` | per-session JSONL transcripts (`<run id>.jsonl`, versioned envelopes), restrictive permissions. |
 | `~/.local/share/pmp/worktrees/` | one Git worktree per agent run (`run-<run id>`), created from the project checkout's HEAD. Kept after the run for review; removed only by `pmp task cleanup` or the TUI. Never inside a project checkout. |
 | `~/.local/share/pmp/logs/` | `pmp.log` (+ `pmp.log.1`, rotates at 4 MiB). |
 
-Paths are resolved once at startup from XDG; components never re-read the
-environment. `pmp` creates the data directory on first start.
+Paths are resolved once at startup from `PMP_DATA_DIR` and the platform
+configuration/data directories; components never re-read the environment.
+`pmp` creates the data directory on first start.
 
 ---
 
@@ -157,7 +158,8 @@ each value: `default`, `config.toml`, `theme.toml`, `environment`.
 | `PMP_LOG` | `logging.level` | invalid → keep. |
 | `PMP_LOG_FILE` | `logging.file` | name. |
 | `XDG_CONFIG_HOME` | config dir | `$XDG_CONFIG_HOME/pmp/...`. |
-| `XDG_DATA_HOME` | data dir | `$XDG_DATA_HOME/pmp`. |
+| `PMP_DATA_DIR` | data dir | complete data directory path (`<data>/pmp`); empty/unset falls back to the platform default. |
+| `XDG_DATA_HOME` | data dir (Linux) | `$XDG_DATA_HOME/pmp`; ignored when `PMP_DATA_DIR` is set. macOS/Windows use their native app-data directories. |
 | `HOME` | fallback base for XDG. | — |
 
 Agent profiles are **not** settable via environment; use `config.toml`
@@ -313,7 +315,8 @@ PATH" test; `pmp agents test` is the real handshake.
   other PMP features work without it. TUI shows why nothing launches.
 - **`session/new`:** `cwd`, and injects a **`pmp` MCP server**: same `pmp`
   executable, same SQLite DB, **`pmp mcp --project <project_id>`**,
-  `XDG_DATA_HOME` set so it opens the same DB. The agent can read context,
+  `PMP_DATA_DIR` set to the parent's complete data dir so it opens the same DB
+  on Linux, macOS and Windows. The agent can read context,
   add notes, update status/dependencies **only through official MCP tools**,
   never `pmp.db`. See [MCP contract](MCP-1.0.md).
 - **`session/prompt`:** one user text message = the **same `implement-task`

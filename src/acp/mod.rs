@@ -34,7 +34,7 @@ pub use client::{
     AcpClient, AcpEvent, DEFAULT_PROMPT_TIMEOUT, DEFAULT_REQUEST_TIMEOUT, PermissionHandler,
     SHUTDOWN_GRACE,
 };
-pub use mcp::{PMP_MCP_NAME, XDG_DATA_HOME_ENV, pmp_mcp_server};
+pub use mcp::{PMP_DATA_DIR_ENV, PMP_MCP_NAME, pmp_mcp_server};
 pub use models::{ModelChoice, ModelPicker, effective_model, resolve_requested};
 pub use permissions::{Allowlist, Decision, PermissionRequest, Rule};
 pub use protocol::{

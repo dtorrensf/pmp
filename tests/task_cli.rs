@@ -352,7 +352,7 @@ impl Sandbox {
     fn command(&self) -> Command {
         let mut command = Command::new(env!("CARGO_BIN_EXE_pmp"));
         command
-            .env("XDG_DATA_HOME", &self.data_home)
+            .env("PMP_DATA_DIR", self.data_home.join("pmp"))
             .env("XDG_CONFIG_HOME", &self.config_home)
             .env("NO_COLOR", "1")
             .env("PMP_ASCII", "1")
@@ -563,10 +563,10 @@ fn task_run_streams_json_and_persists_the_run() {
             sandbox.task_id.to_string()
         ])
     );
-    assert_eq!(server["env"][0]["name"], "XDG_DATA_HOME");
+    assert_eq!(server["env"][0]["name"], "PMP_DATA_DIR");
     assert_eq!(
         server["env"][0]["value"],
-        sandbox.data_home.to_string_lossy().as_ref()
+        sandbox.data_home.join("pmp").to_string_lossy().as_ref()
     );
 
     let prompt = sandbox.capture("prompt");

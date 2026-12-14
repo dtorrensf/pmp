@@ -103,7 +103,7 @@ fn binary_mcp_arg_responds_to_initialize_then_exits_cleanly() {
     let bin_path = env!("CARGO_BIN_EXE_pmp");
     let mut child = Command::new(bin_path)
         .arg("mcp")
-        .env("XDG_DATA_HOME", temp_dir.path())
+        .env("PMP_DATA_DIR", temp_dir.path().join("pmp"))
         .stdin(std::process::Stdio::piped())
         .stdout(std::process::Stdio::piped())
         .stderr(std::process::Stdio::piped())
@@ -164,7 +164,7 @@ fn binary_mcp_help_prints_the_access_flags() {
     let data = tempfile::tempdir().unwrap();
     let output = Command::new(env!("CARGO_BIN_EXE_pmp"))
         .args(["mcp", "--help"])
-        .env("XDG_DATA_HOME", data.path())
+        .env("PMP_DATA_DIR", data.path().join("pmp"))
         .output()
         .expect("pmp mcp --help should spawn");
     let stdout = String::from_utf8_lossy(&output.stdout);
@@ -179,7 +179,7 @@ fn binary_mcp_rejects_an_unknown_project_and_unknown_options() {
     let data = tempfile::tempdir().unwrap();
     let missing = Command::new(env!("CARGO_BIN_EXE_pmp"))
         .args(["mcp", "--project", "999"])
-        .env("XDG_DATA_HOME", data.path())
+        .env("PMP_DATA_DIR", data.path().join("pmp"))
         .output()
         .expect("pmp mcp should spawn");
     assert_eq!(missing.status.code(), Some(2));
@@ -188,7 +188,7 @@ fn binary_mcp_rejects_an_unknown_project_and_unknown_options() {
 
     let bogus = Command::new(env!("CARGO_BIN_EXE_pmp"))
         .args(["mcp", "--bogus"])
-        .env("XDG_DATA_HOME", data.path())
+        .env("PMP_DATA_DIR", data.path().join("pmp"))
         .output()
         .expect("pmp mcp should spawn");
     assert_eq!(bogus.status.code(), Some(2));
@@ -202,7 +202,7 @@ fn binary_mcp_read_only_hides_mutations_and_advertises_subscriptions() {
     let temp_dir = tempfile::tempdir().unwrap();
     let mut child = Command::new(env!("CARGO_BIN_EXE_pmp"))
         .args(["mcp", "--read-only"])
-        .env("XDG_DATA_HOME", temp_dir.path())
+        .env("PMP_DATA_DIR", temp_dir.path().join("pmp"))
         .stdin(std::process::Stdio::piped())
         .stdout(std::process::Stdio::piped())
         .stderr(std::process::Stdio::piped())
@@ -272,7 +272,7 @@ fn binary_doctor_reports_the_environment() {
     let config = tempfile::tempdir().unwrap();
     let output = Command::new(env!("CARGO_BIN_EXE_pmp"))
         .arg("doctor")
-        .env("XDG_DATA_HOME", data.path())
+        .env("PMP_DATA_DIR", data.path().join("pmp"))
         .env("XDG_CONFIG_HOME", config.path())
         .output()
         .expect("pmp doctor should spawn");
@@ -297,7 +297,7 @@ fn binary_doctor_exits_nonzero_when_a_check_fails() {
 
     let output = Command::new(env!("CARGO_BIN_EXE_pmp"))
         .arg("doctor")
-        .env("XDG_DATA_HOME", data.path())
+        .env("PMP_DATA_DIR", data.path().join("pmp"))
         .env("XDG_CONFIG_HOME", config.path())
         .output()
         .expect("pmp doctor should spawn");
@@ -382,7 +382,7 @@ fn config_command(config_home: &std::path::Path) -> Command {
     let mut command = Command::new(env!("CARGO_BIN_EXE_pmp"));
     command
         .env("XDG_CONFIG_HOME", config_home)
-        .env("XDG_DATA_HOME", config_home);
+        .env("PMP_DATA_DIR", config_home.join("pmp"));
     command
 }
 
@@ -941,7 +941,7 @@ fn help_txt_matches_the_real_subcommands_of_the_binary() {
             .arg(command)
             .arg("--help")
             .env("XDG_CONFIG_HOME", sandbox.path().join("config"))
-            .env("XDG_DATA_HOME", sandbox.path().join("data"))
+            .env("PMP_DATA_DIR", sandbox.path().join("data").join("pmp"))
             .env("HOME", sandbox.path())
             .output()
             .expect("pmp subcommand should spawn");

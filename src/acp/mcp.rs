@@ -12,19 +12,17 @@ use std::path::Path;
 
 use super::protocol::{EnvVariable, McpServer};
 
+pub use crate::paths::PMP_DATA_DIR_ENV;
+
 /// Name the agent sees in `session/new`.
 pub const PMP_MCP_NAME: &str = "pmp";
 
-/// Environment variable that roots the XDG data directory of the injected
-/// server, so it opens the database of the running PMP process.
-pub const XDG_DATA_HOME_ENV: &str = "XDG_DATA_HOME";
-
 /// Builds the `mcpServers` entry for `project_id`.
 ///
-/// `data_dir` is PMP's data directory (`<data>/pmp`); its parent is what
-/// `XDG_DATA_HOME` must point to for `pmp mcp` to discover the same
-/// `pmp.db`. When it is unknown the child inherits PMP's environment, which
-/// resolves the same paths in the normal case.
+/// `data_dir` is PMP's complete data directory (`<data>/pmp`); it is passed to
+/// the child as `PMP_DATA_DIR` so `pmp mcp` opens the same `pmp.db` on Linux,
+/// macOS and Windows. When it is unknown the child inherits PMP's environment,
+/// which resolves the same paths in the normal case.
 pub fn pmp_mcp_server(
     executable: &Path,
     project_id: i64,
@@ -33,12 +31,11 @@ pub fn pmp_mcp_server(
     data_dir: Option<&Path>,
 ) -> McpServer {
     let env = data_dir
-        .and_then(Path::parent)
-        .filter(|data_home| !data_home.as_os_str().is_empty())
-        .map(|data_home| {
+        .filter(|dir| !dir.as_os_str().is_empty())
+        .map(|dir| {
             vec![EnvVariable {
-                name: XDG_DATA_HOME_ENV.to_string(),
-                value: data_home.to_string_lossy().into_owned(),
+                name: PMP_DATA_DIR_ENV.to_string(),
+                value: dir.to_string_lossy().into_owned(),
             }]
         })
         .unwrap_or_default();
@@ -85,7 +82,7 @@ mod tests {
     }
 
     #[test]
-    fn the_data_home_keeps_the_server_on_the_same_database() {
+    fn the_data_dir_keeps_the_server_on_the_same_database() {
         let server = pmp_mcp_server(
             Path::new("/usr/bin/pmp"),
             7,
@@ -96,19 +93,25 @@ mod tests {
         assert_eq!(
             server.env,
             [EnvVariable {
-                name: "XDG_DATA_HOME".to_string(),
-                value: "/home/me/.local/share".to_string(),
+                name: "PMP_DATA_DIR".to_string(),
+                value: "/home/me/.local/share/pmp".to_string(),
             }]
         );
         assert_eq!(
             serde_json::to_value(&server).unwrap()["env"],
-            json!([{ "name": "XDG_DATA_HOME", "value": "/home/me/.local/share" }])
+            json!([{ "name": "PMP_DATA_DIR", "value": "/home/me/.local/share/pmp" }])
         );
     }
 
     #[test]
-    fn a_data_dir_without_parent_does_not_invent_an_environment() {
+    fn a_relative_data_dir_is_still_passed_to_the_server() {
         let server = pmp_mcp_server(Path::new("pmp"), 1, 2, 3, Some(Path::new("pmp")));
-        assert!(server.env.is_empty());
+        assert_eq!(
+            server.env,
+            [EnvVariable {
+                name: "PMP_DATA_DIR".to_string(),
+                value: "pmp".to_string(),
+            }]
+        );
     }
 }

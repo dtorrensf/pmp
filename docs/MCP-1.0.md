@@ -45,7 +45,8 @@ snapshots, and checks the documented error taxonomy against
   option is an error; unknown options exit `2`. A `--project` id that does not
   exist exits `2` before the server starts.
 - **Database:** the server opens the shared SQLite store
-  (`~/.local/share/pmp/pmp.db`, `$XDG_DATA_HOME/pmp/pmp.db` when set). The
+  (`~/.local/share/pmp/pmp.db`; `$PMP_DATA_DIR/pmp.db` when set, or the
+  platform data dir on macOS/Windows). The
   TUI, MCP clients and ACP agents launched by PMP read and write the **same
   file**; WAL mode, `busy_timeout`, bounded retries and `BEGIN IMMEDIATE`
   transactions keep concurrent writers safe. See

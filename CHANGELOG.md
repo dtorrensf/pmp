@@ -18,6 +18,11 @@
 
 ### Added
 
+- Cross-platform data directory (CI-1): `PMP_DATA_DIR` pins the complete PMP
+  data directory, and the MCP server injected into ACP sessions receives it so
+  parent and child always open the same database on Linux, macOS and Windows.
+  Without it, PMP now uses the native platform data directory on macOS and
+  Windows instead of pretending `XDG_DATA_HOME` applies there.
 - Project and version statistics (M6): the MCP tools `get_project_stats` and
   `get_version_stats`, plus the resources `pmp://projects/{id}/stats` and
   `pmp://versions/{id}/stats`, report task counts by status and priority,
