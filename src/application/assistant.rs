@@ -893,7 +893,8 @@ mod tests {
             name: "Draft".to_string(),
             ..task_draft(version_id)
         };
-        let prepared = prepare(&repo, &draft, Some(Path::new("/tmp"))).unwrap();
+        let dir = tempfile::tempdir().unwrap();
+        let prepared = prepare(&repo, &draft, Some(dir.path())).unwrap();
         assert!(prepared.prompt.contains("Record type: task"));
         assert!(prepared.prompt.contains("name: Draft"));
         assert!(prepared.prompt.contains("version: v1.0.0"));

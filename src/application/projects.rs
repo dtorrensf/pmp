@@ -86,6 +86,7 @@ mod tests {
     use crate::db::repository::ProjectRepository;
     use crate::db::stub::StubRepository;
     use crate::domain::error::AppError;
+    use crate::test_working_dir;
 
     use super::{
         NewProject, ProjectEdit, create, delete, edit, get, list, require_filesystem_working_dir,
@@ -98,17 +99,18 @@ mod tests {
     #[test]
     fn create_returns_the_stored_project() {
         let repo = repo();
+        let working_dir = test_working_dir().to_string();
         let project = create(
             &repo,
             NewProject {
                 name: "Alpha".to_string(),
                 description: "First".to_string(),
-                working_dir: Some("/home/me/alpha".to_string()),
+                working_dir: Some(working_dir.clone()),
             },
         )
         .unwrap();
         assert_eq!(project.name, "Alpha");
-        assert_eq!(project.working_dir.as_deref(), Some("/home/me/alpha"));
+        assert_eq!(project.working_dir.as_deref(), Some(working_dir.as_str()));
         assert_eq!(list(&repo).unwrap().len(), 1);
     }
 
@@ -130,19 +132,17 @@ mod tests {
             "{error:?}"
         );
 
+        let working_dir = test_working_dir();
         let bound = create(
             &repo,
             NewProject {
                 name: "Bound".to_string(),
                 description: String::new(),
-                working_dir: Some("/srv/repos/bound".to_string()),
+                working_dir: Some(working_dir.to_string()),
             },
         )
         .unwrap();
-        assert_eq!(
-            require_filesystem_working_dir(&bound).unwrap(),
-            "/srv/repos/bound"
-        );
+        assert_eq!(require_filesystem_working_dir(&bound).unwrap(), working_dir);
     }
 
     #[test]

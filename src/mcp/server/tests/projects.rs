@@ -2,6 +2,7 @@
 // SPDX-License-Identifier: AGPL-3.0-or-later
 
 use super::*;
+use crate::test_working_dir;
 
 #[tokio::test]
 async fn create_project_defaults_description_and_rejects_empty_name() {
@@ -33,13 +34,24 @@ async fn create_project_defaults_description_and_rejects_empty_name() {
 
 #[tokio::test]
 async fn create_and_update_project_manage_the_working_dir() {
+    use std::path::{MAIN_SEPARATOR, Path};
+
     let (server, _) = server();
+    let working_dir = test_working_dir();
+    let sep = MAIN_SEPARATOR;
+    let parent = Path::new(working_dir).parent().unwrap().to_str().unwrap();
+    let leaf = Path::new(working_dir)
+        .file_name()
+        .unwrap()
+        .to_str()
+        .unwrap();
+    let unnormalized = format!("{parent}{sep}other{sep}..{sep}{leaf} ");
     let created: Project = serde_json::from_str(&tool_text(
         server
             .create_project(Parameters(CreateProjectParams {
                 name: "Workspace".to_string(),
                 description: None,
-                working_dir: Some("/srv/repos/../repos/alpha ".to_string()),
+                working_dir: Some(unnormalized),
             }))
             .await
             .unwrap(),
@@ -47,7 +59,7 @@ async fn create_and_update_project_manage_the_working_dir() {
     .unwrap();
     assert_eq!(
         created.working_dir.as_deref(),
-        Some("/srv/repos/alpha"),
+        Some(working_dir),
         "the path is normalized before storing it"
     );
     let project_id = created.id.unwrap();
@@ -66,7 +78,7 @@ async fn create_and_update_project_manage_the_working_dir() {
     .unwrap();
     assert_eq!(
         renamed.working_dir.as_deref(),
-        Some("/srv/repos/alpha"),
+        Some(working_dir),
         "omitting the field keeps the current directory"
     );
 

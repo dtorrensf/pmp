@@ -24,6 +24,17 @@ pub use db::repository;
 
 pub mod mcp;
 
+/// An absolute working directory valid on every platform, for tests that
+/// exercise path validation rules.
+#[cfg(test)]
+pub(crate) fn test_working_dir() -> &'static str {
+    if cfg!(windows) {
+        r"C:\home\me\repo"
+    } else {
+        "/home/me/repo"
+    }
+}
+
 #[cfg(test)]
 mod tests {
     #[test]

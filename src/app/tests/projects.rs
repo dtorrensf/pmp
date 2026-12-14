@@ -3,6 +3,7 @@
 use crate::db::repository::ProjectRepository;
 use crate::screens::test_utils::{char_event, ctrl_s_event};
 use crate::screens::{Action, Screen};
+use crate::test_working_dir;
 
 use super::*;
 
@@ -61,7 +62,8 @@ fn delete_project_navigates_to_list_with_confirmation() {
 #[test]
 fn creating_a_project_keeps_the_directory_pmp_was_started_from() {
     let (repo, mut app) = setup_app();
-    app.set_default_working_dir(Some("/home/me/checkout".to_string()));
+    let working_dir = test_working_dir().to_string();
+    app.set_default_working_dir(Some(working_dir.clone()));
     app.dispatch(Action::Navigate(Screen::ProjectForm { project_id: None }));
 
     let form = app.active_component();
@@ -75,5 +77,5 @@ fn creating_a_project_keeps_the_directory_pmp_was_started_from() {
         panic!("expected navigation to the new project, got {next:?}");
     };
     let project = repo.get_project(project_id).unwrap();
-    assert_eq!(project.working_dir.as_deref(), Some("/home/me/checkout"));
+    assert_eq!(project.working_dir.as_deref(), Some(working_dir.as_str()));
 }

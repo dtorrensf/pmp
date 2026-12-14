@@ -134,24 +134,36 @@ mod tests {
 
     #[test]
     fn normalizes_working_directories() {
+        use std::path::{MAIN_SEPARATOR, Path};
+
+        let dir = crate::test_working_dir();
+        let sep = MAIN_SEPARATOR;
+        let parent = Path::new(dir).parent().unwrap().to_str().unwrap();
+        let root = parent.rsplit_once(sep).map_or(parent, |(root, _)| root);
+
         assert_eq!(normalize_working_dir(None).unwrap(), None);
         assert_eq!(normalize_working_dir(Some("   ")).unwrap(), None);
         assert_eq!(
-            normalize_working_dir(Some("  /home/me/repo/  ")).unwrap(),
-            Some("/home/me/repo".to_string())
+            normalize_working_dir(Some(&format!("  {dir}{sep}  "))).unwrap(),
+            Some(dir.to_string())
         );
         assert_eq!(
-            normalize_working_dir(Some("/home//me/./repo/")).unwrap(),
-            Some("/home/me/repo".to_string())
+            normalize_working_dir(Some(&format!("{root}{sep}{sep}me{sep}.{sep}repo{sep}")))
+                .unwrap(),
+            Some(dir.to_string())
         );
         assert_eq!(
-            normalize_working_dir(Some("/home/me/repo/../other")).unwrap(),
-            Some("/home/me/other".to_string())
+            normalize_working_dir(Some(&format!("{dir}{sep}..{sep}other"))).unwrap(),
+            Some(format!("{parent}{sep}other"))
         );
     }
 
     #[test]
     fn rejects_invalid_working_directories() {
+        use std::path::MAIN_SEPARATOR;
+
+        let dir = crate::test_working_dir();
+        let sep = MAIN_SEPARATOR;
         for invalid in ["repo", "./repo", "~/repo"] {
             let error = normalize_working_dir(Some(invalid)).unwrap_err();
             assert!(
@@ -159,12 +171,13 @@ mod tests {
                 "{invalid}: {error:?}"
             );
         }
-        let error = normalize_working_dir(Some("/..")).unwrap_err();
+        let root = if cfg!(windows) { r"C:\" } else { "/" };
+        let error = normalize_working_dir(Some(&format!("{root}.."))).unwrap_err();
         assert!(
             matches!(&error, AppError::Validation(message) if message.contains("escapes")),
             "{error:?}"
         );
-        let error = normalize_working_dir(Some("/tmp/with\0nul")).unwrap_err();
+        let error = normalize_working_dir(Some(&format!("{dir}{sep}with\0nul"))).unwrap_err();
         assert!(
             matches!(&error, AppError::Validation(message) if message.contains("NUL")),
             "{error:?}"
