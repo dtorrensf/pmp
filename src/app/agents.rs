@@ -69,6 +69,9 @@ pub struct AgentPanel {
     pub tab: AgentPanelTab,
     /// Lines scrolled up from the newest output; `0` follows the tail.
     pub scroll: usize,
+    /// Whether the Output tab shows the agent's thinking; `t` toggles it and
+    /// it starts hidden. View-only: the transcript keeps every block.
+    pub show_thinking: bool,
     pub history: Vec<RunRecord>,
     /// Index in `history` of the run whose transcript is loaded.
     pub selected_run: usize,
@@ -263,6 +266,7 @@ impl App {
             task_name: task.name,
             tab: AgentPanelTab::Output,
             scroll: 0,
+            show_thinking: false,
             history,
             selected_run: 0,
             transcript: None,
@@ -360,6 +364,7 @@ impl App {
             show_live: panel.show_live,
             tab: panel.tab,
             scroll: panel.scroll,
+            show_thinking: panel.show_thinking,
             follow_up,
             cleanup: panel.cleanup.as_ref().map(|prompt| prompt.text.as_str()),
         })
@@ -1280,6 +1285,12 @@ impl App {
                         }
                         KeyCode::Char('c') if panel.tab == AgentPanelTab::History => {
                             open_cleanup = true;
+                        }
+                        KeyCode::Char('t') if panel.tab == AgentPanelTab::Output => {
+                            panel.show_thinking = !panel.show_thinking;
+                            // The filtered text has a different length; the
+                            // tail is the only sane position after a toggle.
+                            panel.scroll = 0;
                         }
                         KeyCode::Up | KeyCode::Char('k') => {
                             panel.scroll = panel.scroll.saturating_add(1);

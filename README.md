@@ -226,9 +226,14 @@ and session events) each get a label, a marker and their own style. The labels
 and spacing keep them apart without relying on color, so **NO_COLOR** and
 **PMP_ASCII** stay readable, and long PMP briefs are collapsed to their first
 lines and a count. Live updates and saved JSONL transcripts use the same
-representation. The conversation wraps long lines, follows the tail while new
-updates arrive and pauses when you scroll with **↑/↓** or
-**PageUp/PageDown**; **End** resumes following. The composer sits below the
+representation. The agent's thinking is **hidden by default**: a compact line
+counts the hidden blocks and **t** shows or hides them (the legend reads
+`t thinking` / `t hide thinking`); when visible, its body renders muted and
+italic so it never reads like an answer. The filter is view-only —the JSONL
+transcript and the closing note keep every block. The conversation wraps long
+lines, follows the tail of the visible text while new updates arrive and
+pauses when you scroll with **↑/↓** or **PageUp/PageDown**; **End** resumes
+following. The composer sits below the
 conversation, shows its focus, draft and queue state, and **i** focuses it:
 **Enter** sends the follow-up (queued while the agent works). The **History**
 tab lists every saved session: **↑/↓** selects one, **Enter** loads its

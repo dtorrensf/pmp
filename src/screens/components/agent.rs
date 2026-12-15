@@ -211,6 +211,8 @@ pub struct AgentPanelView<'a> {
     pub tab: AgentPanelTab,
     /// Lines scrolled up from the newest output; `0` follows the tail.
     pub scroll: usize,
+    /// Whether Output shows the agent's thinking; hidden by default.
+    pub show_thinking: bool,
     /// The follow-up box, present while the session is open.
     pub follow_up: Option<FollowUpView<'a>>,
     /// Question about cleaning up the selected run, while it awaits an answer.
@@ -445,7 +447,14 @@ fn render_panel_footer(frame: &mut Frame, area: Rect, panel: &AgentPanelView<'_>
     } else {
         let mut hints = vec!["Tab switch", "1-4 tab", "Esc back"];
         match panel.tab {
-            AgentPanelTab::Output => hints.push("↑↓ scroll"),
+            AgentPanelTab::Output => {
+                hints.push("↑↓ scroll");
+                hints.push(if panel.show_thinking {
+                    "t hide thinking"
+                } else {
+                    "t thinking"
+                });
+            }
             AgentPanelTab::History => hints.push("↑↓ select · Enter open · c clean up"),
             AgentPanelTab::Plan | AgentPanelTab::Tools => hints.push("↑↓ scroll"),
         }
@@ -673,19 +682,60 @@ fn render_output(frame: &mut Frame, area: Rect, panel: &AgentPanelView<'_>, ui: 
         return;
     }
 
-    let text = conversation_text(messages, ui);
-    let total_lines = wrapped_line_count(&text.to_string(), area.width);
+    // Thinking is hidden by default; the filter is view-only, so the JSONL
+    // transcript and the closing note keep every block.
+    let visible: Vec<&Message> = messages
+        .iter()
+        .filter(|message| panel.show_thinking || message.kind != MessageKind::Thought)
+        .collect();
+    let hidden = messages.len() - visible.len();
+    if visible.is_empty() {
+        let blocks = if hidden == 1 { "block" } else { "blocks" };
+        frame.render_widget(
+            Paragraph::new(format!(
+                "The agent has only been thinking so far ({hidden} hidden {blocks}). \
+                 Press t to show it."
+            ))
+            .style(ui.muted_style())
+            .wrap(Wrap { trim: false }),
+            area,
+        );
+        return;
+    }
+
+    // A compact line reports the hidden blocks without flooding the screen.
+    let mut body_area = area;
+    if hidden > 0 && area.height > 1 {
+        let ellipsis = if ui.glyphs().is_ascii() { "..." } else { "…" };
+        let blocks = if hidden == 1 { "block" } else { "blocks" };
+        frame.render_widget(
+            Paragraph::new(Line::styled(
+                format!("{ellipsis} {hidden} thinking {blocks} hidden · t shows them"),
+                ui.muted_style().add_modifier(Modifier::ITALIC),
+            )),
+            Rect { height: 1, ..area },
+        );
+        body_area = Rect {
+            y: area.y.saturating_add(1),
+            height: area.height.saturating_sub(1),
+            ..area
+        };
+    }
+
+    let text = conversation_text(&visible, ui);
+    let total_lines = wrapped_line_count(&text.to_string(), body_area.width);
     frame.render_widget(
         Paragraph::new(text)
             .wrap(Wrap { trim: false })
-            .scroll((tail_offset(panel.scroll, total_lines, area.height), 0)),
-        area,
+            .scroll((tail_offset(panel.scroll, total_lines, body_area.height), 0)),
+        body_area,
     );
 }
 
 /// Builds the styled conversation. The label, marker and spacing tell the
 /// participants apart even with colors disabled or the ASCII glyph set.
-fn conversation_text(messages: &[Message], ui: &UiContext) -> ratatui::text::Text<'static> {
+/// Thinking bodies are muted and italic, apart from the agent's answers.
+fn conversation_text(messages: &[&Message], ui: &UiContext) -> ratatui::text::Text<'static> {
     let mut lines: Vec<Line<'static>> = Vec::new();
     for (index, message) in messages.iter().enumerate() {
         if index > 0 {
@@ -697,8 +747,13 @@ fn conversation_text(messages: &[Message], ui: &UiContext) -> ratatui::text::Tex
             Span::styled(label.to_string(), style.add_modifier(Modifier::BOLD)),
         ]));
         let body = displayed_text(message, ui);
+        let body_style = if message.kind == MessageKind::Thought {
+            ui.muted_style().add_modifier(Modifier::ITALIC)
+        } else {
+            ui.text_style()
+        };
         for line in body.lines() {
-            lines.push(Line::styled(format!("  {line}"), ui.text_style()));
+            lines.push(Line::styled(format!("  {line}"), body_style));
         }
     }
     ratatui::text::Text::from(lines)
@@ -1293,6 +1348,7 @@ mod tests {
             show_live: true,
             tab: AgentPanelTab::Output,
             scroll: 0,
+            show_thinking: false,
         };
 
         insta::assert_snapshot!(render_panel_text(&panel, 90, 28, &UiContext::default()));
@@ -1335,6 +1391,7 @@ mod tests {
             show_live: false,
             tab: AgentPanelTab::Output,
             scroll: 0,
+            show_thinking: false,
         };
 
         insta::assert_snapshot!(render_panel_text(&panel, 90, 24, &UiContext::default()));
@@ -1366,6 +1423,7 @@ mod tests {
             show_live: false,
             tab: AgentPanelTab::History,
             scroll: 0,
+            show_thinking: false,
         };
 
         insta::assert_snapshot!(render_panel_text(&panel, 90, 24, &UiContext::default()));
@@ -1409,6 +1467,7 @@ mod tests {
             show_live: true,
             tab: AgentPanelTab::Output,
             scroll: 0,
+            show_thinking: false,
         };
         let text = render_panel_text(&panel, 90, 20, &UiContext::default());
 
@@ -1451,12 +1510,182 @@ mod tests {
             show_live: true,
             tab: AgentPanelTab::Output,
             scroll: 0,
+            show_thinking: false,
         };
         let text = render_panel_text(&panel, 60, 20, &UiContext::default());
 
         assert_eq!(text.matches('Q').count(), 120, "{text}");
         let rows: Vec<&str> = text.lines().filter(|line| line.contains('Q')).collect();
         assert!(rows.len() > 1, "the long line must be wrapped: {text}");
+    }
+
+    fn thought(text: &str) -> Message {
+        Message {
+            actor: Actor::Agent,
+            kind: MessageKind::Thought,
+            text: text.to_string(),
+        }
+    }
+
+    fn answer(text: &str) -> Message {
+        Message {
+            actor: Actor::Agent,
+            kind: MessageKind::Message,
+            text: text.to_string(),
+        }
+    }
+
+    fn output_panel<'a>(messages: &'a [Message], show_thinking: bool) -> AgentPanelView<'a> {
+        AgentPanelView {
+            task_id: 282,
+            task_name: "Hide the thinking",
+            active: Some(ActiveSession {
+                agent: "claude",
+                state: AgentRunState::Running,
+                model: None,
+                updates: 2,
+                closed: false,
+                turn: 1,
+                queued: 0,
+                plan: &[],
+                tools: &[],
+                output: "",
+                messages,
+                idle: None,
+            }),
+            history: &[],
+            selected_run: 0,
+            transcript: None,
+            follow_up: None,
+            cleanup: None,
+            show_live: true,
+            tab: AgentPanelTab::Output,
+            scroll: 0,
+            show_thinking,
+        }
+    }
+
+    #[test]
+    fn output_hides_thinking_by_default_and_counts_the_hidden_blocks() {
+        let messages = vec![
+            thought("The tests come first."),
+            answer("Working on the toggle."),
+            thought("Now the docs."),
+        ];
+        let text = render_panel_text(
+            &output_panel(&messages, false),
+            90,
+            24,
+            &UiContext::default(),
+        );
+
+        assert!(text.contains("Working on the toggle."), "{text}");
+        assert!(!text.contains("The tests come first."), "{text}");
+        assert!(!text.contains("Now the docs."), "{text}");
+        assert!(!text.contains("AGENT · THINKING"), "{text}");
+        assert!(
+            text.contains("2 thinking blocks hidden · t shows them"),
+            "{text}"
+        );
+        assert!(text.contains("t thinking"), "{text}");
+    }
+
+    #[test]
+    fn toggling_thinking_reveals_the_blocks_and_updates_the_hint() {
+        let messages = vec![
+            thought("The tests come first."),
+            answer("Working on the toggle."),
+        ];
+        let text = render_panel_text(
+            &output_panel(&messages, true),
+            90,
+            24,
+            &UiContext::default(),
+        );
+
+        assert!(text.contains("AGENT · THINKING"), "{text}");
+        assert!(text.contains("The tests come first."), "{text}");
+        assert!(text.contains("Working on the toggle."), "{text}");
+        assert!(text.contains("t hide thinking"), "{text}");
+        assert!(!text.contains("hidden"), "{text}");
+    }
+
+    #[test]
+    fn only_hidden_thinking_shows_a_placeholder_instead_of_an_empty_view() {
+        let messages = vec![thought("Still reasoning.")];
+        let text = render_panel_text(
+            &output_panel(&messages, false),
+            90,
+            24,
+            &UiContext::default(),
+        );
+
+        assert!(text.contains("only been thinking so far"), "{text}");
+        assert!(text.contains("1 hidden block"), "{text}");
+        assert!(text.contains("Press t to show it"), "{text}");
+        assert!(!text.contains("Still reasoning."), "{text}");
+    }
+
+    #[test]
+    fn saved_transcripts_hide_the_thinking_too() {
+        let thought_line = serde_json::to_string(&crate::acp::SessionUpdateNotification {
+            session_id: crate::acp::SessionId::new("sess-1"),
+            update: crate::acp::SessionUpdate::AgentThoughtChunk {
+                content: crate::acp::ContentBlock::text("Internal reasoning."),
+                message_id: None,
+            },
+        })
+        .unwrap();
+        let jsonl = format!("{thought_line}\n{}", agent_transcript("Done."));
+        let history = vec![history_run(
+            "claude",
+            crate::domain::agent_run::AgentRunStatus::Finished,
+            "done",
+        )];
+        let mut panel = output_panel(&[], false);
+        panel.active = None;
+        panel.show_live = false;
+        panel.history = &history;
+        panel.transcript = Some(&jsonl);
+
+        let hidden = render_panel_text(&panel, 90, 24, &UiContext::default());
+        assert!(hidden.contains("Done."), "{hidden}");
+        assert!(!hidden.contains("Internal reasoning."), "{hidden}");
+        assert!(hidden.contains("1 thinking block hidden"), "{hidden}");
+
+        panel.show_thinking = true;
+        let shown = render_panel_text(&panel, 90, 24, &UiContext::default());
+        assert!(shown.contains("Internal reasoning."), "{shown}");
+        assert!(shown.contains("AGENT · THINKING"), "{shown}");
+    }
+
+    #[test]
+    fn the_tail_follows_the_filtered_text() {
+        let long_thought = (1..=30)
+            .map(|line| format!("thought{line:02}"))
+            .collect::<Vec<_>>()
+            .join("\n");
+        let messages = vec![answer("The answer."), thought(&long_thought)];
+
+        let hidden = render_panel_text(
+            &output_panel(&messages, false),
+            90,
+            20,
+            &UiContext::default(),
+        );
+        assert!(hidden.contains("The answer."), "{hidden}");
+        assert!(!hidden.contains("thought30"), "{hidden}");
+
+        // With the thinking visible its 30 lines push the answer out of the
+        // tail: the scroll math runs on the filtered text, not the raw one.
+        let shown = render_panel_text(
+            &output_panel(&messages, true),
+            90,
+            20,
+            &UiContext::default(),
+        );
+        assert!(shown.contains("thought30"), "{shown}");
+        assert!(!shown.contains("The answer."), "{shown}");
     }
 
     #[test]
@@ -1518,6 +1747,7 @@ mod tests {
             show_live: true,
             tab: AgentPanelTab::Output,
             scroll: 0,
+            show_thinking: true,
         };
         let ui = UiContext::default()
             .with_theme(crate::screens::components::theme::Theme::new(None, true))
@@ -1588,6 +1818,7 @@ mod tests {
             show_live: true,
             tab: AgentPanelTab::Output,
             scroll: 3,
+            show_thinking: false,
         };
         let ui = UiContext::default()
             .with_glyphs(crate::screens::components::glyphs::Glyphs::ascii())
@@ -1720,6 +1951,7 @@ mod follow_up_tests {
             show_live: true,
             tab: AgentPanelTab::Output,
             scroll: 0,
+            show_thinking: false,
             follow_up,
             cleanup: None,
         }

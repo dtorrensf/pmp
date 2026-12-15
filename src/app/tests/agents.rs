@@ -1592,3 +1592,42 @@ fn a_failed_run_finish_does_not_apply_a_deferred_done_or_claim_success() {
         app.error()
     );
 }
+
+#[test]
+fn t_toggles_the_thinking_only_in_the_output_tab_and_resets_the_scroll() {
+    let (_repo, mut app, task_id, _workspace) = ready_app(&[("claude", "unused")]);
+    app.dispatch(Action::ImplementTask { task_id });
+    let session = SessionId::new("sess-1");
+    app.agent_session_started(session.clone(), None);
+    app.record_agent_event(AgentEvent {
+        session: session.clone(),
+        agent: "claude".to_string(),
+        event: AcpEvent::Update(SessionUpdateNotification {
+            session_id: session.clone(),
+            update: SessionUpdate::AgentThoughtChunk {
+                content: ContentBlock::text("Internal reasoning."),
+                message_id: None,
+            },
+        }),
+    });
+
+    assert!(!app.agent_panel_view().unwrap().show_thinking);
+    assert!(app.handle_agent_key(KeyCode::Up, KeyModifiers::NONE));
+    assert_eq!(app.agent_panel_view().unwrap().scroll, 1);
+
+    // t reveals the thinking and returns to the tail of the filtered text.
+    assert!(app.handle_agent_key(KeyCode::Char('t'), KeyModifiers::NONE));
+    let view = app.agent_panel_view().unwrap();
+    assert!(view.show_thinking);
+    assert_eq!(view.scroll, 0);
+
+    // Other tabs keep their own keys: t does not toggle there.
+    assert!(app.handle_agent_key(KeyCode::Char('2'), KeyModifiers::NONE));
+    assert!(app.handle_agent_key(KeyCode::Char('t'), KeyModifiers::NONE));
+    assert!(app.agent_panel_view().unwrap().show_thinking);
+
+    // Back in Output, t hides it again.
+    assert!(app.handle_agent_key(KeyCode::Char('1'), KeyModifiers::NONE));
+    assert!(app.handle_agent_key(KeyCode::Char('t'), KeyModifiers::NONE));
+    assert!(!app.agent_panel_view().unwrap().show_thinking);
+}

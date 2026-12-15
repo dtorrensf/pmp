@@ -64,6 +64,14 @@
   touching manual edits, and saving still goes through the usual Ctrl+S use
   case. Assistant sessions use the configured agent profile and model picker
   but receive no PMP MCP server, so they cannot create or modify records.
+- Thinking hidden by default in the agent detail: the Output tab filters the
+  agent's reasoning (`AGENT · THINKING`) from live sessions and saved
+  transcripts, shows a compact count of the hidden blocks and keeps the
+  user-facing answers in the foreground. `t` toggles the thinking (`t thinking`
+  / `t hide thinking` in the legend); when visible its body renders muted and
+  italic, apart from the answers. The filter is view-only: the JSONL transcript
+  and the closing note keep every block, and scroll/tail-follow run on the
+  filtered text.
 
 ### Fixed
 

@@ -41,8 +41,10 @@ Sending a task to an agent:
        must be done; PMP marks it in_progress, injects a project-scoped `pmp`
        MCP server and opens the full-screen agent detail (breadcrumb + task;
        Output/Plan/Tools/History tabs, conversation labelled per participant:
-       PMP/agent/thinking/you/system; Tab or 1-4 switch, ↑/↓ scroll wrapped
-       output, End follows, Enter loads a saved transcript, l returns live);
+       PMP/agent/thinking/you/system; thinking is hidden by default with a
+       compact hidden-block count, t shows/hides it; Tab or 1-4 switch,
+       ↑/↓ scroll wrapped output, End follows, Enter loads a saved transcript,
+       l returns live);
        i focuses the composer and Enter sends a follow-up (queued while the
        agent works), o keeps an idle wait open, Ctrl+x cancels the turn,
        Ctrl+d closes the session (also from the status strip), Esc returns and

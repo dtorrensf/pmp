@@ -424,9 +424,10 @@ the closing summary.
 
 Inspect with **a** (TUI full-screen agent detail: Output/Plan/Tools/History
 tabs, conversation attributed per participant —PMP, agent, agent thinking,
-you and system—, saved transcripts, `Tab`/`1-4`, `↑/↓`, `PgUp/PgDn`, `End`,
-`l`, `i` + **Enter** for a follow-up, `Ctrl+x`, `Ctrl+d`, `Esc` returns and
-keeps the draft),
+you and system—, thinking hidden by default with a compact hidden-block count
+and `t` to show/hide it, saved transcripts, `Tab`/`1-4`, `↑/↓`, `PgUp/PgDn`,
+`End`, `l`, `i` + **Enter** for a follow-up, `Ctrl+x`, `Ctrl+d`, `Esc` returns
+and keeps the draft),
 `list_agent_runs` (MCP), `pmp task` output, `pmp doctor`. See
 [Sending a task to an agent](../README.md#sending-a-task-to-an-agent).
 
