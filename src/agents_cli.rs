@@ -293,7 +293,8 @@ const SETUP_USAGE: &str = "usage: pmp agents setup [--agent <id>] [--name <name>
 /// Production `pmp agents setup`: resolves `config.toml` and talks to the
 /// terminal.
 async fn setup_command(config: &Config, args: &[String]) -> Outcome {
-    let Some(config_file) = dirs::config_dir().map(|dir| dir.join(config::CONFIG_FILE)) else {
+    let Some(config_file) = crate::paths::config_dir().map(|dir| dir.join(config::CONFIG_FILE))
+    else {
         return Outcome::failure(
             "pmp agents setup: no config directory is known; set XDG_CONFIG_HOME or HOME",
         );

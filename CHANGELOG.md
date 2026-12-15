@@ -65,6 +65,13 @@
   case. Assistant sessions use the configured agent profile and model picker
   but receive no PMP MCP server, so they cannot create or modify records.
 
+### Fixed
+
+- Honor `XDG_CONFIG_HOME` on macOS and Windows as documented, so `pmp config`,
+  `pmp agents setup`, `pmp doctor` and the TUI resolve the same isolated
+  `config.toml` on every platform. Mark the POSIX SIGTERM signal test as
+  Unix-only.
+
 ### Security
 
 - Upgrade `rusqlite` to 0.43 and `refinery` to 0.10, which move the bundled

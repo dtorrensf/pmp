@@ -66,7 +66,8 @@ impl Outcome {
 
 /// Production entry point: resolves `config.toml` and prints the outcome.
 pub fn run(args: &[String]) -> i32 {
-    let Some(config_file) = dirs::config_dir().map(|dir| dir.join(config::CONFIG_FILE)) else {
+    let Some(config_file) = crate::paths::config_dir().map(|dir| dir.join(config::CONFIG_FILE))
+    else {
         eprintln!("pmp config: no config directory is known; set XDG_CONFIG_HOME or HOME");
         return 2;
     };

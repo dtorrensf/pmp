@@ -1273,6 +1273,7 @@ mod tests {
         assert_eq!(app.screen, Screen::ProjectList);
     }
 
+    #[cfg(unix)]
     #[test]
     fn sigterm_signal_sets_stop_flag() {
         let stop = setup_signal_flag().unwrap();

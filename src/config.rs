@@ -3,7 +3,7 @@
 //! Unified, injectable configuration.
 //!
 //! Every setting lives in one optional file, `~/.config/pmp/config.toml`
-//! (`$XDG_CONFIG_HOME/pmp/config.toml` when set):
+//! (`$XDG_CONFIG_HOME/pmp/config.toml` when set, on every platform):
 //!
 //! ```toml
 //! [appearance]
@@ -114,14 +114,15 @@ impl Config {
     /// Reads `config.toml`, the legacy `theme.toml` and the environment once.
     pub fn load() -> Config {
         let lookup = |key: &str| std::env::var(key).ok();
-        match dirs::config_dir() {
+        match crate::paths::config_dir() {
             Some(dir) => Config::from_dir(&dir, lookup),
             None => Config::from_sources(None, None, lookup),
         }
     }
 
-    /// Reads both files from `config_dir` (`$XDG_CONFIG_HOME` in production)
-    /// and applies the environment on top. A missing file is not an error.
+    /// Reads both files from `config_dir` (`$XDG_CONFIG_HOME` or the platform
+    /// config directory in production) and applies the environment on top. A
+    /// missing file is not an error.
     pub fn from_dir(config_dir: &Path, lookup: impl Fn(&str) -> Option<String>) -> Config {
         let config_file = read_file(config_dir.join(CONFIG_FILE));
         let theme_file = read_file(config_dir.join(theme::THEME_FILE));
