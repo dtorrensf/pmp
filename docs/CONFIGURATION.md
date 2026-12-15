@@ -33,7 +33,7 @@ See also: [MCP contract](MCP-1.0.md) · [Migration from 0.6.x](MIGRATION-1.0.md)
 
 | File | Purpose |
 |---|---|
-| `~/.config/pmp/config.toml` | everything below; `$XDG_CONFIG_HOME/pmp/config.toml` when `XDG_CONFIG_HOME` is set. `pmp config path` prints it. |
+| `~/.config/pmp/config.toml` | everything below; `$XDG_CONFIG_HOME/pmp/config.toml` when `XDG_CONFIG_HOME` is set on any platform, otherwise the platform config dir (`~/Library/Application Support/pmp/config.toml` on macOS, `%APPDATA%\pmp\config.toml` on Windows). `pmp config path` prints it. |
 | `~/.config/pmp/theme.toml` | legacy palette file, still honored below `config.toml`. |
 | `~/.local/share/pmp/` | data dir: `$PMP_DATA_DIR` when set; otherwise the platform data dir joined with `pmp` (`$XDG_DATA_HOME/pmp` on Linux, `~/Library/Application Support/pmp` on macOS, `%APPDATA%\pmp` on Windows). Holds `pmp.db`, `backups/`, `exports/`, `runs/`, `worktrees/`, `logs/`. |
 | `~/.local/share/pmp/pmp.db` | shared SQLite store (WAL). Never edit directly; use MCP/tools. |
@@ -157,7 +157,7 @@ each value: `default`, `config.toml`, `theme.toml`, `environment`.
 | `PMP_AGENT_IDLE_TIMEOUT_SECS` | `agent.idle_timeout_secs` | int; `0` disables, invalid → keep. |
 | `PMP_LOG` | `logging.level` | invalid → keep. |
 | `PMP_LOG_FILE` | `logging.file` | name. |
-| `XDG_CONFIG_HOME` | config dir | `$XDG_CONFIG_HOME/pmp/...`. |
+| `XDG_CONFIG_HOME` | config dir | base for `$XDG_CONFIG_HOME/pmp/...`; honored on every platform, empty/unset falls back to the platform config dir. |
 | `PMP_DATA_DIR` | data dir | complete data directory path (`<data>/pmp`); empty/unset falls back to the platform default. |
 | `XDG_DATA_HOME` | data dir (Linux) | `$XDG_DATA_HOME/pmp`; ignored when `PMP_DATA_DIR` is set. macOS/Windows use their native app-data directories. |
 | `HOME` | fallback base for XDG. | — |

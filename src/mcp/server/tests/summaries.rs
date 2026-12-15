@@ -420,7 +420,12 @@ async fn export_version_summary_writes_markdown_with_mermaid() {
         .join("exports")
         .canonicalize()
         .unwrap();
-    assert!(written.starts_with(&exports), "{}", written.display());
+    let written_canonical = written.canonicalize().unwrap();
+    assert!(
+        written_canonical.starts_with(&exports),
+        "{}",
+        written.display()
+    );
 
     let markdown = std::fs::read_to_string(&written).unwrap();
     assert!(markdown.contains("Prose summary"));
@@ -549,7 +554,12 @@ async fn export_release_notes_writes_markdown_for_a_compacted_version() {
         .join("exports")
         .canonicalize()
         .unwrap();
-    assert!(written.starts_with(&exports), "{}", written.display());
+    let written_canonical = written.canonicalize().unwrap();
+    assert!(
+        written_canonical.starts_with(&exports),
+        "{}",
+        written.display()
+    );
 
     let markdown = std::fs::read_to_string(&written).unwrap();
     assert!(markdown.starts_with("# PMP 1.0.0\n"));
