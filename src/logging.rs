@@ -227,9 +227,10 @@ mod tests {
             destination(&config("warn", Some("debug.log")), &logs),
             Some(logs.join("debug.log"))
         );
+        let temp_log = std::env::temp_dir().join("pmp.log");
         assert_eq!(
-            destination(&config("warn", Some("/tmp/pmp.log")), &logs),
-            Some(PathBuf::from("/tmp/pmp.log"))
+            destination(&config("warn", Some(temp_log.to_str().unwrap())), &logs),
+            Some(temp_log)
         );
     }
 

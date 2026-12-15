@@ -323,6 +323,8 @@ mod tests {
         let conn = Connection::open(&path).unwrap();
         schema::migrate(&mut Connection::open(&path).unwrap()).unwrap();
         let backup = backup_database(&conn, &path, "manual", &BusyOptions::default()).unwrap();
+        // The connection must be closed before restoring replaces the file.
+        drop(conn);
 
         let error = failed_migration(
             &path,

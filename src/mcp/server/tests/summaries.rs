@@ -414,7 +414,12 @@ async fn export_version_summary_writes_markdown_with_mermaid() {
         .unwrap();
     let value: serde_json::Value = serde_json::from_str(&tool_text(result)).unwrap();
     let written = std::path::PathBuf::from(value["path"].as_str().unwrap());
-    let exports = dirs::data_dir().unwrap().join("pmp").join("exports");
+    let exports = dirs::data_dir()
+        .unwrap()
+        .join("pmp")
+        .join("exports")
+        .canonicalize()
+        .unwrap();
     assert!(written.starts_with(&exports), "{}", written.display());
 
     let markdown = std::fs::read_to_string(&written).unwrap();
@@ -538,7 +543,12 @@ async fn export_release_notes_writes_markdown_for_a_compacted_version() {
     assert_ne!(result.is_error, Some(true));
     let value: serde_json::Value = serde_json::from_str(&tool_text(result)).unwrap();
     let written = std::path::PathBuf::from(value["path"].as_str().unwrap());
-    let exports = dirs::data_dir().unwrap().join("pmp").join("exports");
+    let exports = dirs::data_dir()
+        .unwrap()
+        .join("pmp")
+        .join("exports")
+        .canonicalize()
+        .unwrap();
     assert!(written.starts_with(&exports), "{}", written.display());
 
     let markdown = std::fs::read_to_string(&written).unwrap();

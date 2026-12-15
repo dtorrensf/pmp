@@ -59,7 +59,32 @@ pub(crate) fn export_version_summary_markdown_to(
     ensure_within_dir(&base, &target)?;
     std::fs::write(&target, markdown)
         .map_err(|e| AppError::Validation(format!("cannot write export file: {e}")))?;
-    Ok(target)
+    Ok(client_path(target))
+}
+
+/// Returns `path` without the Windows verbatim prefix that `canonicalize`
+/// adds, so clients receive a usable path. A no-op on other platforms.
+pub(crate) fn client_path(path: PathBuf) -> PathBuf {
+    #[cfg(windows)]
+    {
+        strip_windows_verbatim_prefix(&path)
+    }
+    #[cfg(not(windows))]
+    {
+        path
+    }
+}
+
+#[cfg(windows)]
+fn strip_windows_verbatim_prefix(path: &Path) -> PathBuf {
+    let text = path.as_os_str().to_string_lossy();
+    if let Some(rest) = text.strip_prefix(r"\\?\UNC\") {
+        PathBuf::from(format!(r"\\{rest}"))
+    } else if let Some(rest) = text.strip_prefix(r"\\?\") {
+        PathBuf::from(rest)
+    } else {
+        path.to_path_buf()
+    }
 }
 
 /// Creates `dir` when needed and resolves it, so every export path is checked
@@ -262,6 +287,23 @@ mod tests {
             .unwrap()
     }
 
+    #[cfg(windows)]
+    #[test]
+    fn client_path_strips_the_windows_verbatim_prefix() {
+        assert_eq!(
+            client_path(PathBuf::from(r"\\?\C:\Users\pmp\exports\notes.md")),
+            PathBuf::from(r"C:\Users\pmp\exports\notes.md")
+        );
+        assert_eq!(
+            client_path(PathBuf::from(r"\\?\UNC\server\share\exports\notes.md")),
+            PathBuf::from(r"\\server\share\exports\notes.md")
+        );
+        assert_eq!(
+            client_path(PathBuf::from(r"C:\Users\pmp\exports\notes.md")),
+            PathBuf::from(r"C:\Users\pmp\exports\notes.md")
+        );
+    }
+
     #[test]
     fn export_path_stays_inside_exports_dir() {
         let dir = tempfile::tempdir().unwrap();
@@ -308,7 +350,7 @@ mod tests {
         let path =
             export_version_summary_markdown_to(&repo, summary.id.unwrap(), dir.path()).unwrap();
         let base = dir.path().canonicalize().unwrap();
-        assert_eq!(path.parent().unwrap(), base);
+        assert_eq!(path.parent().unwrap().canonicalize().unwrap(), base);
         assert!(path.exists());
         let name = path.file_name().unwrap().to_string_lossy().into_owned();
         assert!(!name.contains(".."), "{name}");

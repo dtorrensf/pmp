@@ -73,7 +73,7 @@ pub(crate) fn export_to(
     export::ensure_within_dir(&base, &target)?;
     std::fs::write(&target, markdown)
         .map_err(|e| AppError::Validation(format!("cannot write export file: {e}")))?;
-    Ok(target)
+    Ok(export::client_path(target))
 }
 
 fn load(
@@ -519,7 +519,10 @@ mod tests {
         let f = fixture();
         let dir = tempfile::tempdir().unwrap();
         let path = export_to(&f.repo, f.version_id, None, dir.path()).unwrap();
-        assert_eq!(path.parent().unwrap(), dir.path().canonicalize().unwrap());
+        assert_eq!(
+            path.parent().unwrap().canonicalize().unwrap(),
+            dir.path().canonicalize().unwrap()
+        );
         let name = path.file_name().unwrap().to_string_lossy().into_owned();
         assert!(name.starts_with("release-notes-1-0-0-"), "{name}");
         assert!(name.ends_with(".md"), "{name}");
