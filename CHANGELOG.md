@@ -1,5 +1,16 @@
 # Changelog
 
+## [1.0.0](https://github.com/dtorrensf/pmp/compare/pmp-v0.6.1...pmp-v1.0.0) (2026-12-18)
+
+
+### ⚠ BREAKING CHANGES
+
+* Add ACPs and improve MCP tools ([#44](https://github.com/dtorrensf/pmp/issues/44))
+
+### Features
+
+* Add ACPs and improve MCP tools ([#44](https://github.com/dtorrensf/pmp/issues/44)) ([31072d4](https://github.com/dtorrensf/pmp/commit/31072d4a43461c21ad135b929cd713f4d380e98d))
+
 ## [0.6.1](https://github.com/dtorrensf/pmp/compare/pmp-v0.6.0...pmp-v0.6.1) (2026-11-22)
 
 
