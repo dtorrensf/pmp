@@ -7,15 +7,20 @@
 //! The default palette uses ANSI colors so the terminal's own palette
 //! applies, which keeps the app readable on both light and dark terminals.
 //!
-//! Two environment variables tune it:
+//! Values are resolved once by [`crate::config`] and reach a render inside the
+//! [`UiContext`](crate::screens::UiContext); this module never reads the
+//! environment itself. Two environment variables still take precedence over
+//! the files:
 //!
 //! - `NO_COLOR`: when set to a non-empty value, colors are disabled while
 //!   shapes and bold text are kept (see <https://no-color.org>).
 //! - `PMP_THEME`: selects one of the built-in palettes (`default`, `bright`).
 //!   Unknown names fall back to `default`.
 //!
-//! A user file at `~/.config/pmp/theme.toml` (see [`THEME_FILE`]) can pick a
-//! base palette and override individual tokens:
+//! The base palette and the token overrides come from
+//! `~/.config/pmp/config.toml` (`[appearance]` and `[appearance.tokens]`). The
+//! legacy `~/.config/pmp/theme.toml` (see [`THEME_FILE`]) is still honored as a
+//! lower layer:
 //!
 //! ```toml
 //! palette = "bright"
@@ -25,9 +30,9 @@
 //! muted = "dark gray"
 //! ```
 //!
-//! `PMP_THEME` takes precedence over the file's `palette`. A missing or
+//! `PMP_THEME` takes precedence over every file's palette. A missing or
 //! malformed file, unknown token names and invalid colors never stop the
-//! app: they are logged and the default values are kept.
+//! app: they are logged and the previous layer's values are kept.
 //!
 //! The mapping from domain enums (`Status`, `Priority`, `VersionStatus`) to
 //! styles lives here, so the domain layer stays free of any `ratatui`
@@ -35,14 +40,13 @@
 
 use std::collections::BTreeMap;
 use std::str::FromStr;
-use std::sync::OnceLock;
 
 use ratatui::style::{Color, Modifier, Style};
 use serde::Deserialize;
 
 use crate::domain::task::{Priority, Status};
 use crate::domain::version::VersionStatus;
-use crate::screens::components::motion;
+use crate::screens::components::motion::Motion;
 
 /// Environment variable that disables colors when set to a non-empty value.
 pub const NO_COLOR_ENV: &str = "NO_COLOR";
@@ -59,6 +63,47 @@ pub const DEFAULT_PALETTE: &str = "default";
 
 /// Name of the high-contrast (bright ANSI) palette.
 pub const BRIGHT_PALETTE: &str = "bright";
+
+/// Every semantic color token accepted in `[appearance.tokens]` and the
+/// legacy theme file, in a stable order.
+pub const TOKEN_NAMES: [&str; 21] = [
+    "bg",
+    "surface",
+    "border",
+    "border_focus",
+    "text",
+    "muted",
+    "accent",
+    "success",
+    "warning",
+    "danger",
+    "selection_bg",
+    "selection_fg",
+    "status_todo",
+    "status_in_progress",
+    "status_done",
+    "priority_high",
+    "priority_medium",
+    "priority_low",
+    "version_backlog",
+    "version_open",
+    "version_released",
+];
+
+/// Whether `name` is a palette built into PMP.
+pub fn is_valid_palette(name: &str) -> bool {
+    matches!(name, DEFAULT_PALETTE | BRIGHT_PALETTE)
+}
+
+/// Whether `name` is a semantic color token PMP knows.
+pub fn is_valid_token(name: &str) -> bool {
+    TOKEN_NAMES.contains(&name)
+}
+
+/// Whether `value` is a color `ratatui` can parse (a name or `#rrggbb`).
+pub fn is_valid_color(value: &str) -> bool {
+    Color::from_str(value).is_ok()
+}
 
 /// The semantic tokens used across the app.
 ///
@@ -181,18 +226,31 @@ impl Theme {
         theme
     }
 
-    /// Builds the theme from the process environment and the user theme file.
-    pub fn from_env() -> Theme {
-        Theme::from_sources(|key| std::env::var(key).ok(), read_theme_file().as_deref())
+    /// Builds the theme from an already resolved palette, token overrides and
+    /// the color preference. This is how the unified configuration builds the
+    /// theme, so a render never reads a file or the environment.
+    pub fn from_parts(
+        palette: Option<&str>,
+        tokens: &BTreeMap<String, String>,
+        colors_enabled: bool,
+    ) -> Theme {
+        let mut theme = Theme::new(palette, !colors_enabled);
+        for (name, value) in tokens {
+            theme.apply_override(name, value);
+        }
+        theme
     }
 
     /// Builds the theme from an environment lookup and the contents of the
-    /// theme file, if any. `PMP_THEME` wins over the file's `palette`; the
-    /// file's `[colors]` overrides apply on top of the chosen palette.
+    /// legacy theme file, if any. `PMP_THEME` wins over the file's `palette`;
+    /// the file's `[colors]` overrides apply on top of the chosen palette.
     pub fn from_sources(lookup: impl Fn(&str) -> Option<String>, file: Option<&str>) -> Theme {
         let file = file.and_then(parse_theme_file);
         let palette = lookup(THEME_ENV).or_else(|| file.as_ref().and_then(|f| f.palette.clone()));
-        let mut theme = Theme::new(palette.as_deref(), no_color_in(&lookup));
+        let mut theme = Theme::new(
+            palette.as_deref(),
+            no_color_requested(&lookup).unwrap_or(false),
+        );
         if let Some(file) = file {
             for (name, value) in &file.colors {
                 theme.apply_override(name, value);
@@ -207,10 +265,14 @@ impl Theme {
         let color = match Color::from_str(value) {
             Ok(color) => color,
             Err(_) => {
-                tracing::warn!(token = name, value, "invalid color in theme file");
+                tracing::warn!(token = name, value, "ignoring invalid color");
                 return;
             }
         };
+        if !is_valid_token(name) {
+            tracing::warn!(token = name, "ignoring unknown color token");
+            return;
+        }
         let slot = match name {
             "bg" => &mut self.bg,
             "surface" => &mut self.surface,
@@ -234,7 +296,7 @@ impl Theme {
             "version_open" => &mut self.version_open,
             "version_released" => &mut self.version_released,
             _ => {
-                tracing::warn!(token = name, "unknown token in theme file");
+                tracing::warn!(token = name, "ignoring unknown color token");
                 return;
             }
         };
@@ -246,7 +308,10 @@ impl Theme {
     /// Taking the lookup as a parameter keeps the resolution logic testable
     /// without touching the process-wide environment.
     pub fn from_env_with(lookup: impl Fn(&str) -> Option<String>) -> Theme {
-        Theme::new(lookup(THEME_ENV).as_deref(), no_color_in(&lookup))
+        Theme::new(
+            lookup(THEME_ENV).as_deref(),
+            no_color_requested(&lookup).unwrap_or(false),
+        )
     }
 
     /// Foreground style for `color`, honoring the color preference.
@@ -274,19 +339,19 @@ impl Theme {
     }
 
     /// Style of the focused element's border.
-    pub fn border_focus_style(&self) -> Style {
-        self.pulse_fg(self.border_focus)
+    pub fn border_focus_style(&self, motion: &Motion) -> Style {
+        self.pulse_fg(self.border_focus, motion)
     }
 
     /// Foreground that pulses gently while animations are on. Only RGB colors
     /// can be blended, so the default ANSI palette stays steady.
-    pub fn pulse_style(&self, color: Color) -> Style {
-        self.pulse_fg(color)
+    pub fn pulse_style(&self, color: Color, motion: &Motion) -> Style {
+        self.pulse_fg(color, motion)
     }
 
-    fn pulse_fg(&self, color: Color) -> Style {
+    fn pulse_fg(&self, color: Color, motion: &Motion) -> Style {
         if self.colors_enabled {
-            Style::default().fg(motion::pulse_color(color))
+            Style::default().fg(motion.pulse_color(color))
         } else {
             Style::default()
         }
@@ -324,10 +389,10 @@ impl Theme {
     }
 
     /// Style of the selected row.
-    pub fn selection_style(&self) -> Style {
+    pub fn selection_style(&self, motion: &Motion) -> Style {
         if self.colors_enabled {
             Style::default()
-                .bg(motion::pulse_color(self.selection_bg))
+                .bg(motion.pulse_color(self.selection_bg))
                 .fg(self.selection_fg)
         } else {
             Style::default().add_modifier(Modifier::REVERSED)
@@ -374,21 +439,16 @@ impl Theme {
     }
 }
 
-/// Contents of the user theme file, when it exists and can be read.
-pub fn read_theme_file() -> Option<String> {
-    let path = dirs::config_dir()?.join(THEME_FILE);
-    std::fs::read_to_string(path).ok()
-}
-
 /// The user theme file, or `None` (with a log entry) when it is malformed.
 #[derive(Debug, Default, Deserialize)]
-struct ThemeFile {
-    palette: Option<String>,
+pub struct ThemeFile {
+    pub palette: Option<String>,
     #[serde(default)]
-    colors: BTreeMap<String, String>,
+    pub colors: BTreeMap<String, String>,
 }
 
-fn parse_theme_file(text: &str) -> Option<ThemeFile> {
+/// Parses the legacy theme file, logging and ignoring a malformed one.
+pub fn parse_theme_file(text: &str) -> Option<ThemeFile> {
     match toml::from_str(text) {
         Ok(file) => Some(file),
         Err(error) => {
@@ -398,45 +458,19 @@ fn parse_theme_file(text: &str) -> Option<ThemeFile> {
     }
 }
 
-/// `true` when `NO_COLOR` is set to a non-empty value.
-pub fn no_color_requested() -> bool {
-    no_color_in(&|key| std::env::var(key).ok())
-}
-
-/// `true` when the given lookup yields a non-empty `NO_COLOR` value.
-fn no_color_in(lookup: &impl Fn(&str) -> Option<String>) -> bool {
-    lookup(NO_COLOR_ENV).is_some_and(|value| !value.is_empty())
-}
-
-/// The process-wide theme, resolved from the environment on first use.
-pub fn theme() -> &'static Theme {
-    static THEME: OnceLock<Theme> = OnceLock::new();
-    THEME.get_or_init(Theme::from_env)
-}
-
-/// Style of a task status, using the process-wide theme.
-pub fn status_style(status: Status) -> Style {
-    theme().status_style(status)
-}
-
-/// Style of a whole row carrying a task status, using the process-wide theme.
-pub fn status_row_style(status: Status) -> Style {
-    theme().status_row_style(status)
-}
-
-/// Style of a task priority, using the process-wide theme.
-pub fn priority_style(priority: Priority) -> Style {
-    theme().priority_style(priority)
-}
-
-/// Style of a version status, using the process-wide theme.
-pub fn version_status_style(status: VersionStatus) -> Style {
-    theme().version_status_style(status)
+/// The `NO_COLOR` preference from a lookup: `Some(true)` when colors must be
+/// turned off, `None` when the variable is unset or empty.
+pub fn no_color_requested(lookup: &impl Fn(&str) -> Option<String>) -> Option<bool> {
+    lookup(NO_COLOR_ENV)
+        .filter(|value| !value.is_empty())
+        .map(|_| true)
 }
 
 #[cfg(test)]
 mod tests {
     use ratatui::style::{Color, Modifier};
+
+    use crate::screens::components::motion::Motion;
 
     use super::*;
 
@@ -548,7 +582,7 @@ mod tests {
 
         assert!(
             theme
-                .selection_style()
+                .selection_style(&Motion::still())
                 .add_modifier
                 .contains(Modifier::REVERSED)
         );
@@ -575,7 +609,10 @@ mod tests {
     fn selection_style_uses_background_when_colors_are_enabled() {
         let theme = Theme::default_theme();
 
-        assert_eq!(theme.selection_style().bg, Some(theme.selection_bg));
+        assert_eq!(
+            theme.selection_style(&Motion::still()).bg,
+            Some(theme.selection_bg)
+        );
     }
 
     #[test]
@@ -620,6 +657,31 @@ mod tests {
 
     fn no_env(_: &str) -> Option<String> {
         None
+    }
+
+    #[test]
+    fn every_documented_token_has_a_real_slot() {
+        for name in TOKEN_NAMES {
+            let mut theme = Theme::default_theme();
+            theme.apply_override(name, "#010203");
+            assert_ne!(
+                theme,
+                Theme::default_theme(),
+                "token {name:?} is documented but has no destination field"
+            );
+        }
+    }
+
+    #[test]
+    fn palette_and_token_validators_cover_the_documented_names() {
+        assert!(is_valid_palette(DEFAULT_PALETTE));
+        assert!(is_valid_palette(BRIGHT_PALETTE));
+        assert!(!is_valid_palette("neon"));
+        assert!(is_valid_token("accent"));
+        assert!(!is_valid_token("not_a_token"));
+        assert!(is_valid_color("#7aa2f7"));
+        assert!(is_valid_color("red"));
+        assert!(!is_valid_color("no-such-color"));
     }
 
     #[test]

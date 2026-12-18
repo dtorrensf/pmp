@@ -7,11 +7,16 @@
 //! (Liskov Substitution Principle). Add new behavioral guarantees here
 //! whenever the trait contract grows.
 
-use crate::db::repository::{Repository, RepositoryPolicy, TaskFilter};
+use crate::db::repository::{
+    DependencyCounts, Repository, RepositoryPolicy, SnapshotRepository, TaskFilter,
+};
 use crate::db::sqlite::SqliteRepository;
 use crate::db::stub::StubRepository;
-use crate::domain::error::AppError;
-use crate::domain::task::{Priority, Status};
+use crate::domain::agent_run::AgentRunStatus;
+use crate::domain::error::{AppError, ErrorCode};
+use crate::domain::project::Project;
+use crate::domain::task::{Priority, Status, Task};
+use crate::domain::task_batch::{BatchDependency, TaskBatchItem};
 use crate::domain::validation::{MAX_NAME_LEN, MAX_TEXT_LEN};
 use crate::domain::version::VersionStatus;
 
@@ -32,7 +37,7 @@ fn for_each_repo(f: impl Fn(&str, &dyn Repository)) {
 }
 
 fn create_task(repo: &dyn Repository) -> i64 {
-    let project = repo.create_project("P", "").unwrap();
+    let project = repo.create_project("P", "", None).unwrap();
     repo.create_task(
         project.id.unwrap(),
         repo.default_version_id(project.id.unwrap()).unwrap(),
@@ -87,7 +92,7 @@ fn add_task_note_accepts_valid_content() {
 fn create_project_rejects_oversized_name() {
     for_each_repo(|name, repo| {
         let long = "a".repeat(MAX_NAME_LEN + 1);
-        let result = repo.create_project(&long, "");
+        let result = repo.create_project(&long, "", None);
         assert!(
             matches!(result, Err(AppError::Validation(_))),
             "{name}: expected Validation error for an oversized project name, got {result:?}"
@@ -98,7 +103,7 @@ fn create_project_rejects_oversized_name() {
 #[test]
 fn create_task_rejects_oversized_description() {
     for_each_repo(|name, repo| {
-        let project = repo.create_project("P", "").unwrap();
+        let project = repo.create_project("P", "", None).unwrap();
         let project_id = project.id.unwrap();
         let version_id = repo.default_version_id(project_id).unwrap();
         let long = "a".repeat(MAX_TEXT_LEN + 1);
@@ -133,7 +138,7 @@ fn add_task_note_rejects_oversized_content() {
 #[test]
 fn list_tasks_page_filters_in_storage_and_paginates() {
     for_each_repo(|name, repo| {
-        let project = repo.create_project("P", "").unwrap();
+        let project = repo.create_project("P", "", None).unwrap();
         let project_id = project.id.unwrap();
         let version_id = repo.default_version_id(project_id).unwrap();
         for (task_name, status, priority) in [
@@ -151,6 +156,7 @@ fn list_tasks_page_filters_in_storage_and_paginates() {
             version_id: Some(version_id),
             status: Some(Status::Todo),
             priority: None,
+            ..Default::default()
         };
         assert_eq!(repo.count_tasks(&todo).unwrap(), 2, "{name}");
         assert_eq!(
@@ -161,7 +167,7 @@ fn list_tasks_page_filters_in_storage_and_paginates() {
 
         let high = TaskFilter {
             priority: Some(Priority::High),
-            ..todo
+            ..todo.clone()
         };
         assert_eq!(repo.count_tasks(&high).unwrap(), 1, "{name}");
         let page = repo.list_tasks_page(&high, 10, 0).unwrap();
@@ -172,7 +178,7 @@ fn list_tasks_page_filters_in_storage_and_paginates() {
 
         let done = TaskFilter {
             status: Some(Status::Done),
-            ..todo
+            ..todo.clone()
         };
         assert_eq!(repo.count_tasks(&done).unwrap(), 1, "{name}");
         assert_eq!(
@@ -196,6 +202,27 @@ fn list_task_notes_orders_newest_first() {
             "{name}: newest note must come first"
         );
         assert_eq!(notes[1].id, first.id, "{name}: oldest note must come last");
+    });
+}
+
+#[test]
+fn get_task_note_returns_the_stored_note() {
+    for_each_repo(|name, repo| {
+        let task_id = create_task(repo);
+        let note = repo.add_task_note(task_id, "stored note").unwrap();
+        let found = repo.get_task_note(note.id.unwrap()).unwrap();
+        assert_eq!(found, note, "{name}");
+    });
+}
+
+#[test]
+fn get_task_note_unknown_id_returns_not_found() {
+    for_each_repo(|name, repo| {
+        let result = repo.get_task_note(999);
+        assert!(
+            matches!(result, Err(AppError::NotFound)),
+            "{name}: expected NotFound for unknown note id, got {result:?}"
+        );
     });
 }
 
@@ -226,7 +253,7 @@ fn delete_task_cascades_notes() {
 #[test]
 fn create_version_round_trips_and_defaults_to_backlog() {
     for_each_repo(|name, repo| {
-        let project = repo.create_project("P", "").unwrap();
+        let project = repo.create_project("P", "", None).unwrap();
         let pid = project.id.unwrap();
         let version = repo.create_version(pid, "v1.0.0", "first").unwrap();
         assert!(version.id.is_some(), "{name}");
@@ -244,7 +271,7 @@ fn create_version_round_trips_and_defaults_to_backlog() {
 #[test]
 fn create_version_with_status_stores_the_status_in_a_single_write() {
     for_each_repo(|name, repo| {
-        let pid = repo.create_project("P", "").unwrap().id.unwrap();
+        let pid = repo.create_project("P", "", None).unwrap().id.unwrap();
         let version = repo
             .create_version_with_status(pid, "v1.0.0", "first", VersionStatus::Released)
             .unwrap();
@@ -262,7 +289,7 @@ fn create_version_with_status_stores_the_status_in_a_single_write() {
 #[test]
 fn create_version_rejects_empty_and_duplicate_names() {
     for_each_repo(|name, repo| {
-        let pid = repo.create_project("P", "").unwrap().id.unwrap();
+        let pid = repo.create_project("P", "", None).unwrap().id.unwrap();
         assert!(
             matches!(
                 repo.create_version(pid, "  ", ""),
@@ -274,7 +301,7 @@ fn create_version_rejects_empty_and_duplicate_names() {
         assert!(
             matches!(
                 repo.create_version(pid, "v1.0.0", ""),
-                Err(AppError::Validation(_))
+                Err(AppError::DuplicateName(_))
             ),
             "{name}: duplicate name"
         );
@@ -284,7 +311,7 @@ fn create_version_rejects_empty_and_duplicate_names() {
 #[test]
 fn new_project_has_default_version() {
     for_each_repo(|name, repo| {
-        let pid = repo.create_project("P", "").unwrap().id.unwrap();
+        let pid = repo.create_project("P", "", None).unwrap().id.unwrap();
         let versions = repo.list_versions_by_project(pid).unwrap();
         assert_eq!(versions.len(), 1, "{name}");
         assert_eq!(versions[0].name, "v0", "{name}");
@@ -294,7 +321,7 @@ fn new_project_has_default_version() {
 #[test]
 fn list_versions_orders_open_backlog_released_and_newest_first_within_each() {
     for_each_repo(|name, repo| {
-        let pid = repo.create_project("P", "").unwrap().id.unwrap();
+        let pid = repo.create_project("P", "", None).unwrap().id.unwrap();
         // `v0` already exists as Backlog.
         let released = repo.create_version(pid, "v1.0.0", "").unwrap();
         repo.update_version(released.id.unwrap(), "v1.0.0", "", VersionStatus::Released)
@@ -324,13 +351,13 @@ fn list_versions_orders_open_backlog_released_and_newest_first_within_each() {
 #[test]
 fn update_version_rejects_duplicate_name_and_missing_id() {
     for_each_repo(|name, repo| {
-        let pid = repo.create_project("P", "").unwrap().id.unwrap();
+        let pid = repo.create_project("P", "", None).unwrap().id.unwrap();
         let a = repo.create_version(pid, "v1.0.0", "").unwrap();
         repo.create_version(pid, "v1.1.0", "").unwrap();
         assert!(
             matches!(
                 repo.update_version(a.id.unwrap(), "v1.1.0", "", VersionStatus::Open),
-                Err(AppError::Validation(_))
+                Err(AppError::DuplicateName(_))
             ),
             "{name}: rename to existing"
         );
@@ -347,7 +374,7 @@ fn update_version_rejects_duplicate_name_and_missing_id() {
 #[test]
 fn next_version_name_follows_highest_semver() {
     for_each_repo(|name, repo| {
-        let pid = repo.create_project("P", "").unwrap().id.unwrap();
+        let pid = repo.create_project("P", "", None).unwrap().id.unwrap();
         assert_eq!(repo.next_version_name(pid).unwrap(), "v0.1.0", "{name}");
         repo.create_version(pid, "v0.1.0", "").unwrap();
         repo.create_version(pid, "v1.2.3", "").unwrap();
@@ -358,8 +385,8 @@ fn next_version_name_follows_highest_semver() {
 #[test]
 fn create_task_rejects_version_from_another_project() {
     for_each_repo(|name, repo| {
-        let a = repo.create_project("A", "").unwrap().id.unwrap();
-        let b = repo.create_project("B", "").unwrap().id.unwrap();
+        let a = repo.create_project("A", "", None).unwrap().id.unwrap();
+        let b = repo.create_project("B", "", None).unwrap().id.unwrap();
         let foreign = repo.default_version_id(b).unwrap();
         assert!(
             matches!(
@@ -374,7 +401,7 @@ fn create_task_rejects_version_from_another_project() {
 #[test]
 fn add_dependency_rejects_cross_version_tasks() {
     for_each_repo(|name, repo| {
-        let pid = repo.create_project("P", "").unwrap().id.unwrap();
+        let pid = repo.create_project("P", "", None).unwrap().id.unwrap();
         let v1 = repo.default_version_id(pid).unwrap();
         let v2 = repo.create_version(pid, "v1.0.0", "").unwrap().id.unwrap();
         let a = repo
@@ -395,12 +422,65 @@ fn add_dependency_rejects_cross_version_tasks() {
 }
 
 #[test]
+fn dependency_counts_matches_individual_queries() {
+    for_each_repo(|name, repo| {
+        let pid = repo.create_project("P", "", None).unwrap().id.unwrap();
+        let v = repo.default_version_id(pid).unwrap();
+        let a = task_in_version(repo, pid, v, "A");
+        let b = task_in_version(repo, pid, v, "B");
+        let c = task_in_version(repo, pid, v, "C");
+        let isolated = task_in_version(repo, pid, v, "Isolated");
+        // B waits for A; C waits for A and B: one task has no edges at all.
+        repo.add_dependency(b, a).unwrap();
+        repo.add_dependency(c, a).unwrap();
+        repo.add_dependency(c, b).unwrap();
+
+        // Duplicates and unknown ids must not duplicate or invent entries.
+        let ids = vec![a, b, c, isolated, a, 999_999];
+        let counts = repo.dependency_counts(&ids).unwrap();
+        for id in [a, b, c, isolated] {
+            let expected = DependencyCounts {
+                depends_on: repo.get_dependencies(id).unwrap().len() as u32,
+                blocks: repo.get_dependents(id).unwrap().len() as u32,
+            };
+            assert_eq!(
+                counts.get(&id).copied().unwrap_or_default(),
+                expected,
+                "{name}: task {id}"
+            );
+        }
+        assert_eq!(
+            counts.get(&a).copied().unwrap_or_default(),
+            DependencyCounts {
+                depends_on: 0,
+                blocks: 2
+            },
+            "{name}: A"
+        );
+        assert_eq!(
+            counts.get(&c).copied().unwrap_or_default(),
+            DependencyCounts {
+                depends_on: 2,
+                blocks: 0
+            },
+            "{name}: C"
+        );
+        assert!(!counts.contains_key(&isolated), "{name}: isolated task");
+        assert!(!counts.contains_key(&999_999), "{name}: unknown task");
+        assert!(
+            repo.dependency_counts(&[]).unwrap().is_empty(),
+            "{name}: empty page"
+        );
+    });
+}
+
+#[test]
 fn delete_project_removes_its_versions_tasks_notes_dependencies_and_summaries() {
     for_each_repo(|name, repo| {
-        let pid = repo.create_project("P", "").unwrap().id.unwrap();
+        let pid = repo.create_project("P", "", None).unwrap().id.unwrap();
         let v1 = repo.default_version_id(pid).unwrap();
         let v2 = repo.create_version(pid, "v1.0.0", "").unwrap().id.unwrap();
-        let keep_pid = repo.create_project("Keep", "").unwrap().id.unwrap();
+        let keep_pid = repo.create_project("Keep", "", None).unwrap().id.unwrap();
         let keep_v = repo.default_version_id(keep_pid).unwrap();
 
         let v1_task = task_in_version(repo, pid, v1, "V1");
@@ -459,7 +539,7 @@ fn delete_project_removes_its_versions_tasks_notes_dependencies_and_summaries() 
 #[test]
 fn delete_version_removes_its_tasks_and_dependencies() {
     for_each_repo(|name, repo| {
-        let pid = repo.create_project("P", "").unwrap().id.unwrap();
+        let pid = repo.create_project("P", "", None).unwrap().id.unwrap();
         let v1 = repo.default_version_id(pid).unwrap();
         let v2 = repo.create_version(pid, "v1.0.0", "").unwrap().id.unwrap();
         let keep = repo
@@ -505,7 +585,7 @@ fn task_in_version(repo: &dyn Repository, pid: i64, version: i64, name: &str) ->
 #[test]
 fn ids_are_scoped_per_table_like_sqlite_rowids() {
     for_each_repo(|name, repo| {
-        let pid = repo.create_project("P", "").unwrap().id.unwrap();
+        let pid = repo.create_project("P", "", None).unwrap().id.unwrap();
         let vid = repo.default_version_id(pid).unwrap();
         let tid = task_in_version(repo, pid, vid, "T");
         let note = repo.add_task_note(tid, "n").unwrap();
@@ -520,7 +600,7 @@ fn ids_are_scoped_per_table_like_sqlite_rowids() {
 #[test]
 fn set_dependencies_replaces_full_set_and_clears_on_empty() {
     for_each_repo(|name, repo| {
-        let pid = repo.create_project("P", "").unwrap().id.unwrap();
+        let pid = repo.create_project("P", "", None).unwrap().id.unwrap();
         let v = repo.default_version_id(pid).unwrap();
         let a = task_in_version(repo, pid, v, "A");
         let b = task_in_version(repo, pid, v, "B");
@@ -538,7 +618,7 @@ fn set_dependencies_replaces_full_set_and_clears_on_empty() {
 #[test]
 fn set_dependencies_rejects_invalid_sets_without_changing_anything() {
     for_each_repo(|name, repo| {
-        let pid = repo.create_project("P", "").unwrap().id.unwrap();
+        let pid = repo.create_project("P", "", None).unwrap().id.unwrap();
         let v1 = repo.default_version_id(pid).unwrap();
         let v2 = repo.create_version(pid, "v2", "").unwrap().id.unwrap();
         let a = task_in_version(repo, pid, v1, "A");
@@ -593,7 +673,7 @@ fn set_dependencies_rejects_invalid_sets_without_changing_anything() {
 #[test]
 fn set_dependencies_detects_cycles_inside_the_new_set() {
     for_each_repo(|name, repo| {
-        let pid = repo.create_project("P", "").unwrap().id.unwrap();
+        let pid = repo.create_project("P", "", None).unwrap().id.unwrap();
         let v = repo.default_version_id(pid).unwrap();
         let a = task_in_version(repo, pid, v, "A");
         let b = task_in_version(repo, pid, v, "B");
@@ -642,7 +722,7 @@ fn update_task_priority_unknown_id_returns_not_found() {
 #[test]
 fn list_tasks_by_version_only_returns_that_version() {
     for_each_repo(|name, repo| {
-        let pid = repo.create_project("P", "").unwrap().id.unwrap();
+        let pid = repo.create_project("P", "", None).unwrap().id.unwrap();
         let v1 = repo.default_version_id(pid).unwrap();
         let v2 = repo.create_version(pid, "v1.0.0", "").unwrap().id.unwrap();
         repo.create_task(pid, v1, "A", "", Status::Todo, Priority::Low)
@@ -659,7 +739,7 @@ fn list_tasks_by_version_only_returns_that_version() {
 #[test]
 fn move_task_reassigns_only_version_id() {
     for_each_repo(|name, repo| {
-        let pid = repo.create_project("P", "").unwrap().id.unwrap();
+        let pid = repo.create_project("P", "", None).unwrap().id.unwrap();
         let v1 = repo.default_version_id(pid).unwrap();
         let v2 = repo.create_version(pid, "v1.0.0", "").unwrap().id.unwrap();
         let id = repo
@@ -685,7 +765,7 @@ fn move_task_reassigns_only_version_id() {
 #[test]
 fn move_task_keeps_notes() {
     for_each_repo(|name, repo| {
-        let pid = repo.create_project("P", "").unwrap().id.unwrap();
+        let pid = repo.create_project("P", "", None).unwrap().id.unwrap();
         let v1 = repo.default_version_id(pid).unwrap();
         let v2 = repo.create_version(pid, "v1.0.0", "").unwrap().id.unwrap();
         let id = repo
@@ -704,8 +784,8 @@ fn move_task_keeps_notes() {
 #[test]
 fn move_task_rejects_version_from_another_project() {
     for_each_repo(|name, repo| {
-        let p1 = repo.create_project("P1", "").unwrap().id.unwrap();
-        let p2 = repo.create_project("P2", "").unwrap().id.unwrap();
+        let p1 = repo.create_project("P1", "", None).unwrap().id.unwrap();
+        let p2 = repo.create_project("P2", "", None).unwrap().id.unwrap();
         let v1 = repo.default_version_id(p1).unwrap();
         let foreign = repo.default_version_id(p2).unwrap();
         let id = repo
@@ -722,7 +802,7 @@ fn move_task_rejects_version_from_another_project() {
 #[test]
 fn move_task_rejects_tasks_with_dependencies_or_dependents() {
     for_each_repo(|name, repo| {
-        let pid = repo.create_project("P", "").unwrap().id.unwrap();
+        let pid = repo.create_project("P", "", None).unwrap().id.unwrap();
         let v1 = repo.default_version_id(pid).unwrap();
         let v2 = repo.create_version(pid, "v1.0.0", "").unwrap().id.unwrap();
         let a = task_in_version(repo, pid, v1, "A");
@@ -731,9 +811,15 @@ fn move_task_rejects_tasks_with_dependencies_or_dependents() {
 
         // b depends on a: both are blocked from moving.
         let err = repo.move_task(b, v2).unwrap_err();
-        assert!(matches!(err, AppError::Validation(_)), "{name}: {err:?}");
+        assert!(
+            matches!(err, AppError::InvalidTransition(_)),
+            "{name}: {err:?}"
+        );
         let err = repo.move_task(a, v2).unwrap_err();
-        assert!(matches!(err, AppError::Validation(_)), "{name}: {err:?}");
+        assert!(
+            matches!(err, AppError::InvalidTransition(_)),
+            "{name}: {err:?}"
+        );
         assert_eq!(repo.get_task(a).unwrap().version_id, v1, "{name}");
         assert_eq!(repo.get_task(b).unwrap().version_id, v1, "{name}");
         assert_eq!(repo.get_dependencies(b).unwrap(), vec![a], "{name}");
@@ -747,7 +833,7 @@ fn move_task_rejects_tasks_with_dependencies_or_dependents() {
 #[test]
 fn move_task_to_current_version_is_noop() {
     for_each_repo(|name, repo| {
-        let pid = repo.create_project("P", "").unwrap().id.unwrap();
+        let pid = repo.create_project("P", "", None).unwrap().id.unwrap();
         let v1 = repo.default_version_id(pid).unwrap();
         let a = task_in_version(repo, pid, v1, "A");
         let b = task_in_version(repo, pid, v1, "B");
@@ -762,7 +848,7 @@ fn move_task_to_current_version_is_noop() {
 #[test]
 fn move_task_unknown_task_or_version_returns_not_found() {
     for_each_repo(|name, repo| {
-        let pid = repo.create_project("P", "").unwrap().id.unwrap();
+        let pid = repo.create_project("P", "", None).unwrap().id.unwrap();
         let v1 = repo.default_version_id(pid).unwrap();
         let id = task_in_version(repo, pid, v1, "A");
         let err = repo.move_task(999_999, v1).unwrap_err();
@@ -775,7 +861,7 @@ fn move_task_unknown_task_or_version_returns_not_found() {
 #[test]
 fn can_compact_rejects_non_done_tasks() {
     for_each_repo(|name, repo| {
-        let pid = repo.create_project("P", "").unwrap().id.unwrap();
+        let pid = repo.create_project("P", "", None).unwrap().id.unwrap();
         let v = repo.create_version(pid, "v1.0.0", "").unwrap().id.unwrap();
         let a = task_in_version(repo, pid, v, "A");
         assert!(
@@ -790,7 +876,7 @@ fn can_compact_rejects_non_done_tasks() {
 #[test]
 fn can_compact_rejects_empty_version_without_previous_summary() {
     for_each_repo(|name, repo| {
-        let pid = repo.create_project("P", "").unwrap().id.unwrap();
+        let pid = repo.create_project("P", "", None).unwrap().id.unwrap();
         let v = repo.create_version(pid, "v1.0.0", "").unwrap().id.unwrap();
         assert!(
             matches!(repo.can_compact(v), Err(AppError::Validation(_))),
@@ -802,7 +888,7 @@ fn can_compact_rejects_empty_version_without_previous_summary() {
 #[test]
 fn can_compact_accepts_empty_version_with_previous_summary() {
     for_each_repo(|name, repo| {
-        let pid = repo.create_project("P", "").unwrap().id.unwrap();
+        let pid = repo.create_project("P", "", None).unwrap().id.unwrap();
         let v = repo.create_version(pid, "v1.0.0", "").unwrap().id.unwrap();
         let a = task_in_version(repo, pid, v, "A");
         repo.update_task_status(a, Status::Done).unwrap();
@@ -816,7 +902,7 @@ fn can_compact_accepts_empty_version_with_previous_summary() {
 #[test]
 fn build_compact_snapshot_omits_previous_summary_on_first_compaction() {
     for_each_repo(|name, repo| {
-        let pid = repo.create_project("P", "").unwrap().id.unwrap();
+        let pid = repo.create_project("P", "", None).unwrap().id.unwrap();
         let v = repo.create_version(pid, "v1.0.0", "").unwrap().id.unwrap();
         let a = task_in_version(repo, pid, v, "A");
         repo.update_task_status(a, Status::Done).unwrap();
@@ -830,7 +916,7 @@ fn build_compact_snapshot_omits_previous_summary_on_first_compaction() {
 #[test]
 fn build_compact_snapshot_includes_previous_summary_recursively() {
     for_each_repo(|name, repo| {
-        let pid = repo.create_project("P", "").unwrap().id.unwrap();
+        let pid = repo.create_project("P", "", None).unwrap().id.unwrap();
         let v = repo.create_version(pid, "v1.0.0", "").unwrap().id.unwrap();
         let a = task_in_version(repo, pid, v, "A");
         repo.update_task_status(a, Status::Done).unwrap();
@@ -854,7 +940,7 @@ fn build_compact_snapshot_includes_previous_summary_recursively() {
 #[test]
 fn delete_done_tasks_by_version_cascades_notes_and_dependencies() {
     for_each_repo(|name, repo| {
-        let pid = repo.create_project("P", "").unwrap().id.unwrap();
+        let pid = repo.create_project("P", "", None).unwrap().id.unwrap();
         let keep_v = repo.default_version_id(pid).unwrap();
         let keep = task_in_version(repo, pid, keep_v, "Keep");
         let v = repo.create_version(pid, "v1.0.0", "").unwrap().id.unwrap();
@@ -880,7 +966,7 @@ fn delete_done_tasks_by_version_cascades_notes_and_dependencies() {
 #[test]
 fn delete_done_tasks_by_version_keeps_todo_tasks_intact() {
     for_each_repo(|name, repo| {
-        let pid = repo.create_project("P", "").unwrap().id.unwrap();
+        let pid = repo.create_project("P", "", None).unwrap().id.unwrap();
         let v = repo.create_version(pid, "v1.0.0", "").unwrap().id.unwrap();
         let done = task_in_version(repo, pid, v, "Done");
         let todo = task_in_version(repo, pid, v, "Todo");
@@ -903,7 +989,7 @@ fn delete_done_tasks_by_version_keeps_todo_tasks_intact() {
 #[test]
 fn can_compact_rejects_in_progress_tasks() {
     for_each_repo(|name, repo| {
-        let pid = repo.create_project("P", "").unwrap().id.unwrap();
+        let pid = repo.create_project("P", "", None).unwrap().id.unwrap();
         let v = repo.create_version(pid, "v1.0.0", "").unwrap().id.unwrap();
         let done = task_in_version(repo, pid, v, "Done");
         let wip = task_in_version(repo, pid, v, "WIP");
@@ -919,7 +1005,7 @@ fn can_compact_rejects_in_progress_tasks() {
 #[test]
 fn can_compact_rejects_only_todo_without_previous_summary() {
     for_each_repo(|name, repo| {
-        let pid = repo.create_project("P", "").unwrap().id.unwrap();
+        let pid = repo.create_project("P", "", None).unwrap().id.unwrap();
         let v = repo.create_version(pid, "v1.0.0", "").unwrap().id.unwrap();
         task_in_version(repo, pid, v, "A");
         task_in_version(repo, pid, v, "B");
@@ -933,7 +1019,7 @@ fn can_compact_rejects_only_todo_without_previous_summary() {
 #[test]
 fn can_compact_accepts_mix_of_done_and_todo() {
     for_each_repo(|name, repo| {
-        let pid = repo.create_project("P", "").unwrap().id.unwrap();
+        let pid = repo.create_project("P", "", None).unwrap().id.unwrap();
         let v = repo.create_version(pid, "v1.0.0", "").unwrap().id.unwrap();
         let done = task_in_version(repo, pid, v, "Done");
         task_in_version(repo, pid, v, "Todo");
@@ -945,7 +1031,7 @@ fn can_compact_accepts_mix_of_done_and_todo() {
 #[test]
 fn build_compact_snapshot_contains_only_done_tasks_with_their_notes_and_deps() {
     for_each_repo(|name, repo| {
-        let pid = repo.create_project("P", "").unwrap().id.unwrap();
+        let pid = repo.create_project("P", "", None).unwrap().id.unwrap();
         let v = repo.create_version(pid, "v1.0.0", "").unwrap().id.unwrap();
         let a = task_in_version(repo, pid, v, "A");
         let b = task_in_version(repo, pid, v, "B");
@@ -975,7 +1061,7 @@ fn build_compact_snapshot_contains_only_done_tasks_with_their_notes_and_deps() {
 #[test]
 fn create_version_summary_rejects_duplicate_for_same_version() {
     for_each_repo(|name, repo| {
-        let pid = repo.create_project("P", "").unwrap().id.unwrap();
+        let pid = repo.create_project("P", "", None).unwrap().id.unwrap();
         let v = repo.create_version(pid, "v1.0.0", "").unwrap().id.unwrap();
         let a = task_in_version(repo, pid, v, "A");
         repo.update_task_status(a, Status::Done).unwrap();
@@ -984,7 +1070,7 @@ fn create_version_summary_rejects_duplicate_for_same_version() {
         assert!(
             matches!(
                 repo.create_version_summary(v, "Second", &snapshot),
-                Err(AppError::Validation(_))
+                Err(AppError::DuplicateName(_))
             ),
             "{name}"
         );
@@ -994,7 +1080,7 @@ fn create_version_summary_rejects_duplicate_for_same_version() {
 #[test]
 fn delete_version_summary_allows_recreate() {
     for_each_repo(|name, repo| {
-        let pid = repo.create_project("P", "").unwrap().id.unwrap();
+        let pid = repo.create_project("P", "", None).unwrap().id.unwrap();
         let v = repo.create_version(pid, "v1.0.0", "").unwrap().id.unwrap();
         let a = task_in_version(repo, pid, v, "A");
         repo.update_task_status(a, Status::Done).unwrap();
@@ -1016,7 +1102,7 @@ fn delete_version_summary_allows_recreate() {
 #[test]
 fn compact_flow_preserves_unique_invariant() {
     for_each_repo(|name, repo| {
-        let pid = repo.create_project("P", "").unwrap().id.unwrap();
+        let pid = repo.create_project("P", "", None).unwrap().id.unwrap();
         let v = repo.create_version(pid, "v1.0.0", "").unwrap().id.unwrap();
         let a = task_in_version(repo, pid, v, "A");
         repo.update_task_status(a, Status::Done).unwrap();
@@ -1086,7 +1172,7 @@ fn update_task_sets_and_clears_completed_at() {
 #[test]
 fn compact_version_replaces_summary_and_removes_only_done_tasks() {
     for_each_repo(|name, repo| {
-        let pid = repo.create_project("P", "").unwrap().id.unwrap();
+        let pid = repo.create_project("P", "", None).unwrap().id.unwrap();
         let v = repo.create_version(pid, "v1.0.0", "").unwrap().id.unwrap();
         let a = task_in_version(repo, pid, v, "A");
         let b = task_in_version(repo, pid, v, "B");
@@ -1112,7 +1198,7 @@ fn compact_version_replaces_summary_and_removes_only_done_tasks() {
 #[test]
 fn compact_version_on_unknown_version_changes_nothing() {
     for_each_repo(|name, repo| {
-        let pid = repo.create_project("P", "").unwrap().id.unwrap();
+        let pid = repo.create_project("P", "", None).unwrap().id.unwrap();
         let v = repo.create_version(pid, "v1.0.0", "").unwrap().id.unwrap();
         let a = task_in_version(repo, pid, v, "A");
         repo.update_task_status(a, Status::Done).unwrap();
@@ -1124,7 +1210,7 @@ fn compact_version_on_unknown_version_changes_nothing() {
 }
 
 fn two_tasks(repo: &dyn Repository) -> (i64, i64) {
-    let project = repo.create_project("P", "").unwrap();
+    let project = repo.create_project("P", "", None).unwrap();
     let pid = project.id.unwrap();
     let vid = repo.default_version_id(pid).unwrap();
     let create = |name: &str| {
@@ -1143,15 +1229,30 @@ fn done_is_rejected_while_a_dependency_is_incomplete() {
         repo.add_dependency(a, b).unwrap();
 
         match repo.update_task_status(a, Status::Done) {
-            Err(AppError::Validation(message)) => {
-                assert!(message.contains("incomplete dependencies"), "{name}");
+            Err(error @ AppError::DependencyBlocked { .. }) => {
+                assert!(
+                    error.to_string().contains("incomplete dependencies"),
+                    "{name}"
+                );
+                assert_eq!(
+                    error.blockers(),
+                    [b],
+                    "{name}: blockers travel with the error"
+                );
+                assert_eq!(
+                    error.code(),
+                    crate::domain::error::ErrorCode::DependencyBlocked
+                );
             }
-            other => panic!("{name}: expected validation error, got {other:?}"),
+            other => panic!("{name}: expected dependency blocked, got {other:?}"),
         }
         assert_eq!(repo.get_task(a).unwrap().status, Status::Todo, "{name}");
 
         let edit = repo.update_task(a, "A", "", Status::Done, Priority::Medium);
-        assert!(matches!(edit, Err(AppError::Validation(_))), "{name}");
+        assert!(
+            matches!(edit, Err(AppError::DependencyBlocked { .. })),
+            "{name}"
+        );
         assert_eq!(repo.get_task(a).unwrap().status, Status::Todo, "{name}");
     });
 }
@@ -1186,4 +1287,781 @@ fn done_to_done_is_a_noop_even_with_incomplete_dependencies() {
         let edit = repo.update_task(a, "A", "", Status::Done, Priority::Medium);
         assert!(edit.is_ok(), "{name}: {edit:?}");
     });
+}
+
+#[test]
+fn list_ready_tasks_excludes_blocked_and_non_todo_tasks() {
+    for_each_repo(|name, repo| {
+        let pid = repo.create_project("P", "", None).unwrap().id.unwrap();
+        let vid = repo.default_version_id(pid).unwrap();
+        let add = |task_name: &str, status: Status, priority: Priority| {
+            repo.create_task(pid, vid, task_name, "", status, priority)
+                .unwrap()
+                .id
+                .unwrap()
+        };
+        add("low", Status::Todo, Priority::Low);
+        add("high", Status::Todo, Priority::High);
+        add("progress", Status::InProgress, Priority::High);
+        let blocked = add("blocked", Status::Todo, Priority::High);
+        let blocker = add("blocker", Status::Todo, Priority::Low);
+        repo.add_dependency(blocked, blocker).unwrap();
+
+        let names = |repo: &dyn Repository| -> Vec<String> {
+            repo.list_ready_tasks(pid, Some(vid))
+                .unwrap()
+                .into_iter()
+                .map(|t| t.name)
+                .collect()
+        };
+        // Highest priority first, then lowest id; blocked and in-progress tasks are out.
+        assert_eq!(names(repo), vec!["high", "low", "blocker"], "{name}");
+
+        repo.update_task_status(blocker, Status::Done).unwrap();
+        assert_eq!(names(repo), vec!["high", "blocked", "low"], "{name}");
+    });
+}
+
+#[test]
+fn list_ready_tasks_is_scoped_to_the_project() {
+    for_each_repo(|name, repo| {
+        let pid = repo.create_project("P", "", None).unwrap().id.unwrap();
+        let other = repo.create_project("Q", "", None).unwrap().id.unwrap();
+        repo.create_task(
+            other,
+            repo.default_version_id(other).unwrap(),
+            "elsewhere",
+            "",
+            Status::Todo,
+            Priority::High,
+        )
+        .unwrap();
+        assert!(
+            repo.list_ready_tasks(pid, None).unwrap().is_empty(),
+            "{name}"
+        );
+    });
+}
+
+#[test]
+fn claim_next_ready_task_takes_the_top_task_and_records_the_note() {
+    for_each_repo(|name, repo| {
+        let pid = repo.create_project("P", "", None).unwrap().id.unwrap();
+        let vid = repo.default_version_id(pid).unwrap();
+        repo.create_task(pid, vid, "low", "", Status::Todo, Priority::Low)
+            .unwrap();
+        repo.create_task(pid, vid, "high", "", Status::Todo, Priority::High)
+            .unwrap();
+
+        let claimed = repo
+            .claim_next_ready_task(pid, Some(vid), Some("starting"))
+            .unwrap();
+        assert_eq!(claimed.name, "high", "{name}");
+        assert_eq!(claimed.status, Status::InProgress, "{name}");
+        assert_eq!(claimed.completed_at, None, "{name}");
+        let notes = repo.list_task_notes(claimed.id.unwrap()).unwrap();
+        assert_eq!(notes.len(), 1, "{name}");
+        assert_eq!(notes[0].content, "starting", "{name}");
+
+        let second = repo.claim_next_ready_task(pid, Some(vid), None).unwrap();
+        assert_eq!(second.name, "low", "{name}");
+        assert_ne!(second.id, claimed.id, "{name}");
+    });
+}
+
+#[test]
+fn claim_next_ready_task_without_ready_tasks_changes_nothing() {
+    for_each_repo(|name, repo| {
+        let pid = repo.create_project("P", "", None).unwrap().id.unwrap();
+        let vid = repo.default_version_id(pid).unwrap();
+        let blocked = repo
+            .create_task(pid, vid, "blocked", "", Status::Todo, Priority::High)
+            .unwrap()
+            .id
+            .unwrap();
+        let blocker = repo
+            .create_task(pid, vid, "blocker", "", Status::Todo, Priority::Low)
+            .unwrap()
+            .id
+            .unwrap();
+        repo.add_dependency(blocked, blocker).unwrap();
+        repo.update_task_status(blocker, Status::InProgress)
+            .unwrap();
+
+        // The only todo task is blocked: nothing may be claimed.
+        let result = repo.claim_next_ready_task(pid, None, Some("note"));
+        assert!(
+            matches!(result, Err(AppError::NoReadyTask(_))),
+            "{name}: {result:?}"
+        );
+        assert_eq!(
+            repo.get_task(blocked).unwrap().status,
+            Status::Todo,
+            "{name}"
+        );
+        assert!(repo.list_task_notes(blocked).unwrap().is_empty(), "{name}");
+    });
+}
+
+#[test]
+fn task_filters_narrow_the_listing_the_same_way_everywhere() {
+    use crate::db::repository::Readiness;
+
+    for_each_repo(|name, repo| {
+        let pid = repo.create_project("P", "", None).unwrap().id.unwrap();
+        let vid = repo.default_version_id(pid).unwrap();
+        let add = |task_name: &str, description: &str, status: Status, priority: Priority| {
+            repo.create_task(pid, vid, task_name, description, status, priority)
+                .unwrap()
+                .id
+                .unwrap()
+        };
+        let design = add(
+            "Diseño de la API",
+            "Revisar ÉCRAN",
+            Status::Todo,
+            Priority::High,
+        );
+        let plain = add("Plain", "nothing here", Status::Todo, Priority::Low);
+        let blocked = add("Blocked", "", Status::Todo, Priority::Medium);
+        let blocker = add("Blocker", "", Status::Todo, Priority::Medium);
+        repo.add_dependency(blocked, blocker).unwrap();
+        repo.add_task_note(plain, "nota con Ünïcode").unwrap();
+
+        let ids = |filter: &TaskFilter| -> Vec<i64> {
+            let mut found: Vec<i64> = repo
+                .list_tasks_page(filter, 100, 0)
+                .unwrap()
+                .into_iter()
+                .map(|t| t.id.unwrap())
+                .collect();
+            found.sort_unstable();
+            found
+        };
+        let with = |change: TaskFilter| TaskFilter {
+            project_id: pid,
+            ..change
+        };
+
+        // Text folds letters beyond ASCII and searches name, description and notes.
+        let text = |q: &str| {
+            with(TaskFilter {
+                text: Some(q.to_string()),
+                ..Default::default()
+            })
+        };
+        assert_eq!(ids(&text("diseño")), vec![design], "{name}");
+        assert_eq!(
+            ids(&text("écran")),
+            vec![design],
+            "{name}: description, folded"
+        );
+        assert_eq!(ids(&text("ÜNÏCODE")), vec![plain], "{name}: note, folded");
+        assert!(ids(&text("zzz")).is_empty(), "{name}");
+        assert!(
+            ids(&text("%")).is_empty(),
+            "{name}: wildcards are plain text"
+        );
+
+        // Ids, including the empty list which matches nothing.
+        let by_ids = with(TaskFilter {
+            ids: Some(vec![plain, blocker]),
+            ..Default::default()
+        });
+        assert_eq!(
+            ids(&by_ids),
+            vec![plain.min(blocker), plain.max(blocker)],
+            "{name}"
+        );
+        let none = with(TaskFilter {
+            ids: Some(vec![]),
+            ..Default::default()
+        });
+        assert!(ids(&none).is_empty(), "{name}");
+
+        // Readiness: the blocked task waits for its blocker.
+        let ready = with(TaskFilter {
+            readiness: Some(Readiness::Ready),
+            ..Default::default()
+        });
+        let mut expected_ready = vec![design, plain, blocker];
+        expected_ready.sort_unstable();
+        assert_eq!(ids(&ready), expected_ready, "{name}");
+        let blocked_only = with(TaskFilter {
+            readiness: Some(Readiness::Blocked),
+            ..Default::default()
+        });
+        assert_eq!(ids(&blocked_only), vec![blocked], "{name}");
+        repo.update_task_status(blocker, Status::Done).unwrap();
+        assert!(
+            ids(&blocked_only).is_empty(),
+            "{name}: unblocked once the blocker is done"
+        );
+
+        // Time bound: every task was created now, so the past includes them all
+        // and the far future excludes them all.
+        let since = |bound: &str| {
+            with(TaskFilter {
+                touched_since: Some(bound.to_string()),
+                ..Default::default()
+            })
+        };
+        assert_eq!(ids(&since("2000-01-01 00:00:00")).len(), 4, "{name}");
+        assert!(ids(&since("9999-01-01 00:00:00")).is_empty(), "{name}");
+
+        // Filters combine, and the count describes the same rows as the page.
+        let combined = with(TaskFilter {
+            text: Some("blocked".to_string()),
+            readiness: Some(Readiness::Ready),
+            ..Default::default()
+        });
+        assert_eq!(
+            ids(&combined),
+            vec![blocked],
+            "{name}: ready since its blocker is done"
+        );
+        let high_ready = with(TaskFilter {
+            priority: Some(Priority::High),
+            readiness: Some(Readiness::Ready),
+            ..Default::default()
+        });
+        assert_eq!(ids(&high_ready), vec![design], "{name}");
+        let all_ready = with(TaskFilter {
+            readiness: Some(Readiness::Ready),
+            ..Default::default()
+        });
+        assert_eq!(repo.count_tasks(&all_ready).unwrap(), 3, "{name}");
+        assert_eq!(
+            repo.list_tasks_page(&all_ready, 2, 2).unwrap().len(),
+            1,
+            "{name}"
+        );
+    });
+}
+
+/// Builds a store with every entity a snapshot must carry, then returns it.
+fn snapshot_fixture(repo: &dyn Repository) -> i64 {
+    let project = repo
+        .create_project("P", "description", Some("/tmp/workspace"))
+        .unwrap();
+    let pid = project.id.unwrap();
+    repo.create_project("Q", "", None).unwrap();
+    let v1 = repo.default_version_id(pid).unwrap();
+    let v2 = repo
+        .create_version(pid, "v2.0.0", "next")
+        .unwrap()
+        .id
+        .unwrap();
+    let done = repo
+        .create_task(pid, v1, "Done", "", Status::Done, Priority::High)
+        .unwrap()
+        .id
+        .unwrap();
+    let todo = repo
+        .create_task(pid, v1, "Todo", "", Status::Todo, Priority::Low)
+        .unwrap()
+        .id
+        .unwrap();
+    repo.create_task(pid, v2, "Later", "", Status::Todo, Priority::Medium)
+        .unwrap();
+    repo.add_dependency(todo, done).unwrap();
+    repo.add_task_note(todo, "kept note").unwrap();
+    repo.create_version_summary(v2, "frozen", "{\"tasks\":[]}")
+        .unwrap();
+    pid
+}
+
+#[test]
+fn snapshot_round_trip_preserves_every_entity_and_its_links() {
+    for_each_repo(|name, repo| {
+        let pid = snapshot_fixture(repo);
+        let first = repo.export_snapshot().unwrap();
+        assert_eq!(first.projects.len(), 2, "{name}");
+        assert_eq!(first.versions.len(), 3, "{name}");
+        assert_eq!(first.tasks.len(), 3, "{name}");
+        assert_eq!(first.notes.len(), 1, "{name}");
+        assert_eq!(first.dependencies.len(), 1, "{name}");
+        assert_eq!(first.summaries.len(), 1, "{name}");
+
+        // Wipe the store through an import of the snapshot with replace.
+        repo.create_project("noise", "", None).unwrap();
+        let counts = repo.import_snapshot(&first, true).unwrap();
+        assert_eq!(counts, first.counts(), "{name}");
+
+        let second = repo.export_snapshot().unwrap();
+        assert_eq!(first.projects, second.projects, "{name}");
+        assert_eq!(first.versions, second.versions, "{name}");
+        assert_eq!(first.tasks, second.tasks, "{name}");
+        assert_eq!(first.notes, second.notes, "{name}");
+        assert_eq!(first.dependencies, second.dependencies, "{name}");
+        assert_eq!(first.summaries, second.summaries, "{name}");
+
+        // Relationships survive the round trip, not just the rows.
+        let project = repo.get_project(pid).unwrap();
+        assert_eq!(project.working_dir.as_deref(), Some("/tmp/workspace"));
+        assert_eq!(repo.list_task_notes(2).unwrap()[0].content, "kept note");
+        assert_eq!(repo.get_dependencies(2).unwrap(), vec![1]);
+        // Id allocation continues after the highest imported id.
+        let fresh = repo.create_project("fresh", "", None).unwrap();
+        assert!(fresh.id.unwrap() > 2, "{name}: {:?}", fresh.id);
+    });
+}
+
+#[test]
+fn snapshot_import_into_a_non_empty_store_requires_replace() {
+    for_each_repo(|name, repo| {
+        snapshot_fixture(repo);
+        let empty = StubRepository::default().export_snapshot().unwrap();
+        let error = repo.import_snapshot(&empty, false).unwrap_err();
+        assert!(
+            matches!(error, AppError::Validation(ref message) if message.contains("replace")),
+            "{name}: {error:?}"
+        );
+        assert_eq!(repo.list_projects().unwrap().len(), 2, "{name}");
+    });
+}
+
+#[test]
+fn snapshot_import_rejects_broken_references_without_writing() {
+    for_each_repo(|name, repo| {
+        let mut snapshot = StubRepository::default().export_snapshot().unwrap();
+        snapshot.projects.push(Project {
+            id: Some(1),
+            name: "P".to_string(),
+            description: String::new(),
+            created_at: "2026-01-01 00:00:00".to_string(),
+            working_dir: None,
+        });
+        snapshot.tasks.push(Task {
+            id: Some(1),
+            project_id: 1,
+            version_id: 99,
+            name: "orphan".to_string(),
+            description: String::new(),
+            status: Status::Todo,
+            priority: Priority::Medium,
+            created_at: "2026-01-01 00:00:00".to_string(),
+            completed_at: None,
+        });
+        let error = repo.import_snapshot(&snapshot, true).unwrap_err();
+        assert!(
+            matches!(error, AppError::Validation(_)),
+            "{name}: expected a validation error, got {error:?}"
+        );
+        assert!(repo.list_projects().unwrap().is_empty(), "{name}");
+    });
+}
+
+#[test]
+fn snapshot_import_rejects_records_without_ids() {
+    for_each_repo(|name, repo| {
+        let mut snapshot = StubRepository::default().export_snapshot().unwrap();
+        snapshot.projects.push(Project {
+            id: None,
+            name: "P".to_string(),
+            description: String::new(),
+            created_at: "2026-01-01 00:00:00".to_string(),
+            working_dir: None,
+        });
+        let error = repo.import_snapshot(&snapshot, true).unwrap_err();
+        assert!(
+            matches!(error, AppError::Validation(_)),
+            "{name}: expected a validation error, got {error:?}"
+        );
+    });
+}
+
+#[test]
+fn snapshot_import_rejects_a_cycle_between_tasks() {
+    for_each_repo(|name, repo| {
+        let mut snapshot = StubRepository::default().export_snapshot().unwrap();
+        snapshot.projects.push(Project {
+            id: Some(1),
+            name: "P".to_string(),
+            description: String::new(),
+            created_at: "2026-01-01 00:00:00".to_string(),
+            working_dir: None,
+        });
+        snapshot.versions.push(crate::domain::version::Version {
+            id: Some(1),
+            project_id: 1,
+            name: "v1.0.0".to_string(),
+            description: String::new(),
+            status: crate::domain::version::VersionStatus::Open,
+            created_at: "2026-01-01 00:00:00".to_string(),
+        });
+        for id in [1, 2] {
+            snapshot.tasks.push(Task {
+                id: Some(id),
+                project_id: 1,
+                version_id: 1,
+                name: format!("T{id}"),
+                description: String::new(),
+                status: Status::Todo,
+                priority: Priority::Low,
+                created_at: "2026-01-01 00:00:00".to_string(),
+                completed_at: None,
+            });
+        }
+        snapshot
+            .dependencies
+            .push(crate::domain::task::TaskDependency {
+                task_id: 1,
+                depends_on_id: 2,
+            });
+        snapshot
+            .dependencies
+            .push(crate::domain::task::TaskDependency {
+                task_id: 2,
+                depends_on_id: 1,
+            });
+        let error = repo.import_snapshot(&snapshot, true).unwrap_err();
+        assert!(
+            matches!(error, AppError::Validation(ref message) if message.contains("cycle")),
+            "{name}: {error:?}"
+        );
+    });
+}
+
+#[test]
+fn agent_runs_are_listed_newest_first_and_keep_their_metadata() {
+    for_each_repo(|name, repo| {
+        let task_id = create_task(repo);
+        let first = repo
+            .begin_agent_run(task_id, "claude", "sess-1")
+            .unwrap_or_else(|e| panic!("{name}: cannot begin the first run: {e}"));
+        let second = repo.begin_agent_run(task_id, "codex", "sess-2").unwrap();
+        assert_eq!(first.status, AgentRunStatus::Running, "{name}");
+        assert_eq!(first.task_id, task_id, "{name}");
+        assert_eq!(first.agent_profile, "claude", "{name}");
+        assert_eq!(first.session_id, "sess-1", "{name}");
+        assert!(first.finished_at.is_none(), "{name}");
+        assert!(first.transcript_path.is_none(), "{name}");
+
+        repo.set_agent_run_transcript(first.id.unwrap(), "/tmp/1.jsonl")
+            .unwrap();
+        assert!(first.model.is_none(), "{name}");
+        repo.set_agent_run_model(first.id.unwrap(), Some("sonnet"))
+            .unwrap();
+        let fetched = repo.get_agent_run(first.id.unwrap()).unwrap();
+        assert_eq!(fetched.transcript_path.as_deref(), Some("/tmp/1.jsonl"));
+        assert_eq!(fetched.model.as_deref(), Some("sonnet"), "{name}");
+        repo.set_agent_run_model(first.id.unwrap(), None).unwrap();
+        assert!(
+            repo.get_agent_run(first.id.unwrap())
+                .unwrap()
+                .model
+                .is_none(),
+            "{name}"
+        );
+
+        let runs = repo.list_agent_runs(task_id).unwrap();
+        assert_eq!(runs.len(), 2, "{name}");
+        assert_eq!(runs[0].id, second.id, "{name}");
+        assert_eq!(runs[1].id, first.id, "{name}");
+        assert!(repo.list_agent_runs(999).unwrap().is_empty(), "{name}");
+    });
+}
+
+#[test]
+fn finishing_an_agent_run_records_the_note_once() {
+    for_each_repo(|name, repo| {
+        let task_id = create_task(repo);
+        let run = repo.begin_agent_run(task_id, "claude", "sess-1").unwrap();
+        let run_id = run.id.unwrap();
+
+        let finished = repo
+            .finish_agent_run(
+                run_id,
+                AgentRunStatus::Finished,
+                Some("end_turn"),
+                "Agent run finished with claude (end_turn).",
+                "Agent run finished with claude (end_turn).\n\nImplemented.",
+            )
+            .unwrap_or_else(|e| panic!("{name}: cannot finish the run: {e}"));
+        assert_eq!(finished.status, AgentRunStatus::Finished, "{name}");
+        assert_eq!(finished.stop_reason.as_deref(), Some("end_turn"));
+        assert!(finished.finished_at.is_some(), "{name}");
+        assert_eq!(
+            finished.summary.as_deref(),
+            Some("Agent run finished with claude (end_turn)."),
+            "{name}"
+        );
+        let notes = repo.list_task_notes(task_id).unwrap();
+        assert_eq!(notes.len(), 1, "{name}");
+        assert!(notes[0].content.contains("Implemented."), "{name}");
+
+        // A retried finish is a no-op: same row, one note.
+        let again = repo
+            .finish_agent_run(
+                run_id,
+                AgentRunStatus::Failed,
+                None,
+                "different",
+                "different note",
+            )
+            .unwrap();
+        assert_eq!(again.status, AgentRunStatus::Finished, "{name}");
+        assert_eq!(again.summary, finished.summary, "{name}");
+        assert_eq!(repo.list_task_notes(task_id).unwrap().len(), 1, "{name}");
+    });
+}
+
+#[test]
+fn an_agent_run_cannot_finish_while_running() {
+    for_each_repo(|name, repo| {
+        let task_id = create_task(repo);
+        let run = repo.begin_agent_run(task_id, "claude", "sess-1").unwrap();
+        let result = repo.finish_agent_run(
+            run.id.unwrap(),
+            AgentRunStatus::Running,
+            None,
+            "summary",
+            "note",
+        );
+        assert!(
+            matches!(result, Err(AppError::Validation(_))),
+            "{name}: expected a validation error, got {result:?}"
+        );
+        assert_eq!(
+            repo.get_agent_run(run.id.unwrap()).unwrap().status,
+            AgentRunStatus::Running,
+            "{name}"
+        );
+    });
+}
+
+#[test]
+fn deleting_a_task_cascades_its_agent_runs() {
+    for_each_repo(|name, repo| {
+        let task_id = create_task(repo);
+        let run = repo.begin_agent_run(task_id, "claude", "sess-1").unwrap();
+        repo.delete_task(task_id).unwrap();
+        assert!(
+            matches!(repo.get_agent_run(run.id.unwrap()), Err(AppError::NotFound)),
+            "{name}: the run must be gone"
+        );
+        assert!(repo.list_agent_runs(task_id).unwrap().is_empty(), "{name}");
+    });
+}
+
+// ---- create_tasks_batch (M5): atomic planning of a whole version ----
+
+fn batch_item(key: &str, depends_on: Vec<BatchDependency>) -> TaskBatchItem {
+    TaskBatchItem {
+        key: key.to_string(),
+        name: format!("Task {key}"),
+        context: "ctx".to_string(),
+        requirements: "req".to_string(),
+        benefits: "ben".to_string(),
+        priority: Priority::Medium,
+        depends_on,
+    }
+}
+
+fn batch_key(key: &str) -> BatchDependency {
+    BatchDependency::Key(key.to_string())
+}
+
+/// A project with its default version, returned as `(project_id, version_id)`.
+fn batch_project(repo: &dyn Repository) -> (i64, i64) {
+    let pid = repo.create_project("P", "", None).unwrap().id.unwrap();
+    (pid, repo.default_version_id(pid).unwrap())
+}
+
+fn assert_batch_error(name: &str, error: &AppError, index: Option<usize>, code: ErrorCode) {
+    let info = error.info();
+    assert_eq!(
+        (info.index, info.code),
+        (index, code),
+        "{name}: unexpected error {error:?}"
+    );
+}
+
+#[test]
+fn create_tasks_batch_stores_the_plan_with_forward_and_existing_dependencies() {
+    for_each_repo(|name, repo| {
+        let (pid, v) = batch_project(repo);
+        let existing = create_task_in(repo, pid, v, "Existing");
+        let items = vec![
+            batch_item("api", vec![batch_key("db"), BatchDependency::Id(existing)]),
+            batch_item("db", vec![]),
+        ];
+
+        let created = repo.create_tasks_batch(pid, v, &items).unwrap();
+
+        assert_eq!(created.len(), 2, "{name}");
+        assert_eq!(created[0].name, "Task api", "{name}");
+        assert_eq!(created[1].name, "Task db", "{name}");
+        assert!(
+            created.iter().all(|t| t.status == Status::Todo),
+            "{name}: batch tasks start as todo"
+        );
+        let (api, db) = (created[0].id.unwrap(), created[1].id.unwrap());
+        assert_eq!(repo.get_task(api).unwrap().name, "Task api", "{name}");
+        let mut blockers = repo.get_dependencies(api).unwrap();
+        blockers.sort_unstable();
+        let mut expected = vec![db, existing];
+        expected.sort_unstable();
+        assert_eq!(blockers, expected, "{name}");
+        assert_eq!(repo.get_dependents(existing).unwrap(), vec![api], "{name}");
+    });
+}
+
+#[test]
+fn create_tasks_batch_with_an_invalid_element_stores_nothing() {
+    for_each_repo(|name, repo| {
+        let (pid, v) = batch_project(repo);
+        let kept = create_task_in(repo, pid, v, "Kept");
+        let mut bad = batch_item("c", vec![]);
+        bad.name = "   ".to_string();
+        let items = vec![
+            batch_item("a", vec![batch_key("b")]),
+            batch_item("b", vec![BatchDependency::Id(kept)]),
+            bad,
+        ];
+
+        let error = repo.create_tasks_batch(pid, v, &items).unwrap_err();
+
+        assert_batch_error(name, &error, Some(2), ErrorCode::Validation);
+        let names: Vec<String> = repo
+            .list_tasks_by_project(pid)
+            .unwrap()
+            .into_iter()
+            .map(|t| t.name)
+            .collect();
+        assert_eq!(names, vec!["Kept".to_string()], "{name}: no partial batch");
+        assert!(repo.get_dependents(kept).unwrap().is_empty(), "{name}");
+    });
+}
+
+#[test]
+fn create_tasks_batch_detects_cycles_between_new_tasks() {
+    for_each_repo(|name, repo| {
+        let (pid, v) = batch_project(repo);
+        // 0 -> 1 -> 2 -> 1: the cycle is 1 <-> 2; item 0 only leads into it.
+        let items = vec![
+            batch_item("top", vec![batch_key("a")]),
+            batch_item("a", vec![batch_key("b")]),
+            batch_item("b", vec![batch_key("a")]),
+        ];
+
+        let error = repo.create_tasks_batch(pid, v, &items).unwrap_err();
+
+        assert_batch_error(name, &error, Some(1), ErrorCode::DependencyCycle);
+        assert!(
+            repo.list_tasks_by_project(pid).unwrap().is_empty(),
+            "{name}"
+        );
+    });
+}
+
+#[test]
+fn create_tasks_batch_rejects_a_task_that_depends_on_itself() {
+    for_each_repo(|name, repo| {
+        let (pid, v) = batch_project(repo);
+        let items = vec![
+            batch_item("a", vec![]),
+            batch_item("b", vec![batch_key("b")]),
+        ];
+
+        let error = repo.create_tasks_batch(pid, v, &items).unwrap_err();
+
+        assert_batch_error(name, &error, Some(1), ErrorCode::DependencyCycle);
+        assert!(
+            repo.list_tasks_by_project(pid).unwrap().is_empty(),
+            "{name}"
+        );
+    });
+}
+
+#[test]
+fn create_tasks_batch_rejects_dependencies_outside_the_version() {
+    for_each_repo(|name, repo| {
+        let (pid, v) = batch_project(repo);
+        let other_version = repo.create_version(pid, "v2.0.0", "").unwrap().id.unwrap();
+        let foreign = create_task_in(repo, pid, other_version, "Foreign");
+        let items = vec![
+            batch_item("a", vec![]),
+            batch_item("b", vec![BatchDependency::Id(foreign)]),
+        ];
+
+        let error = repo.create_tasks_batch(pid, v, &items).unwrap_err();
+
+        assert_batch_error(name, &error, Some(1), ErrorCode::Validation);
+        assert_eq!(repo.list_tasks_by_version(v).unwrap().len(), 0, "{name}");
+    });
+}
+
+#[test]
+fn create_tasks_batch_rejects_unknown_and_duplicate_keys() {
+    for_each_repo(|name, repo| {
+        let (pid, v) = batch_project(repo);
+
+        let unknown = vec![batch_item("a", vec![batch_key("ghost")])];
+        let error = repo.create_tasks_batch(pid, v, &unknown).unwrap_err();
+        assert_batch_error(name, &error, Some(0), ErrorCode::Validation);
+
+        let duplicate = vec![batch_item("a", vec![]), batch_item("a", vec![])];
+        let error = repo.create_tasks_batch(pid, v, &duplicate).unwrap_err();
+        assert_batch_error(name, &error, Some(1), ErrorCode::Validation);
+
+        assert!(
+            repo.list_tasks_by_project(pid).unwrap().is_empty(),
+            "{name}"
+        );
+    });
+}
+
+#[test]
+fn create_tasks_batch_without_index_for_batch_level_failures() {
+    for_each_repo(|name, repo| {
+        let (pid, v) = batch_project(repo);
+        let other = repo.create_project("Q", "", None).unwrap().id.unwrap();
+        let other_version = repo.default_version_id(other).unwrap();
+
+        let empty = repo.create_tasks_batch(pid, v, &[]).unwrap_err();
+        assert_batch_error(name, &empty, None, ErrorCode::Validation);
+
+        let items = vec![batch_item("a", vec![])];
+        let wrong_project = repo
+            .create_tasks_batch(pid, other_version, &items)
+            .unwrap_err();
+        assert_batch_error(name, &wrong_project, None, ErrorCode::Validation);
+
+        assert!(
+            repo.list_tasks_by_project(pid).unwrap().is_empty(),
+            "{name}"
+        );
+        assert!(
+            repo.list_tasks_by_project(other).unwrap().is_empty(),
+            "{name}"
+        );
+    });
+}
+
+#[test]
+fn create_tasks_batch_keeps_the_tasks_already_in_the_version_intact() {
+    for_each_repo(|name, repo| {
+        let (pid, v) = batch_project(repo);
+        let existing = create_task_in(repo, pid, v, "Existing");
+        // The first element is valid; the second one fails. The first must not survive.
+        let items = vec![
+            batch_item("a", vec![BatchDependency::Id(existing)]),
+            batch_item("b", vec![BatchDependency::Id(existing), batch_key("zz")]),
+        ];
+
+        assert!(repo.create_tasks_batch(pid, v, &items).is_err(), "{name}");
+
+        let tasks = repo.list_tasks_by_version(v).unwrap();
+        assert_eq!(tasks.len(), 1, "{name}");
+        assert!(repo.get_dependents(existing).unwrap().is_empty(), "{name}");
+    });
+}
+
+fn create_task_in(repo: &dyn Repository, pid: i64, version: i64, name: &str) -> i64 {
+    repo.create_task(pid, version, name, "", Status::Todo, Priority::Medium)
+        .unwrap()
+        .id
+        .unwrap()
 }

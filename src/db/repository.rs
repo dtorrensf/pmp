@@ -2,10 +2,13 @@
 // SPDX-License-Identifier: AGPL-3.0-or-later
 use std::collections::{HashMap, HashSet};
 
+use crate::domain::agent_run::{AgentRun, AgentRunStatus, CleanupState, RunWorkspace};
 use crate::domain::error::AppError;
 use crate::domain::policy::{CompactService, CompactionQueries, VersionPolicy, VersionQueries};
 use crate::domain::project::Project;
+use crate::domain::snapshot::{DataSnapshot, SnapshotCounts};
 use crate::domain::task::{Priority, Status, Task, TaskNote};
+use crate::domain::task_batch::TaskBatchItem;
 use crate::domain::version::{Version, VersionStatus};
 use crate::domain::version_summary::VersionSummary;
 
@@ -18,14 +21,31 @@ pub const MAX_LIST_ROWS: usize = 10_000;
 /// [`MAX_LIST_ROWS`], which is enough to report the overflow.
 pub(crate) const LIST_LIMIT: usize = MAX_LIST_ROWS + 1;
 
-/// Filter for a paginated task listing. All fields except `project_id` are
-/// optional, and every provided field is applied in SQL by the SQLite backend.
-#[derive(Debug, Clone, Copy, Default)]
+/// Filter for a paginated task listing. Every field except `project_id` is
+/// optional and narrows the result; each backend applies all of them.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub struct TaskFilter {
     pub project_id: i64,
     pub version_id: Option<i64>,
     pub status: Option<Status>,
     pub priority: Option<Priority>,
+    /// Case-insensitive substring searched in the name, the description and
+    /// the notes of each task. Letters fold beyond ASCII (`É` matches `é`).
+    pub text: Option<String>,
+    /// Only the tasks with these ids.
+    pub ids: Option<Vec<i64>>,
+    /// Ready (todo, every dependency done) or blocked (some dependency not done).
+    pub readiness: Option<Readiness>,
+    /// Tasks created, completed or noted at or after this UTC timestamp
+    /// (`YYYY-MM-DD HH:MM:SS`; the application layer normalizes client input).
+    pub touched_since: Option<String>,
+}
+
+/// Dependency state of a task, as seen by [`TaskFilter::readiness`].
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Readiness {
+    Ready,
+    Blocked,
 }
 
 /// Rejects a list that exceeded [`MAX_LIST_ROWS`] instead of returning a
@@ -43,9 +63,20 @@ pub(crate) fn check_list_size<T>(rows: Vec<T>) -> Result<Vec<T>, AppError> {
 pub trait ProjectRepository {
     fn list_projects(&self) -> Result<Vec<Project>, AppError>;
 
-    fn create_project(&self, name: &str, description: &str) -> Result<Project, AppError>;
+    fn create_project(
+        &self,
+        name: &str,
+        description: &str,
+        working_dir: Option<&str>,
+    ) -> Result<Project, AppError>;
 
-    fn update_project(&self, id: i64, name: &str, description: &str) -> Result<Project, AppError>;
+    fn update_project(
+        &self,
+        id: i64,
+        name: &str,
+        description: &str,
+        working_dir: Option<&str>,
+    ) -> Result<Project, AppError>;
 
     fn get_project(&self, id: i64) -> Result<Project, AppError>;
 
@@ -98,46 +129,37 @@ pub trait TaskRepository {
 
     fn list_tasks_by_version(&self, version_id: i64) -> Result<Vec<Task>, AppError>;
 
-    /// Paginated, SQL-filtered task listing used by the MCP server. The default
-    /// implementation filters in memory so every backend gets the same
-    /// behaviour; SQLite overrides it with `WHERE` and `LIMIT/OFFSET`.
+    /// Paginated, filtered task listing used by the MCP server. Every backend
+    /// must apply `filter` identically (the contract tests check it).
     fn list_tasks_page(
         &self,
         filter: &TaskFilter,
         limit: u32,
         offset: u32,
-    ) -> Result<Vec<Task>, AppError> {
-        let mut tasks = match filter.version_id {
-            Some(version_id) => self.list_tasks_by_version(version_id)?,
-            None => self.list_tasks_by_project(filter.project_id)?,
-        };
-        tasks.retain(|task| {
-            filter.status.is_none_or(|status| task.status == status)
-                && filter
-                    .priority
-                    .is_none_or(|priority| task.priority == priority)
-        });
-        Ok(tasks
-            .into_iter()
-            .skip(offset as usize)
-            .take(limit as usize)
-            .collect())
-    }
+    ) -> Result<Vec<Task>, AppError>;
 
     /// Total number of tasks matching `filter`, for pagination metadata.
-    fn count_tasks(&self, filter: &TaskFilter) -> Result<u64, AppError> {
-        let mut tasks = match filter.version_id {
-            Some(version_id) => self.list_tasks_by_version(version_id)?,
-            None => self.list_tasks_by_project(filter.project_id)?,
-        };
-        tasks.retain(|task| {
-            filter.status.is_none_or(|status| task.status == status)
-                && filter
-                    .priority
-                    .is_none_or(|priority| task.priority == priority)
-        });
-        Ok(tasks.len() as u64)
-    }
+    fn count_tasks(&self, filter: &TaskFilter) -> Result<u64, AppError>;
+
+    /// Todo tasks of a project, optionally restricted to one version, whose
+    /// dependencies are all Done. Highest priority first, then lowest id.
+    fn list_ready_tasks(
+        &self,
+        project_id: i64,
+        version_id: Option<i64>,
+    ) -> Result<Vec<Task>, AppError>;
+
+    /// Atomically picks the first ready task (same order as
+    /// [`list_ready_tasks`](Self::list_ready_tasks)), moves it to `InProgress`
+    /// and, when given, records `note` as its start note. Selection and writes
+    /// happen under one write lock, so two callers never claim the same task.
+    /// Returns [`AppError::NoReadyTask`] when nothing is ready; nothing changes.
+    fn claim_next_ready_task(
+        &self,
+        project_id: i64,
+        version_id: Option<i64>,
+        note: Option<&str>,
+    ) -> Result<Task, AppError>;
 
     fn create_task(
         &self,
@@ -150,6 +172,18 @@ pub trait TaskRepository {
     ) -> Result<Task, AppError>;
 
     fn get_task(&self, id: i64) -> Result<Task, AppError>;
+
+    /// Creates every task of `items` in `version_id` (all start as `Todo`) and
+    /// their dependencies, in one write transaction. The batch is planned with
+    /// [`crate::domain::task_batch::plan`] against the tasks already in the
+    /// version. Any failure leaves the store unchanged; element failures carry
+    /// their index in [`AppError::BatchItem`]. Returns the tasks in batch order.
+    fn create_tasks_batch(
+        &self,
+        project_id: i64,
+        version_id: i64,
+        items: &[TaskBatchItem],
+    ) -> Result<Vec<Task>, AppError>;
 
     fn update_task(
         &self,
@@ -178,6 +212,14 @@ pub trait TaskRepository {
     fn delete_done_tasks_by_version(&self, version_id: i64) -> Result<(), AppError>;
 }
 
+/// Counts of the direct edges around one task: how many it waits for and how
+/// many wait for it. Absent tasks count as zero.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub struct DependencyCounts {
+    pub depends_on: u32,
+    pub blocks: u32,
+}
+
 /// Dependency edges between tasks of the same version.
 pub trait DependencyRepository {
     fn add_dependency(&self, task_id: i64, depends_on_id: i64) -> Result<(), AppError>;
@@ -194,6 +236,14 @@ pub trait DependencyRepository {
 
     fn get_dependents(&self, task_id: i64) -> Result<Vec<i64>, AppError>;
 
+    /// Counts the direct dependencies and dependents of many tasks at once,
+    /// with one aggregated query. Ids without edges are omitted from the map,
+    /// so callers use [`DependencyCounts::default`] for them.
+    fn dependency_counts(
+        &self,
+        task_ids: &[i64],
+    ) -> Result<HashMap<i64, DependencyCounts>, AppError>;
+
     fn would_create_cycle(&self, task_id: i64, candidate_id: i64) -> Result<bool, AppError>;
 }
 
@@ -203,7 +253,61 @@ pub trait NoteRepository {
 
     fn add_task_note(&self, task_id: i64, content: &str) -> Result<TaskNote, AppError>;
 
+    /// One note by id. Used to resolve its task before scoped operations.
+    fn get_task_note(&self, note_id: i64) -> Result<TaskNote, AppError>;
+
     fn delete_task_note(&self, note_id: i64) -> Result<(), AppError>;
+}
+
+/// Agent runs: the persisted history of task implementations.
+pub trait RunRepository {
+    /// Inserts a `running` run and returns it with its id and start time.
+    fn begin_agent_run(
+        &self,
+        task_id: i64,
+        agent_profile: &str,
+        session_id: &str,
+    ) -> Result<AgentRun, AppError>;
+
+    /// Links the run to the file that holds its streamed updates.
+    fn set_agent_run_transcript(&self, run_id: i64, transcript_path: &str) -> Result<(), AppError>;
+
+    /// Stores the ACP session id once the agent has created it. The row is
+    /// begun before the launch, when the session does not exist yet.
+    fn set_agent_run_session(&self, run_id: i64, session_id: &str) -> Result<(), AppError>;
+
+    /// Records the effective model chosen for the session (C21). `None`
+    /// clears it, e.g. when the agent announced no model selector.
+    fn set_agent_run_model(&self, run_id: i64, model: Option<&str>) -> Result<(), AppError>;
+
+    /// Records the isolated workspace of a run and marks it `active`.
+    fn attach_agent_run_workspace(
+        &self,
+        run_id: i64,
+        workspace: &RunWorkspace,
+    ) -> Result<(), AppError>;
+
+    /// Changes where the work of a run is kept after its cleanup.
+    fn set_agent_run_cleanup_state(&self, run_id: i64, state: CleanupState)
+    -> Result<(), AppError>;
+
+    /// Closes a run and, when it was still `running`, records `note` on the
+    /// task in the same transaction. Calling it again for a terminal run is a
+    /// no-op that returns the stored row, so a retried finish never duplicates
+    /// the note.
+    fn finish_agent_run(
+        &self,
+        run_id: i64,
+        status: AgentRunStatus,
+        stop_reason: Option<&str>,
+        summary: &str,
+        note: &str,
+    ) -> Result<AgentRun, AppError>;
+
+    /// Runs of a task, newest first.
+    fn list_agent_runs(&self, task_id: i64) -> Result<Vec<AgentRun>, AppError>;
+
+    fn get_agent_run(&self, run_id: i64) -> Result<AgentRun, AppError>;
 }
 
 /// Frozen version summaries and compaction.
@@ -232,6 +336,22 @@ pub trait SummaryRepository {
     ) -> Result<VersionSummary, AppError>;
 }
 
+/// Whole-store snapshots: the portable JSON backup of A8.
+pub trait SnapshotRepository {
+    /// Reads every project, version, task, note, dependency and summary in one
+    /// consistent view, stamped with the format metadata of this build.
+    fn export_snapshot(&self) -> Result<DataSnapshot, AppError>;
+
+    /// Validates `snapshot` and writes it in one transaction. Without `replace`
+    /// a store that already holds projects is rejected and nothing is written.
+    /// Ids are preserved, so every relationship survives the round trip.
+    fn import_snapshot(
+        &self,
+        snapshot: &DataSnapshot,
+        replace: bool,
+    ) -> Result<SnapshotCounts, AppError>;
+}
+
 /// The full persistence port: every aggregate interface. Implementations
 /// provide the aggregate traits; this one is implemented for all of them.
 /// Business rules live in `domain::policy` and are reached through
@@ -242,10 +362,24 @@ pub trait Repository:
     + TaskRepository
     + DependencyRepository
     + NoteRepository
+    + RunRepository
     + SummaryRepository
+    + SnapshotRepository
     + Send
     + Sync
 {
+    /// The dependencies of `task_id` that are not Done yet. Same rule as
+    /// [`DependencyRepository::has_incomplete_dependencies`], but returns the
+    /// blockers so an error can tell the client which tasks to finish first.
+    fn incomplete_dependencies(&self, task_id: i64) -> Result<Vec<i64>, AppError> {
+        let mut blockers = Vec::new();
+        for dependency in self.get_dependencies(task_id)? {
+            if self.get_task(dependency)?.status != Status::Done {
+                blockers.push(dependency);
+            }
+        }
+        Ok(blockers)
+    }
 }
 
 impl<T> Repository for T where
@@ -254,7 +388,9 @@ impl<T> Repository for T where
         + TaskRepository
         + DependencyRepository
         + NoteRepository
+        + RunRepository
         + SummaryRepository
+        + SnapshotRepository
         + Send
         + Sync
 {
@@ -301,21 +437,24 @@ fn reaches(graph: &HashMap<i64, Vec<i64>>, from: i64, target: i64) -> bool {
 /// The rule for moving a task to `next_status`: a task cannot enter Done while
 /// it has incomplete dependencies. Done to Done is a no-op and always allowed,
 /// so a task finished before a new blocker was added keeps its status.
-/// `has_incomplete_dependencies` is only called when the move enters Done.
+/// `incomplete_dependencies` is only called when the move enters Done; the ids
+/// it returns travel with the error so a client can list the blockers.
 /// Every `update_task` and `update_task_status` implementation calls this, so
 /// the TUI and the MCP server get the same behaviour.
 pub(crate) fn check_done_transition(
     current_status: Status,
     next_status: Status,
-    has_incomplete_dependencies: impl FnOnce() -> Result<bool, AppError>,
+    incomplete_dependencies: impl FnOnce() -> Result<Vec<i64>, AppError>,
 ) -> Result<(), AppError> {
     if next_status != Status::Done || current_status == Status::Done {
         return Ok(());
     }
-    if has_incomplete_dependencies()? {
-        return Err(AppError::Validation(
-            "cannot mark task as done: it has incomplete dependencies".to_string(),
-        ));
+    let blockers = incomplete_dependencies()?;
+    if !blockers.is_empty() {
+        return Err(AppError::DependencyBlocked {
+            message: "cannot mark task as done: it has incomplete dependencies".to_string(),
+            blockers,
+        });
     }
     Ok(())
 }
@@ -334,7 +473,7 @@ pub(crate) fn check_task_move(
         ));
     }
     if !dependencies.is_empty() || !dependents.is_empty() {
-        return Err(AppError::Validation(
+        return Err(AppError::InvalidTransition(
             "task has dependencies or dependents; remove them before moving it, \
              because they must stay within the same version"
                 .to_string(),
@@ -425,19 +564,19 @@ mod tests {
 
     #[test]
     fn done_transition_rule_covers_every_case() {
-        let blocked = || Ok(true);
-        let clear = || Ok(false);
-        // Entering Done with incomplete dependencies is rejected.
-        assert!(matches!(
-            check_done_transition(Status::Todo, Status::Done, blocked),
-            Err(AppError::Validation(_))
-        ));
+        let blocked = || Ok(vec![2, 5]);
+        let clear = || Ok(Vec::new());
+        // Entering Done with incomplete dependencies is rejected, with the ids.
+        match check_done_transition(Status::Todo, Status::Done, blocked) {
+            Err(AppError::DependencyBlocked { blockers, .. }) => assert_eq!(blockers, [2, 5]),
+            other => panic!("expected dependency blocked, got {other:?}"),
+        }
         // Entering Done without incomplete dependencies is allowed.
         assert!(check_done_transition(Status::Todo, Status::Done, clear).is_ok());
         // Done to Done is a no-op and is allowed even when blocked.
         assert!(check_done_transition(Status::Done, Status::Done, blocked).is_ok());
         // Leaving Done or moving between open states never consults dependencies.
-        let fail = || -> Result<bool, AppError> { panic!("dependencies must not be checked") };
+        let fail = || -> Result<Vec<i64>, AppError> { panic!("dependencies must not be checked") };
         assert!(check_done_transition(Status::Done, Status::Todo, fail).is_ok());
         assert!(check_done_transition(Status::Todo, Status::InProgress, fail).is_ok());
     }

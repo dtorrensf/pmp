@@ -1,0 +1,38 @@
+---
+source: src/mcp/server/tests/resources.rs
+expression: "result.resource_templates.iter().map(|t|\n(&t.uri_template, &t.name)).collect::<Vec<_>>()"
+---
+[
+  [
+    "pmp://projects/{id}",
+    "project"
+  ],
+  [
+    "pmp://projects/{id}/tasks",
+    "project_tasks"
+  ],
+  [
+    "pmp://projects/{id}/versions",
+    "project_versions"
+  ],
+  [
+    "pmp://projects/{id}/stats",
+    "project_stats"
+  ],
+  [
+    "pmp://versions/{id}/tasks",
+    "version_tasks"
+  ],
+  [
+    "pmp://versions/{id}/summaries",
+    "version_summaries"
+  ],
+  [
+    "pmp://versions/{id}/stats",
+    "version_stats"
+  ],
+  [
+    "pmp://summaries/{id}",
+    "version_summary"
+  ]
+]

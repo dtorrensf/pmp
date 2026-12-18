@@ -13,21 +13,21 @@ use ratatui::{
 };
 use unicode_width::UnicodeWidthStr;
 
+use crate::application;
+use crate::application::stats::percent;
 use crate::db::repository::Repository;
+use crate::domain::error::AppError;
 use crate::domain::task::Status;
 use crate::screens::components::confirm_dialog::{ConfirmDialog, ConfirmState};
 use crate::screens::components::empty_state::EmptyState;
-use crate::screens::components::glyphs;
 use crate::screens::components::help::{self, HelpSection};
 use crate::screens::components::keys::key;
 use crate::screens::components::list_navigation::move_selection;
 use crate::screens::components::motion::Tween;
-use crate::screens::components::progress::percent;
 use crate::screens::components::progress_bar::ProgressBar;
 use crate::screens::components::scroll::{ListScroll, list_rows, render_list_scrollbar};
 use crate::screens::components::stacked_bar::status_counts;
-use crate::screens::components::theme::{self, status_style};
-use crate::screens::{AUTO_REFRESH_INTERVAL, Action, Component, Screen};
+use crate::screens::{AUTO_REFRESH_INTERVAL, Action, Component, Screen, UiContext};
 
 pub struct ProjectListScreen {
     repo: Arc<dyn Repository>,
@@ -73,7 +73,7 @@ impl ProjectListScreen {
 }
 
 impl Component for ProjectListScreen {
-    fn tick(&mut self) {
+    fn tick(&mut self, ui: &UiContext) {
         let targets: Vec<f64> = self
             .task_counts
             .iter()
@@ -84,7 +84,7 @@ impl Component for ProjectListScreen {
             .collect();
         for (i, target) in targets.iter().enumerate() {
             match self.bars.get_mut(i) {
-                Some(bar) => bar.set(*target),
+                Some(bar) => bar.set(*target, ui.motion()),
                 None => self.bars.push(Tween::settled(*target)),
             }
         }
@@ -92,29 +92,23 @@ impl Component for ProjectListScreen {
     }
 
     fn init(&mut self) -> anyhow::Result<()> {
-        self.projects = self.repo.list_projects()?;
+        self.projects = application::projects::list(self.repo.as_ref())?;
         self.task_counts = self
             .projects
             .iter()
             .map(|project| {
                 let project_id = project.id.unwrap_or(0);
-                let tasks = self
-                    .repo
-                    .list_tasks_by_project(project_id)
-                    .unwrap_or_default();
-                status_counts(&tasks)
+                let tasks = application::tasks::list_by_project(self.repo.as_ref(), project_id)?;
+                Ok(status_counts(&tasks))
             })
-            .collect();
+            .collect::<anyhow::Result<Vec<_>>>()?;
         self.version_counts = self
             .projects
             .iter()
             .map(|project| {
-                self.repo
-                    .list_versions_by_project(project.id.unwrap_or(0))
-                    .map(|versions| versions.len())
-                    .unwrap_or(0)
+                Ok(application::versions::list(self.repo.as_ref(), project.id.unwrap_or(0))?.len())
             })
-            .collect();
+            .collect::<Result<Vec<_>, AppError>>()?;
         self.selected = self.selected.min(self.projects.len().saturating_sub(1));
         self.confirm.close();
         Ok(())
@@ -187,24 +181,24 @@ impl Component for ProjectListScreen {
         }
     }
 
-    fn render(&self, frame: &mut Frame, area: Rect) {
+    fn render(&self, frame: &mut Frame, area: Rect, ui: &UiContext) {
         // The list stays visible, dimmed, behind the confirmation modal.
-        render_list(self, frame, area);
+        render_list(self, frame, area, ui);
         if let Some(dialog) = self.confirm.dialog() {
-            dialog.render(frame, area);
+            dialog.render(frame, area, ui);
         }
     }
 }
 
-fn render_list(screen: &ProjectListScreen, frame: &mut Frame, area: Rect) {
+fn render_list(screen: &ProjectListScreen, frame: &mut Frame, area: Rect, ui: &UiContext) {
     let block = Block::default().title("Projects").borders(Borders::ALL);
     if screen.projects.is_empty() {
         let inner = block.inner(area);
         frame.render_widget(block, area);
         EmptyState::new("No projects yet")
-            .with_icon(glyphs::glyphs().status_todo)
+            .with_icon(ui.status_icon(Status::Todo))
             .with_hint("Press c to create one.")
-            .render(frame, inner);
+            .render(frame, inner, ui);
         return;
     }
 
@@ -228,7 +222,7 @@ fn render_list(screen: &ProjectListScreen, frame: &mut Frame, area: Rect) {
         .map(|(offset, p)| {
             let i = range.start + offset;
             let (style, marker) = if i == screen.selected {
-                (theme::theme().selection_style(), glyphs::glyphs().selection)
+                (ui.selection_style(), ui.glyphs().selection)
             } else {
                 (Style::default(), " ")
             };
@@ -240,16 +234,16 @@ fn render_list(screen: &ProjectListScreen, frame: &mut Frame, area: Rect) {
             let ratio = screen
                 .bars
                 .get(i)
-                .map_or(percentage as f64 / 100.0, Tween::value);
+                .map_or(percentage as f64 / 100.0, |bar| bar.value(ui.motion()));
             let bar = ProgressBar::new(ratio, PROGRESS_BAR_WIDTH)
-                .with_filled_style(status_style(Status::Done))
-                .with_empty_style(theme::theme().muted_style());
+                .with_filled_style(ui.status_style(Status::Done))
+                .with_empty_style(ui.muted_style());
 
             let mut spans = vec![
                 Span::raw(format!("{marker} {}", pad_display(&p.name, name_width))),
                 Span::raw("  "),
             ];
-            spans.extend(bar.line().spans);
+            spans.extend(bar.line(ui).spans);
             spans.push(Span::raw(format!(" {percentage:>3}%  ")));
             spans.push(Span::raw(format!(
                 "{tasks} {} · {versions} {}",
@@ -290,6 +284,10 @@ mod tests {
 
     use super::*;
 
+    fn ui() -> UiContext {
+        UiContext::default()
+    }
+
     #[test]
     fn empty_state_shows_create_hint() {
         let repo = Arc::new(StubRepository::default());
@@ -297,7 +295,7 @@ mod tests {
         let backend = TestBackend::new(60, 20);
         let mut terminal = Terminal::new(backend).unwrap();
         terminal
-            .draw(|frame| screen.render(frame, frame.area()))
+            .draw(|frame| screen.render(frame, frame.area(), &ui()))
             .unwrap();
         let buffer = terminal.backend().buffer().clone();
         let text = buffer_to_string(&buffer);
@@ -308,7 +306,7 @@ mod tests {
     #[test]
     fn enter_on_project_navigates_to_dashboard() {
         let repo = Arc::new(StubRepository::default());
-        let project = repo.create_project("Alpha", "First").unwrap();
+        let project = repo.create_project("Alpha", "First", None).unwrap();
         let mut screen = ProjectListScreen::new(repo);
         screen.init().unwrap();
         let action = screen.handle_event(&key_event(KeyCode::Enter));
@@ -323,7 +321,7 @@ mod tests {
     #[test]
     fn q_key_emits_quit_action() {
         let repo = Arc::new(StubRepository::default());
-        repo.create_project("Alpha", "First project").unwrap();
+        repo.create_project("Alpha", "First project", None).unwrap();
         let mut screen = ProjectListScreen::new(repo);
         screen.init().unwrap();
         let action = screen.handle_event(&char_event('q'));
@@ -333,7 +331,7 @@ mod tests {
     #[test]
     fn e_key_navigates_to_project_form_edit() {
         let repo = Arc::new(StubRepository::default());
-        let project = repo.create_project("Alpha", "First").unwrap();
+        let project = repo.create_project("Alpha", "First", None).unwrap();
         let mut screen = ProjectListScreen::new(repo);
         screen.init().unwrap();
         let action = screen.handle_event(&char_event('e'));
@@ -381,7 +379,7 @@ mod tests {
     #[test]
     fn r_key_emits_refresh_action() {
         let repo = Arc::new(StubRepository::default());
-        repo.create_project("Alpha", "First").unwrap();
+        repo.create_project("Alpha", "First", None).unwrap();
         let mut screen = ProjectListScreen::new(repo);
         screen.init().unwrap();
         let action = screen.handle_event(&char_event('r'));
@@ -391,9 +389,9 @@ mod tests {
     #[test]
     fn j_and_k_navigate_projects_and_clamp_at_list_boundaries() {
         let repo = Arc::new(StubRepository::default());
-        repo.create_project("Alpha", "").unwrap();
-        repo.create_project("Beta", "").unwrap();
-        repo.create_project("Gamma", "").unwrap();
+        repo.create_project("Alpha", "", None).unwrap();
+        repo.create_project("Beta", "", None).unwrap();
+        repo.create_project("Gamma", "", None).unwrap();
         let mut screen = ProjectListScreen::new(repo);
         screen.init().unwrap();
 
@@ -414,7 +412,7 @@ mod tests {
     #[test]
     fn delete_confirmation_avoids_the_two_column_warning_emoji() {
         let repo = Arc::new(StubRepository::default());
-        repo.create_project("Alpha", "").unwrap();
+        repo.create_project("Alpha", "", None).unwrap();
         let mut screen = ProjectListScreen::new(repo);
         screen.init().unwrap();
 
@@ -431,7 +429,7 @@ mod tests {
     #[test]
     fn auto_refresh_pauses_while_confirm_delete_is_open() {
         let repo = Arc::new(StubRepository::default());
-        repo.create_project("Alpha", "").unwrap();
+        repo.create_project("Alpha", "", None).unwrap();
         let mut screen = ProjectListScreen::new(repo);
         screen.init().unwrap();
 
@@ -444,7 +442,8 @@ mod tests {
     fn selected_project_stays_visible_when_list_overflows() {
         let repo = Arc::new(StubRepository::default());
         for i in 0..30 {
-            repo.create_project(&format!("Proj{i:02}"), "").unwrap();
+            repo.create_project(&format!("Proj{i:02}"), "", None)
+                .unwrap();
         }
         let mut screen = ProjectListScreen::new(repo);
         screen.init().unwrap();
@@ -476,7 +475,7 @@ mod tests {
     #[test]
     fn rows_show_progress_bar_and_task_count() {
         let repo = Arc::new(StubRepository::default());
-        let project = repo.create_project("Alpha", "").unwrap();
+        let project = repo.create_project("Alpha", "", None).unwrap();
         let pid = project.id.unwrap();
         let vid = repo.default_version_id(pid).unwrap();
         repo.create_task(pid, vid, "A", "", Status::Done, Priority::Low)
@@ -488,7 +487,7 @@ mod tests {
         let backend = TestBackend::new(70, 10);
         let mut terminal = Terminal::new(backend).unwrap();
         terminal
-            .draw(|frame| screen.render(frame, frame.area()))
+            .draw(|frame| screen.render(frame, frame.area(), &ui()))
             .unwrap();
         let text = buffer_to_string(terminal.backend().buffer());
         assert!(text.contains("█████░░░░░  50%  2 tasks"), "{text}");
@@ -497,13 +496,13 @@ mod tests {
     #[test]
     fn project_without_tasks_shows_empty_bar() {
         let repo = Arc::new(StubRepository::default());
-        repo.create_project("Empty", "").unwrap();
+        repo.create_project("Empty", "", None).unwrap();
         let mut screen = ProjectListScreen::new(repo);
         screen.init().unwrap();
         let backend = TestBackend::new(70, 10);
         let mut terminal = Terminal::new(backend).unwrap();
         terminal
-            .draw(|frame| screen.render(frame, frame.area()))
+            .draw(|frame| screen.render(frame, frame.area(), &ui()))
             .unwrap();
         let text = buffer_to_string(terminal.backend().buffer());
         assert!(text.contains("░░░░░░░░░░   0%  0 tasks"), "{text}");
@@ -512,14 +511,15 @@ mod tests {
     #[test]
     fn narrow_rows_do_not_panic() {
         let repo = Arc::new(StubRepository::default());
-        repo.create_project("A very long project name", "").unwrap();
+        repo.create_project("A very long project name", "", None)
+            .unwrap();
         let mut screen = ProjectListScreen::new(repo);
         screen.init().unwrap();
         for width in [1, 5, 12] {
             let backend = TestBackend::new(width, 4);
             let mut terminal = Terminal::new(backend).unwrap();
             terminal
-                .draw(|frame| screen.render(frame, frame.area()))
+                .draw(|frame| screen.render(frame, frame.area(), &ui()))
                 .unwrap();
         }
     }

@@ -1,0 +1,35 @@
+pmp agents - configure and verify ACP agents
+
+Usage: pmp agents <COMMAND>
+
+Commands:
+  setup            Create or update an [agents.<name>] profile
+  test [PROFILE]   Launch the agent, run the ACP handshake and report the result.
+                   Without PROFILE it tests every configured profile.
+
+Options:
+  -h, --help       Print this help
+
+setup options:
+  --agent <id>     Catalog agent to configure ('custom' for another command)
+  --name <name>    Profile name (default: the catalog id or the existing profile)
+  --command <cmd>  Command for a custom agent; only valid with --agent custom
+  --args <array>   Args for a custom agent, as a TOML array: ["--acp"]
+  --yes            Write without asking. Overwrites the command and args of an
+                   existing profile; env values and comments are preserved.
+  --dry-run        Show the resulting profile without writing anything
+  -h, --help       Print this help
+
+After writing, setup runs the same handshake as `pmp agents test` (interactive
+runs ask first; --dry-run never verifies). A failed check keeps the saved
+profile: it is reported in the summary and the profile can be verified again
+once the agent is installed or authenticated.
+
+Without a terminal, setup requires --agent (and --yes to write). It shows the
+official install instructions for a missing agent but never installs anything,
+never asks for tokens and never prints or edits the values of an env table.
+
+Exit codes:
+  0  the profile was created or updated, or there was nothing to do (even if
+     the optional handshake check failed: the configuration stays)
+  1  an argument, the configuration file or the profile was rejected

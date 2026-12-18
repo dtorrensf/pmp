@@ -4,156 +4,100 @@
   <p><strong>Manage your projects and tasks from the terminal with style and efficiency.</strong></p>
 
   [![License: AGPL 3.0](https://img.shields.io/badge/License-AGPL_3.0-blue.svg)](LICENSE)
-  [![Rust](https://img.shields.io/badge/Rust-1.85%2B-orange.svg)](https://www.rust-lang.org/)
+  [![Rust](https://img.shields.io/badge/Rust-1.92%2B-orange.svg)](https://www.rust-lang.org/)
 </div>
 
 ---
 
 ## 🌟 What is PMP?
 
-**PMP** is a powerful project management tool designed for developers and terminal lovers. Gone are the days of context-switching between your code editor, the terminal, and a heavy web app to manage your tasks.
+**PMP** is a local, blazing-fast, keyboard-driven project manager for developers
+and terminal lovers. It has a built-in **MCP (Model Context Protocol) server**
+so AI assistants can read and update your projects and tasks.
 
-With PMP, you get a local, blazing-fast, keyboard-driven project manager powered by a built-in **MCP (Model Context Protocol) Server**.
-
-### What is it for?
-
-- 🗂️ **Organize Projects**: Create, edit, and keep track of all your projects in one place.
-- ✅ **Task Management**: Create tasks, assign priorities, statuses (Todo, InProgress, Done), and dependencies between them.
-- 🔗 **AI Integration**: Run the built-in MCP server to allow AI assistants to read and update your development status automatically.
-
----
-
-## ✨ Key Features
-
-- 🖥️ **Elegant TUI (Terminal User Interface)**: Built with `ratatui` for a premium visual experience in your console.
-- ⚡ **Fast and Lightweight**: Written in Rust, it consumes minimal resources and responds instantly.
-- 🧠 **Built-in MCP Server**: With a simple `pmp mcp` command, the app exposes your projects and tasks via the *Model Context Protocol*, making integration with AI and other modern tools seamless.
-- 🔒 **Total Privacy**: All your data is stored locally using SQLite. Your data is yours alone!
-- 🔗 **Task Dependencies**: Prevents moving tasks to "Done" if their dependencies haven't been resolved yet.
-- 🏷️ **Versions**: Group a project's tasks into versions (for example `v0.2.0`), follow each version's progress, and mark it as released. Tasks and dependencies stay within their version.
-- 🧊 **Version Compaction**: Freeze a released version into a summary snapshot; review it from the TUI or export it as Markdown with Mermaid charts.
+- 🗂️ **Projects**: create, edit, and organize all your projects in one place.
+- ✅ **Tasks**: priorities, statuses (Todo, InProgress, Done), dependencies and versions.
+- 🔗 **AI Integration**: expose your data to AI assistants through `pmp mcp`, or send a task
+  directly to an ACP agent from the TUI (`i`) or the CLI (`pmp task run`).
+- 🤖 **ACP agents**: runs happen in isolated Git worktrees with a reviewable transcript.
+- 🔒 **Private**: everything is stored locally in SQLite.
+- 🧊 **Versions**: follow version progress, freeze released versions into compacted
+  summaries, and generate release notes.
 
 ---
 
 ## 🚀 Installation
 
-Install the `pmp` binary with Cargo. You need:
-
-- **Rust 1.85 or newer**, because the project uses edition 2024. [rustup](https://rustup.rs/) is the usual way to get it.
-- A **C compiler**, because `rusqlite` builds embedded SQLite: `build-essential` on Linux, Xcode Command Line Tools on macOS, and Visual Studio Build Tools on Windows.
-
-`cargo install --git` uses your active toolchain and does **not** apply `rust-toolchain.toml`. The **1.98.1** pin is for contributors and CI.
-
-### Install with Cargo
+Requires **Rust 1.92+** and a **C compiler** (for the bundled SQLite). Install with Cargo:
 
 ```bash
 cargo install --git https://github.com/dtorrensf/pmp
 ```
 
-That installs the `pmp` binary in `~/.cargo/bin`. If you installed Rust with rustup, that directory must be on your `PATH`.
-
-> If `~/.cargo/bin` isn't on your `PATH` it will be necessary to add it.
-
-There are no tags yet.
-
-### Build from a clone (contributors)
+Or build from a clone:
 
 ```bash
 git clone https://github.com/dtorrensf/pmp.git
 cd pmp
-cargo build --release
+cargo build --release   # binary at target/release/pmp
 ```
 
-The binary is `target/release/pmp`.
+See the [installation guide](https://diegotf.es/pmp-docs/get-started/installation/)
+for details.
 
 ---
 
-## 💻 How to Use
-
-Using PMP is as simple as typing a command.
-
-### Terminal Interface (TUI)
-
-To open the interactive interface, simply run:
+## 💻 Quick start
 
 ```bash
-pmp
+pmp                  # open the interactive TUI
+pmp mcp              # start the MCP server (--project <id>, --read-only)
+pmp agents setup     # configure an ACP agent profile
+pmp task run 42      # run a task with an ACP agent without the TUI
+pmp doctor           # check environment, database and agents
+pmp --help           # list all subcommands
 ```
 
-Use the **arrow keys** to navigate, **Tab** to change statuses or jump between panels, and follow the on-screen keyboard shortcuts to manage your projects. Press **?** on any screen to see the full list of shortcuts.
+In the TUI, use the arrow keys to navigate, **Tab** to switch panels/statuses,
+**?** for shortcuts and **i** to send the selected task to an agent.
 
-#### Appearance
+---
 
-PMP uses the terminal's own ANSI palette, so it adapts to light and dark themes without extra configuration. These environment variables are available:
+## 📚 Documentation
 
-| Variable | Effect |
-| --- | --- |
-| `NO_COLOR` | When set to a non-empty value, colors are disabled and only shapes and bold text are used. |
-| `PMP_THEME` | Selects a built-in palette: `default` or `bright` (the high-contrast ANSI variants). Unknown names fall back to `default`. |
-| `PMP_ASCII` | When set to a non-empty value, the ASCII glyph set replaces the Unicode one, for terminals without Unicode support. |
-| `PMP_REDUCED_MOTION` | When set to a non-empty value other than `0`, turns off animations: gauges and bars jump to their value, the in-progress spinner stays still, and toasts appear without sliding. |
+Full documentation lives at **<https://diegotf.es/pmp-docs/>**:
 
-```bash
-NO_COLOR=1 pmp        # monochrome
-PMP_THEME=bright pmp  # high contrast
-PMP_ASCII=1 pmp        # ASCII glyphs
-PMP_REDUCED_MOTION=1 pmp  # no animations
-```
+- [Installation](https://diegotf.es/pmp-docs/get-started/installation/)
+- [TUI guide](https://diegotf.es/pmp-docs/guides/tui/)
+- [MCP server](https://diegotf.es/pmp-docs/mcp/server/)
+- [Configuration](https://diegotf.es/pmp-docs/configuration/)
+- [Appearance and accessibility](https://diegotf.es/pmp-docs/guides/appearance/)
+- [Version compaction](https://diegotf.es/pmp-docs/guides/version-compaction/)
+- [CLI reference](https://diegotf.es/pmp-docs/reference/cli/)
 
-#### Theme file
+Detailed references in this repository:
 
-To keep a custom palette, create `~/.config/pmp/theme.toml` (on Linux, under `$XDG_CONFIG_HOME` if set). It picks a base palette and overrides individual colors:
-
-```toml
-palette = "bright"
-
-[colors]
-accent = "#7aa2f7"
-muted = "dark gray"
-```
-
-`palette` accepts `default` or `bright`. Each key in `[colors]` is a semantic token such as `bg`, `text`, `muted`, `accent`, `success`, `warning`, `danger`, `selection_bg`, `status_done` or `priority_high`. Colors can be names (such as `dark gray`) or hex values (`#rrggbb`). `PMP_THEME` takes precedence over the file's `palette`. A missing or malformed file, unknown token names and invalid colors never stop PMP: the default values are kept.
-
-### MCP Server
-
-If you want to integrate PMP with LLM-based assistants or other MCP-compatible applications, run:
-
-```bash
-pmp mcp
-```
-
-The server will start and interact smoothly with your environment.
-
-### Command-line options
-
-```bash
-pmp              # Start the interactive TUI
-pmp mcp          # Start the MCP server
-pmp --version    # Print version (also -v)
-pmp --help       # Print help (also -h)
-```
+- [docs/MCP-1.0.md](docs/MCP-1.0.md) — the public MCP 1.0 contract.
+- [docs/CONFIGURATION.md](docs/CONFIGURATION.md) — full `config.toml` and ACP reference.
+- [docs/MIGRATION-1.0.md](docs/MIGRATION-1.0.md) — upgrading from PMP 0.6.x to 1.0.0.
+- [`help.txt`](help.txt) — `pmp --help` output.
 
 ---
 
 ## 🤝 Contributing
 
-PMP is a 100% **Open Source** project! We love receiving pull requests, suggestions, and bug reports.
-
-1. Fork the project.
-2. Create your feature branch (`git checkout -b feature/NewFeature`).
-3. Commit your changes (`git commit -m 'Add New Feature'`).
-4. Push to the branch (`git push origin feature/NewFeature`).
-5. Open a Pull Request.
+PMP is a 100% **Open Source** project. Pull requests, suggestions and bug reports
+are welcome: fork the project, create a feature branch, commit your changes and
+open a Pull Request.
 
 ---
 
 ## 📜 License
 
-This project is licensed under the **AGPL-3.0-or-later** license. This means you are free to use, modify, and distribute the software, provided that any derivative works or modified network services maintain the same license and are open source.
+Licensed under the **AGPL-3.0-or-later** license. See [`LICENSE`](LICENSE) and
+[`NOTICE`](NOTICE).
 
 Copyright © 2026 Diego Torréns Farias.
-
-See the [`LICENSE`](LICENSE) file for more details, and [`NOTICE`](NOTICE) for the full copyright notice.
 
 ---
 <div align="center">

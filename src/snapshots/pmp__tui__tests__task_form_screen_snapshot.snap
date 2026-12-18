@@ -25,4 +25,4 @@ expression: render_app_to_string(&mut app)
 ││└──────────────────────────────────────────────────────────────────────────┘││
 │└────────────────────────────────────────────────────────────────────────────┘│
 └──────────────────────────────────────────────────────────────────────────────┘
-Ctrl+s: Submit  Esc: Cancel  PageDown/PageUp: Scroll deps/notes
+Ctrl+s: Submit  Ctrl+a: Assist  Esc: Cancel  PageDown/PageUp: Scroll deps/notes

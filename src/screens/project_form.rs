@@ -2,33 +2,43 @@
 // SPDX-License-Identifier: AGPL-3.0-or-later
 use std::sync::Arc;
 
-use crossterm::event::{Event, KeyCode, KeyEvent};
+use crossterm::event::{Event, KeyCode, KeyEvent, KeyModifiers};
 use ratatui::{
     Frame,
     layout::{Constraint, Direction, Layout, Rect},
 };
 use ratatui_textarea::{CursorMove, TextArea};
 
+use crate::application;
+use crate::application::assistant::{FormDraft, FormKind, Proposal};
 use crate::db::repository::Repository;
 use crate::screens::components::fields::{field_cursor_x, render_description_field, render_field};
 use crate::screens::components::form::{
     TextTarget, handle_text_keys, is_submit, key_press, next_field, render_form_frame,
 };
 use crate::screens::components::keys::{ctrl, key};
-use crate::screens::{Action, Component, Screen};
+use crate::screens::{Action, Component, Screen, UiContext};
 
 pub struct ProjectForm {
     repo: Arc<dyn Repository>,
     project_id: Option<i64>,
     name: String,
     description: TextArea<'static>,
+    working_dir: String,
+    /// Directory proposed when creating a project. Injected by the
+    /// composition root; the form never reads the environment itself. `None`
+    /// leaves the field empty.
+    default_working_dir: Option<String>,
     active_field: u8,
     return_to: Screen,
 }
 
 impl ProjectForm {
-    pub const KEYBINDINGS: &[(KeyEvent, &'static str)] =
-        &[(ctrl('s'), "Submit"), (key(KeyCode::Esc), "Cancel")];
+    pub const KEYBINDINGS: &[(KeyEvent, &'static str)] = &[
+        (ctrl('s'), "Submit"),
+        (ctrl('a'), "Assist"),
+        (key(KeyCode::Esc), "Cancel"),
+    ];
 
     pub fn new(repo: Arc<dyn Repository>) -> Self {
         Self {
@@ -36,6 +46,8 @@ impl ProjectForm {
             project_id: None,
             name: String::new(),
             description: TextArea::default(),
+            working_dir: String::new(),
+            default_working_dir: None,
             active_field: 0,
             return_to: Screen::ProjectList,
         }
@@ -45,6 +57,13 @@ impl ProjectForm {
         self.project_id = project_id;
     }
 
+    /// Sets the directory proposed when creating a project, typically the
+    /// directory `pmp` was started from. Editing always keeps the project's
+    /// own value.
+    pub fn set_default_working_dir(&mut self, dir: Option<String>) {
+        self.default_working_dir = dir;
+    }
+
     pub fn set_return_to(&mut self, screen: &Screen) {
         self.return_to = screen.clone();
     }
@@ -52,15 +71,55 @@ impl ProjectForm {
     pub fn return_to(&self) -> &Screen {
         &self.return_to
     }
+
+    /// The values the user already typed, for the assistant prompt.
+    pub fn draft(&self) -> FormDraft {
+        FormDraft {
+            kind: Some(FormKind::Project),
+            project_id: self.project_id,
+            name: self.name.clone(),
+            description: self.description.lines().join("\n"),
+            working_dir: self.working_dir.clone(),
+            ..FormDraft::default()
+        }
+    }
+
+    /// Copies the accepted fields into the form. The user still reviews them
+    /// and saves with the normal shortcut.
+    pub fn apply_proposal(&mut self, proposal: &Proposal) -> bool {
+        let Proposal::Project {
+            name,
+            description,
+            working_dir,
+            ..
+        } = proposal
+        else {
+            return false;
+        };
+        if let Some(name) = name {
+            self.name.clone_from(name);
+        }
+        if let Some(description) = description {
+            let mut textarea = TextArea::default();
+            textarea.insert_str(description);
+            textarea.move_cursor(CursorMove::Jump(0, 0));
+            self.description = textarea;
+        }
+        if let Some(working_dir) = working_dir {
+            self.working_dir.clone_from(working_dir);
+        }
+        true
+    }
 }
 
 impl ProjectForm {
-    /// Routes an editing key to the active field (name or description).
+    /// Routes an editing key to the active field (name, description or
+    /// working directory).
     fn handle_field_key(&mut self, code: KeyCode) {
-        let target = if self.active_field == 0 {
-            TextTarget::Line(&mut self.name)
-        } else {
-            TextTarget::Area(&mut self.description)
+        let target = match self.active_field {
+            0 => TextTarget::Line(&mut self.name),
+            1 => TextTarget::Area(&mut self.description),
+            _ => TextTarget::Line(&mut self.working_dir),
         };
         handle_text_keys(target, code);
     }
@@ -69,15 +128,17 @@ impl ProjectForm {
 impl Component for ProjectForm {
     fn init(&mut self) -> anyhow::Result<()> {
         if let Some(id) = self.project_id {
-            let project = self.repo.get_project(id)?;
+            let project = application::projects::get(self.repo.as_ref(), id)?;
             self.name = project.name;
             let mut textarea = TextArea::default();
             textarea.insert_str(&project.description);
             textarea.move_cursor(CursorMove::Jump(0, 0));
             self.description = textarea;
+            self.working_dir = project.working_dir.unwrap_or_default();
         } else {
             self.name.clear();
             self.description = TextArea::default();
+            self.working_dir = self.default_working_dir.clone().unwrap_or_default();
         }
         self.active_field = 0;
         Ok(())
@@ -89,17 +150,21 @@ impl Component for ProjectForm {
 
     fn handle_event(&mut self, event: &Event) -> Option<Action> {
         let (code, modifiers) = key_press(event)?;
+        if code == KeyCode::Char('a') && modifiers == KeyModifiers::CONTROL {
+            return Some(Action::AssistForm(self.draft()));
+        }
         if is_submit(code, modifiers) {
             return Some(Action::SaveProject {
                 project_id: self.project_id,
                 name: self.name.clone(),
                 description: self.description.lines().join("\n"),
+                working_dir: self.working_dir.clone(),
             });
         }
         match code {
             KeyCode::Esc => Some(Action::Navigate(self.return_to.clone())),
             KeyCode::Tab => {
-                self.active_field = next_field(self.active_field, 2);
+                self.active_field = next_field(self.active_field, 3);
                 None
             }
             _ => {
@@ -109,19 +174,20 @@ impl Component for ProjectForm {
         }
     }
 
-    fn render(&self, frame: &mut Frame, area: Rect) {
+    fn render(&self, frame: &mut Frame, area: Rect, ui: &UiContext) {
         let title = if self.project_id.is_some() {
             "Edit Project"
         } else {
             "Create Project"
         };
-        let inner = render_form_frame(frame, area, title);
+        let inner = render_form_frame(frame, area, title, ui);
 
         let chunks = Layout::default()
             .direction(Direction::Vertical)
             .constraints([
                 Constraint::Length(3),
                 Constraint::Length(7),
+                Constraint::Length(3),
                 Constraint::Min(0),
             ])
             .split(inner);
@@ -133,6 +199,7 @@ impl Component for ProjectForm {
             &self.name,
             self.active_field == 0,
             None,
+            ui,
         );
 
         render_description_field(
@@ -141,12 +208,31 @@ impl Component for ProjectForm {
             "Description",
             &self.description,
             self.active_field == 1,
+            ui,
         );
 
-        if self.active_field == 0 {
-            let x = field_cursor_x(chunks[0], &self.name);
-            let y = chunks[0].y + 1;
-            frame.set_cursor_position((x, y));
+        render_field(
+            frame,
+            chunks[2],
+            "Working dir",
+            &self.working_dir,
+            self.active_field == 2,
+            None,
+            ui,
+        );
+
+        match self.active_field {
+            0 => {
+                let x = field_cursor_x(chunks[0], &self.name);
+                let y = chunks[0].y + 1;
+                frame.set_cursor_position((x, y));
+            }
+            2 => {
+                let x = field_cursor_x(chunks[2], &self.working_dir);
+                let y = chunks[2].y + 1;
+                frame.set_cursor_position((x, y));
+            }
+            _ => {}
         }
     }
 }
@@ -164,7 +250,7 @@ mod tests {
     use crate::screens::test_utils::{
         buffer_to_string, char_event, ctrl_s_event, key_event, render_to_string,
     };
-    use crate::screens::{Component, Screen};
+    use crate::screens::{Component, Screen, UiContext};
 
     use super::*;
 
@@ -177,7 +263,7 @@ mod tests {
 
     fn form_for_edit() -> ProjectForm {
         let repo = Arc::new(StubRepository::default());
-        let project = repo.create_project("Alpha", "Description").unwrap();
+        let project = repo.create_project("Alpha", "Description", None).unwrap();
         let mut form = ProjectForm::new(repo.clone());
         form.set_project_id(project.id);
         form.init().unwrap();
@@ -187,7 +273,7 @@ mod tests {
     #[test]
     fn edit_keeps_leading_blank_line_in_description() {
         let repo = Arc::new(StubRepository::default());
-        let project = repo.create_project("Alpha", "\nSecond line").unwrap();
+        let project = repo.create_project("Alpha", "\nSecond line", None).unwrap();
         let mut form = ProjectForm::new(repo.clone());
         form.set_project_id(project.id);
         form.init().unwrap();
@@ -212,6 +298,98 @@ mod tests {
     }
 
     #[test]
+    fn init_loads_and_clears_the_working_dir() {
+        let repo = Arc::new(StubRepository::default());
+        let project = repo
+            .create_project("Alpha", "Desc", Some("/srv/repos/alpha"))
+            .unwrap();
+        let mut form = ProjectForm::new(repo.clone());
+        form.set_project_id(project.id);
+        form.init().unwrap();
+        assert_eq!(form.working_dir, "/srv/repos/alpha");
+
+        form.set_project_id(None);
+        form.init().unwrap();
+        assert!(form.working_dir.is_empty());
+    }
+
+    #[test]
+    fn init_prefills_the_injected_working_dir_when_create() {
+        let repo = Arc::new(StubRepository::default());
+        let mut form = ProjectForm::new(repo);
+        form.set_default_working_dir(Some("/home/me/checkout".to_string()));
+        form.init().unwrap();
+        assert_eq!(form.working_dir, "/home/me/checkout");
+    }
+
+    #[test]
+    fn edit_wins_over_the_injected_working_dir() {
+        let repo = Arc::new(StubRepository::default());
+        let project = repo
+            .create_project("Alpha", "Desc", Some("/srv/repos/alpha"))
+            .unwrap();
+        let mut form = ProjectForm::new(repo.clone());
+        form.set_default_working_dir(Some("/home/me/checkout".to_string()));
+        form.set_project_id(project.id);
+        form.init().unwrap();
+        assert_eq!(form.working_dir, "/srv/repos/alpha");
+
+        // A project without a directory stays empty instead of borrowing the
+        // directory pmp was started from.
+        let plain = repo.create_project("Beta", "Desc", None).unwrap();
+        form.set_project_id(plain.id);
+        form.init().unwrap();
+        assert!(form.working_dir.is_empty());
+    }
+
+    #[test]
+    fn the_prefilled_working_dir_reaches_save_project() {
+        let repo = Arc::new(StubRepository::default());
+        let mut form = ProjectForm::new(repo);
+        form.set_default_working_dir(Some("/home/me/checkout".to_string()));
+        form.init().unwrap();
+        for c in "Alpha".chars() {
+            form.handle_event(&char_event(c));
+        }
+        assert!(matches!(
+            form.handle_event(&ctrl_s_event()),
+            Some(Action::SaveProject { working_dir, .. })
+                if working_dir == "/home/me/checkout"
+        ));
+    }
+
+    #[test]
+    fn typing_in_the_third_field_edits_the_working_dir() {
+        let mut form = form_for_create();
+        form.handle_event(&key_event(KeyCode::Tab));
+        form.handle_event(&key_event(KeyCode::Tab));
+        assert_eq!(form.active_field, 2);
+        for c in "/tmp/repo".chars() {
+            form.handle_event(&char_event(c));
+        }
+        assert_eq!(form.working_dir, "/tmp/repo");
+        assert_eq!(form.name, "");
+
+        let action = form.handle_event(&ctrl_s_event());
+        assert!(matches!(
+            action,
+            Some(Action::SaveProject { working_dir, .. }) if working_dir == "/tmp/repo"
+        ));
+    }
+
+    #[test]
+    fn renders_the_working_dir_field() {
+        let form = form_for_create();
+        let backend = TestBackend::new(60, 20);
+        let mut terminal = Terminal::new(backend).unwrap();
+        terminal
+            .draw(|frame| form.render(frame, frame.area(), &UiContext::default()))
+            .unwrap();
+        let text = buffer_to_string(terminal.backend().buffer());
+        assert!(text.contains("Working dir"), "{text}");
+    }
+
+    #[test]
     fn edit_places_cursor_at_start_of_description() {
         let form = form_for_edit();
         assert_eq!(form.description.cursor(), (0, 0));
@@ -230,11 +408,13 @@ mod tests {
             project_id,
             name,
             description,
+            working_dir,
         }) = &action
         {
             assert!(project_id.is_none());
             assert_eq!(name, "Alpha");
             assert!(description.is_empty());
+            assert!(working_dir.is_empty());
         } else {
             panic!("Expected SaveProject action");
         }
@@ -243,7 +423,7 @@ mod tests {
     #[test]
     fn submit_with_project_id_emits_save_project_with_id() {
         let repo = Arc::new(StubRepository::default());
-        let project = repo.create_project("Alpha", "Desc").unwrap();
+        let project = repo.create_project("Alpha", "Desc", None).unwrap();
         let mut form = ProjectForm::new(repo);
         form.set_project_id(project.id);
         form.init().unwrap();
@@ -279,6 +459,8 @@ mod tests {
         form.handle_event(&key_event(KeyCode::Tab));
         assert_eq!(form.active_field, 1);
         form.handle_event(&key_event(KeyCode::Tab));
+        assert_eq!(form.active_field, 2);
+        form.handle_event(&key_event(KeyCode::Tab));
         assert_eq!(form.active_field, 0);
     }
 
@@ -299,7 +481,7 @@ mod tests {
         let backend = TestBackend::new(60, 20);
         let mut terminal = Terminal::new(backend).unwrap();
         terminal
-            .draw(|frame| form.render(frame, frame.area()))
+            .draw(|frame| form.render(frame, frame.area(), &UiContext::default()))
             .unwrap();
         let buffer = terminal.backend().buffer().clone();
         let text = buffer_to_string(&buffer);
@@ -314,7 +496,7 @@ mod tests {
         let backend = TestBackend::new(60, 20);
         let mut terminal = Terminal::new(backend).unwrap();
         terminal
-            .draw(|frame| form.render(frame, frame.area()))
+            .draw(|frame| form.render(frame, frame.area(), &UiContext::default()))
             .unwrap();
         let buffer = terminal.backend().buffer().clone();
         let text = buffer_to_string(&buffer);
@@ -359,6 +541,39 @@ mod tests {
     }
 
     #[test]
+    fn applying_a_proposal_keeps_fields_the_agent_omitted() {
+        let repo = Arc::new(crate::db::stub::StubRepository::default());
+        let mut form = ProjectForm::new(repo);
+        form.init().unwrap();
+        form.name = "Manual".to_string();
+        form.working_dir = "/tmp/manual".to_string();
+        let proposal = crate::application::assistant::Proposal::Project {
+            summary: Some("better name".to_string()),
+            name: Some("Better".to_string()),
+            description: Some("New description".to_string()),
+            working_dir: None,
+        };
+        assert!(form.apply_proposal(&proposal));
+        assert_eq!(form.name, "Better");
+        assert_eq!(form.working_dir, "/tmp/manual");
+        assert_eq!(form.description.lines().join("\n"), "New description");
+    }
+
+    #[test]
+    fn a_proposal_for_another_form_is_rejected() {
+        let repo = Arc::new(crate::db::stub::StubRepository::default());
+        let mut form = ProjectForm::new(repo);
+        form.init().unwrap();
+        let proposal = crate::application::assistant::Proposal::Version {
+            summary: None,
+            name: Some("1.0.0".to_string()),
+            description: None,
+            status: None,
+        };
+        assert!(!form.apply_proposal(&proposal));
+    }
+
+    #[test]
     fn keybindings_match_spec() {
         let keys: Vec<(KeyCode, &str)> = ProjectForm::KEYBINDINGS
             .iter()
@@ -366,21 +581,25 @@ mod tests {
             .collect();
         assert_eq!(
             keys,
-            vec![(KeyCode::Char('s'), "Submit"), (KeyCode::Esc, "Cancel")]
+            vec![
+                (KeyCode::Char('s'), "Submit"),
+                (KeyCode::Char('a'), "Assist"),
+                (KeyCode::Esc, "Cancel")
+            ]
         );
     }
 
     #[test]
     fn long_description_wraps_within_block() {
         let repo = Arc::new(StubRepository::default());
-        let project = repo.create_project("Alpha", "alpha bravo charlie delta echo foxtrot golf hotel india juliet kilo lima mike november oscar papa quebec romeo sierra tango uniform victor whiskey xray yankee zulu").unwrap();
+        let project = repo.create_project("Alpha", "alpha bravo charlie delta echo foxtrot golf hotel india juliet kilo lima mike november oscar papa quebec romeo sierra tango uniform victor whiskey xray yankee zulu", None).unwrap();
         let mut form = ProjectForm::new(repo.clone());
         form.set_project_id(project.id);
         form.init().unwrap();
         let backend = TestBackend::new(40, 20);
         let mut terminal = Terminal::new(backend).unwrap();
         terminal
-            .draw(|frame| form.render(frame, frame.area()))
+            .draw(|frame| form.render(frame, frame.area(), &UiContext::default()))
             .unwrap();
         let text = buffer_to_string(terminal.backend().buffer());
         let lines: Vec<&str> = text.split('\n').collect();
@@ -404,7 +623,7 @@ mod tests {
     #[test]
     fn project_form_long_description_snapshot() {
         let repo = Arc::new(StubRepository::default());
-        let project = repo.create_project("Alpha", "alpha bravo charlie delta echo foxtrot golf hotel india juliet kilo lima mike november oscar papa quebec romeo sierra tango uniform victor whiskey xray yankee zulu").unwrap();
+        let project = repo.create_project("Alpha", "alpha bravo charlie delta echo foxtrot golf hotel india juliet kilo lima mike november oscar papa quebec romeo sierra tango uniform victor whiskey xray yankee zulu", None).unwrap();
         let mut form = ProjectForm::new(repo.clone());
         form.set_project_id(project.id);
         form.init().unwrap();

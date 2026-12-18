@@ -3,12 +3,12 @@
 use std::io::{self, Write};
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use anyhow::Context;
-use crossterm::event::{self, Event, KeyCode, KeyEventKind, KeyModifiers};
+use crossterm::event::{Event, KeyCode, KeyEventKind, KeyModifiers};
 use crossterm::terminal::{
-    EnterAlternateScreen, LeaveAlternateScreen, SetTitle, disable_raw_mode, enable_raw_mode,
+    EnterAlternateScreen, LeaveAlternateScreen, disable_raw_mode, enable_raw_mode,
 };
 use crossterm::{ExecutableCommand, cursor};
 use ratatui::backend::{Backend, CrosstermBackend};
@@ -18,18 +18,36 @@ use ratatui::{Frame, Terminal};
 use signal_hook::consts::signal::{SIGINT, SIGTERM};
 use signal_hook::flag;
 
+pub mod assistant;
+pub mod events;
+pub mod sessions;
+pub mod transcript;
+
 use crate::app::App;
-use crate::screens::Action;
+use crate::app::agents::AgentRequest;
+use crate::app::assistant::AssistantRequest;
+use crate::config::{AppearanceConfig, Config};
+use crate::screens::components::agent;
+use crate::screens::components::glyphs::Glyphs;
 use crate::screens::components::help;
-use crate::screens::components::motion;
 use crate::screens::components::popup::{centered_rect, render_popup_scaffold};
+use crate::screens::components::theme::Theme;
 use crate::screens::components::toast;
 use crate::screens::components::top_bar;
 use crate::screens::keybinding_footer::render_footer;
+use crate::screens::{Action, UiContext};
 use crate::update::update_command;
 
-/// Polling timeout for each iteration of the TUI event loop.
+use self::events::{EventSource, TuiEvent, TuiEvents};
+use self::sessions::AgentSessions;
+
+/// How long the loop waits for an event before producing an animation tick.
+/// It also paces auto-refresh: see [`auto_refresh_ticks`].
 const EVENT_TIMEOUT: Duration = Duration::from_millis(100);
+/// Minimum time between screen refreshes triggered by agent activity. The agent
+/// writes PMP data through MCP in another process, so the TUI re-reads the
+/// store while the turn runs instead of duplicating those writes.
+const AGENT_REFRESH_INTERVAL: Duration = Duration::from_millis(500);
 /// xterm-style escape codes that save and restore the window title. Terminals
 /// that do not support them ignore the sequences.
 const PUSH_TITLE: &[u8] = b"\x1b[22;0t";
@@ -105,7 +123,12 @@ fn install_panic_hook() {
     }));
 }
 
-pub fn run(mut app: App) -> anyhow::Result<()> {
+pub async fn run(mut app: App, config: &Config) -> anyhow::Result<()> {
+    let appearance = &config.appearance;
+    // The resolved profiles are part of the composition root; screens and the
+    // loop never read the environment or the configuration file themselves.
+    app.set_agent_profiles(config.agents.clone());
+    app.set_agent_idle_timeout(config.agent.idle_timeout);
     let _cancel_update_check = CancelUpdateCheckOnDrop(app.update_check_cancel_handle());
     install_panic_hook();
     let _terminal_guard = TerminalGuard::install()?;
@@ -113,9 +136,50 @@ pub fn run(mut app: App) -> anyhow::Result<()> {
     let backend = CrosstermBackend::new(io::stdout());
     let mut terminal = Terminal::new(backend).context("create terminal")?;
     let terminate = setup_signal_flag().context("setup signal flag")?;
-    let mut events = CrosstermEvents;
+    // Every source —keys, ticks, the update check and the agent sessions—
+    // arrives through this one stream.
+    let mut events = TuiEvents::start(app.pending_update_slot(), EVENT_TIMEOUT)
+        .context("start the event loop")?;
+    let mut sessions = AgentSessions::new(events.sender());
+    if let Some(runs_dir) = app.runs_dir() {
+        sessions = sessions.with_runs_dir(runs_dir);
+    }
+    if let Some(worktrees_dir) = app.worktrees_dir() {
+        sessions = sessions.with_worktrees_dir(worktrees_dir);
+    }
+    if let Some(data_dir) = app.data_dir() {
+        sessions = sessions.with_mcp_data_dir(data_dir.to_path_buf());
+    }
+    // Composition root: the resolved configuration becomes the UI context
+    // once, before the first frame.
+    let ui = ui_context(appearance);
 
-    run_loop(&mut app, &mut terminal, &mut events, &terminate)
+    run_loop(
+        &mut app,
+        &mut terminal,
+        &mut events,
+        &terminate,
+        &ui,
+        &mut sessions,
+    )
+    .await
+}
+
+/// Builds the UI context from the resolved appearance settings. This is the
+/// only place where a palette, a token override and a glyph/motion switch
+/// become the values a render sees.
+fn ui_context(appearance: &AppearanceConfig) -> UiContext {
+    let theme = Theme::from_parts(
+        appearance.palette.as_deref(),
+        &appearance.tokens,
+        appearance.colors_enabled,
+    );
+    let glyphs = if appearance.ascii {
+        Glyphs::ascii()
+    } else {
+        Glyphs::unicode()
+    };
+    UiContext::new(theme, glyphs, appearance.reduced_motion)
 }
 
 fn setup_signal_flag() -> anyhow::Result<Arc<AtomicBool>> {
@@ -125,8 +189,13 @@ fn setup_signal_flag() -> anyhow::Result<Arc<AtomicBool>> {
     Ok(stop)
 }
 
-/// Publishes the frame time for the duration of the event loop and withdraws
-/// it on exit, so renders made outside the loop stay static.
+/// Measures the time since the event loop started and builds the context of
+/// each frame from it.
+///
+/// There is no global state to withdraw on exit: the base context resolved by
+/// the composition root has no frame time, so renders made after the loop (or
+/// before it) stay static. Dropping the clock simply stops producing animated
+/// frames.
 struct FrameClock {
     started: std::time::Instant,
 }
@@ -138,23 +207,42 @@ impl FrameClock {
         }
     }
 
-    /// Publishes the time elapsed since the loop started as the current frame.
-    fn publish(&self) {
-        motion::set_frame_time(Some(self.started.elapsed()));
+    /// The context of the frame being drawn: `base` with the elapsed time
+    /// since the loop started.
+    fn frame(&self, base: &UiContext) -> UiContext {
+        base.with_frame_time(self.started.elapsed())
     }
 }
 
-impl Drop for FrameClock {
-    fn drop(&mut self) {
-        motion::set_frame_time(None);
-    }
-}
-
-fn run_loop<B, E>(
+/// Runs the loop and, whatever made it stop, cancels every agent session
+/// before returning. This is the one place that guarantees the interface never
+/// leaves an agent running.
+async fn run_loop<B, E>(
     app: &mut App,
     terminal: &mut Terminal<B>,
     events: &mut E,
     stop: &AtomicBool,
+    ui: &UiContext,
+    sessions: &mut AgentSessions,
+) -> anyhow::Result<()>
+where
+    B: Backend,
+    B::Error: Send + Sync + 'static,
+    E: EventSource,
+{
+    let result = drive(app, terminal, events, stop, ui, sessions).await;
+    sessions.cancel_all().await;
+    result
+}
+
+/// The loop itself: draw the frame, then react to exactly one event.
+async fn drive<B, E>(
+    app: &mut App,
+    terminal: &mut Terminal<B>,
+    events: &mut E,
+    stop: &AtomicBool,
+    ui: &UiContext,
+    sessions: &mut AgentSessions,
 ) -> anyhow::Result<()>
 where
     B: Backend,
@@ -162,101 +250,339 @@ where
     E: EventSource,
 {
     let mut refresh_tick = 0usize;
+    let mut last_agent_refresh = Instant::now();
     let mut shown_title = String::new();
     let frame_clock = FrameClock::start();
 
     while !stop.load(Ordering::Relaxed) {
-        frame_clock.publish();
-        app.poll_update();
+        let frame_ui = frame_clock.frame(ui);
         app.tick();
-        app.active_component().tick();
+        app.active_component().tick(&frame_ui);
         let title = top_bar::window_title(&app.breadcrumb());
         if title != shown_title {
             events.set_title(&title);
             shown_title = title;
         }
-        terminal.draw(|frame| render_app_frame(app, frame))?;
+        terminal.draw(|frame| render_app_frame(app, frame, &frame_ui))?;
 
-        let event = events.next_event(EVENT_TIMEOUT)?;
-        let is_timeout = event.is_none();
-        match event {
-            Some(Event::Key(key)) if key.kind == KeyEventKind::Press => {
-                if key.code == KeyCode::Char('c') && key.modifiers == KeyModifiers::CONTROL {
-                    break;
-                }
-                if !app.handle_update_key(key.code, key.modifiers)
-                    && !app.handle_help_key(key.code, key.modifiers)
-                    && !app.handle_toast_key(key.code)
-                {
-                    let mut next = app.active_component().handle_event(&Event::Key(key));
-                    while let Some(action) = next {
-                        if matches!(action, Action::Quit) {
-                            return Ok(());
-                        }
-                        next = app.dispatch(action);
-                    }
+        match events.next_event().await? {
+            TuiEvent::Input(event) => {
+                if matches!(handle_input(app, event), Flow::Quit) {
+                    return Ok(());
                 }
             }
-            Some(Event::Resize(_, _)) => {}
-            _ => {}
-        }
-
-        match app.active_component().auto_refresh_interval() {
-            Some(interval) if is_timeout => {
-                refresh_tick += 1;
-                if refresh_tick >= auto_refresh_ticks(interval) {
-                    app.dispatch(Action::Refresh);
+            TuiEvent::Tick => {
+                if let Some(interval) = app.active_component().auto_refresh_interval() {
+                    refresh_tick += 1;
+                    if refresh_tick >= auto_refresh_ticks(interval) {
+                        app.dispatch(Action::Refresh);
+                        refresh_tick = 0;
+                    }
+                } else {
                     refresh_tick = 0;
                 }
             }
-            Some(_) => {}
-            None => refresh_tick = 0,
+            TuiEvent::Update(version) => app.set_update_available(version),
+            TuiEvent::Agent(event) => {
+                app.record_agent_event(*event);
+                // The agent writes PMP data through its injected MCP server
+                // from another process. Re-read the store while it works so
+                // notes, statuses and dependencies appear without waiting for
+                // the screen's full auto-refresh interval.
+                if app.agent_run().is_some()
+                    && last_agent_refresh.elapsed() >= AGENT_REFRESH_INTERVAL
+                    && app.active_component().auto_refresh_interval().is_some()
+                {
+                    app.dispatch(Action::Refresh);
+                    last_agent_refresh = Instant::now();
+                }
+            }
+            TuiEvent::Permission(ask) => app.record_permission_ask(*ask),
+            TuiEvent::Assistant(event) => app.record_assistant_event(*event),
+            TuiEvent::AgentTurnStarted(started) => app.agent_turn_started(&started),
+            TuiEvent::AgentFinished(finished) => {
+                // A failed turn ends the session: finish its single run here,
+                // before the panel reloads its history.
+                if finished.session_closed {
+                    sessions.close(&finished.session).await;
+                }
+                app.finish_agent_turn(&finished);
+                if app.active_component().auto_refresh_interval().is_some() {
+                    app.dispatch(Action::Refresh);
+                }
+            }
+        }
+        if let Some(session) = app.take_cancel_request()
+            && let Err(error) = sessions.cancel(&session).await
+        {
+            app.agent_cancel_failed(error.user_message());
+        }
+        if let Some((session, text)) = app.take_follow_up()
+            && let Err(error) = sessions.send_follow_up(&session, text)
+        {
+            app.agent_follow_up_failed(error.user_message());
+        }
+        if let Some(session) = app.take_session_close() {
+            match sessions.close(&session).await {
+                Some(closed) => app.agent_session_closed(&closed),
+                None => app.agent_session_missing(&session),
+            }
+        }
+        if let Some((session, value)) = app.take_model_choice() {
+            if sessions.contains_assistant(&session) {
+                match sessions
+                    .apply_assistant_model(&session, value.as_deref())
+                    .await
+                {
+                    Ok(model) => {
+                        if let Err(error) = sessions.begin_assistant_prompt(&session) {
+                            sessions.close_assistant(&session).await;
+                            app.assistant_model_failed(error.user_message());
+                        } else {
+                            app.assistant_model_selected(&session, model);
+                        }
+                    }
+                    Err(error) => {
+                        sessions.close_assistant(&session).await;
+                        app.assistant_model_failed(error.user_message());
+                    }
+                }
+            } else {
+                match sessions.apply_model(&session, value.as_deref()).await {
+                    Ok(model) => {
+                        if let Err(error) = sessions.begin_prompt(&session) {
+                            sessions.close(&session).await;
+                            app.agent_model_failed(error.user_message());
+                        } else {
+                            app.agent_model_selected(&session, model);
+                        }
+                    }
+                    Err(error) => {
+                        sessions.close(&session).await;
+                        app.agent_model_failed(error.user_message());
+                    }
+                }
+            }
+        }
+        if let Some(request) = app.take_agent_request() {
+            start_agent_run(app, sessions, request).await;
+        }
+        if let Some((session, text)) = app.take_assistant_follow_up()
+            && let Err(error) = sessions.send_assistant_follow_up(&session, text)
+        {
+            app.assistant_follow_up_failed(error.user_message());
+        }
+        if let Some(session) = app.take_assistant_close() {
+            sessions.close_assistant(&session).await;
+            app.assistant_closed(&session);
+        }
+        if let Some(request) = app.take_assistant_request() {
+            start_form_assistant(app, sessions, request).await;
         }
     }
     Ok(())
 }
 
+/// Launches the form assistant. It has no worktree, no run row and no MCP
+/// server; a failure only closes the modal with an error toast.
+async fn start_form_assistant(
+    app: &mut App,
+    sessions: &mut AgentSessions,
+    request: AssistantRequest,
+) {
+    let Some(profile) = app.agent_profile(&request.agent).cloned() else {
+        app.assistant_start_failed(format!(
+            "agent profile '{}' is not configured",
+            request.agent
+        ));
+        return;
+    };
+    match sessions
+        .start_assistant(
+            &request.agent,
+            &profile,
+            &request.prepared.cwd,
+            request.prepared.prompt,
+        )
+        .await
+    {
+        Ok(started) => {
+            app.assistant_session_started(&started);
+            if let Some(picker) = started.model_picker {
+                app.request_assistant_model_choice(started.session, picker);
+            }
+        }
+        Err(error) => app.assistant_start_failed(error.user_message()),
+    }
+}
+
+/// Launches the validated run. A failure leaves the task untouched and becomes
+/// an error toast; the loop keeps running.
+async fn start_agent_run(app: &mut App, sessions: &mut AgentSessions, request: AgentRequest) {
+    let Some(profile) = app.agent_profile(&request.agent).cloned() else {
+        app.agent_start_failed(format!(
+            "agent profile '{}' is not configured",
+            request.agent
+        ));
+        return;
+    };
+    let repo = app.repo.clone();
+    match sessions
+        .start_task(&request.agent, &profile, &request.prepared, repo)
+        .await
+    {
+        Ok(started) => {
+            app.agent_session_started(started.session.clone(), started.model.clone());
+            app.push_success(format!(
+                "Agent works in branch {} at {}",
+                started.workspace.branch, started.workspace.path
+            ));
+            if let Some(picker) = started.model_picker {
+                app.request_model_choice(started.session, picker);
+            }
+            // Show the task's new in-progress state without waiting for the
+            // dashboard's periodic refresh.
+            app.dispatch(Action::Refresh);
+        }
+        Err(error) => app.agent_start_failed(error.user_message()),
+    }
+}
+
+/// What a handled input asks the loop to do next.
+enum Flow {
+    Continue,
+    Quit,
+}
+
+/// Routes one terminal event: global shortcuts first, then the active screen.
+fn handle_input(app: &mut App, event: Event) -> Flow {
+    // Resize, paste, focus and mouse events are redrawn but not routed.
+    let Event::Key(key) = event else {
+        return Flow::Continue;
+    };
+    if key.kind != KeyEventKind::Press {
+        return Flow::Continue;
+    }
+    if key.code == KeyCode::Char('c') && key.modifiers == KeyModifiers::CONTROL {
+        return Flow::Quit;
+    }
+    if app.handle_agent_key(key.code, key.modifiers)
+        || app.handle_assistant_key(key.code, key.modifiers)
+        || app.handle_update_key(key.code, key.modifiers)
+        || app.handle_help_key(key.code, key.modifiers)
+        || app.handle_toast_key(key.code)
+    {
+        return Flow::Continue;
+    }
+    let mut next = app.active_component().handle_event(&Event::Key(key));
+    while let Some(action) = next {
+        if matches!(action, Action::Quit) {
+            return Flow::Quit;
+        }
+        next = app.dispatch(action);
+    }
+    Flow::Continue
+}
+
 /// Shared drawing for the whole application frame: active screen, footer
 /// (with the update hint when available), update banner and error overlay.
-fn render_app_frame(app: &mut App, frame: &mut Frame) {
+fn render_app_frame(app: &mut App, frame: &mut Frame, ui: &UiContext) {
     let area = frame.area();
+    let status_height = if app.agent_status().is_some() {
+        agent::STATUS_HEIGHT
+    } else {
+        0
+    };
+    // The agent detail is a full screen: it takes the body and its own footer
+    // row, so no global shortcut footer is drawn below it.
+    let panel_open = app.is_agent_panel_open();
     let chunks = Layout::default()
         .direction(Direction::Vertical)
-        .constraints([
-            Constraint::Length(1),
-            Constraint::Min(0),
-            Constraint::Length(1),
-        ])
+        .constraints(if panel_open {
+            vec![
+                Constraint::Length(1),
+                Constraint::Min(0),
+                Constraint::Length(status_height),
+            ]
+        } else {
+            vec![
+                Constraint::Length(1),
+                Constraint::Min(0),
+                Constraint::Length(status_height),
+                Constraint::Length(1),
+            ]
+        })
         .split(area);
-    let (top, body, footer) = (chunks[0], chunks[1], chunks[2]);
+    let (top, body, status) = (chunks[0], chunks[1], chunks[2]);
     top_bar::render(
         frame,
         top,
         &app.breadcrumb(),
         app.current_version(),
         app.update_version(),
+        ui,
     );
-    let keys = app.active_component().keybindings();
-    app.active_component().render(frame, body);
-    let help_hint = !app.screen.accepts_text_input();
-    render_footer(frame, footer, keys, help_hint);
+    if panel_open {
+        if let Some(panel) = app.agent_panel_view() {
+            agent::render_panel(frame, body, &panel, ui);
+        }
+    } else {
+        let keys = app.active_component().keybindings();
+        app.active_component().render(frame, body, ui);
+        let help_hint = !app.screen.accepts_text_input();
+        render_footer(frame, chunks[3], keys, help_hint, ui);
+    }
+    if status_height > 0
+        && let Some(agent_status) = app.agent_status()
+    {
+        agent::render_status(frame, status, &agent_status, ui);
+    }
+    if let Some(text) = app.agent_confirmation() {
+        agent::render_confirmation(frame, area, text, ui);
+    }
+    if let Some((agents, selected)) = app.agent_picker() {
+        agent::render_picker(frame, area, agents, selected, ui);
+    }
+    if let Some(assistant) = app.assistant_view() {
+        crate::screens::components::assistant::render(frame, area, &assistant, ui);
+    }
+    if let Some(picker) = app.model_picker() {
+        agent::render_model_picker(
+            frame,
+            area,
+            &picker.agent,
+            picker.task_id,
+            &picker.choices,
+            picker.selected,
+            ui,
+        );
+    }
+    if let Some(dialog) = app.permission_dialog() {
+        agent::render_permission(frame, area, &dialog, ui);
+    }
     if let (true, Some(version)) = (app.is_update_banner_open(), app.update_version()) {
-        render_update_banner(frame, version, app.current_version(), area);
+        render_update_banner(frame, version, app.current_version(), area, ui);
     }
     if app.is_help_open() {
         let sections = app.active_component().help_sections();
-        help::render_overlay(frame, area, &sections);
+        help::render_overlay(frame, area, &sections, ui);
     }
     if let Some(toast) = app.toasts().current() {
         let queued = app.toasts().len();
         let age = app.toast_age().unwrap_or_default();
-        toast::render(frame, toast, queued, body, age);
+        toast::render(frame, toast, queued, body, age, ui);
     }
 }
 
-fn render_update_banner(frame: &mut Frame, version: &str, current_version: &str, area: Rect) {
+fn render_update_banner(
+    frame: &mut Frame,
+    version: &str,
+    current_version: &str,
+    area: Rect,
+    ui: &UiContext,
+) {
     let popup = centered_rect(64, 9, area);
-    let inner = render_popup_scaffold(frame, popup, "Update available");
+    let inner = render_popup_scaffold(frame, popup, "Update available", ui);
     let command = update_command(version);
     let text = format!(
         "New version: v{version} (current: v{current_version})\n\nUpdate with:\n{command}\n\nEsc: close"
@@ -264,31 +590,10 @@ fn render_update_banner(frame: &mut Frame, version: &str, current_version: &str,
     frame.render_widget(Paragraph::new(text).wrap(Wrap { trim: true }), inner);
 }
 
-trait EventSource {
-    fn next_event(&mut self, timeout: Duration) -> anyhow::Result<Option<Event>>;
-    /// Sets the terminal window title. Does nothing by default so that tests
-    /// never write escape codes to the real terminal.
-    fn set_title(&mut self, _title: &str) {}
-}
-
-struct CrosstermEvents;
-
-impl EventSource for CrosstermEvents {
-    fn next_event(&mut self, timeout: Duration) -> anyhow::Result<Option<Event>> {
-        if event::poll(timeout).context("poll events")? {
-            Ok(Some(event::read().context("read event")?))
-        } else {
-            Ok(None)
-        }
-    }
-
-    fn set_title(&mut self, title: &str) {
-        let _ = io::stdout().execute(SetTitle(title));
-    }
-}
-
 #[cfg(test)]
 mod tests {
+    use std::collections::BTreeMap;
+
     use crate::db::repository::RepositoryPolicy;
     use std::sync::Arc;
     use std::sync::atomic::{AtomicBool, Ordering};
@@ -298,8 +603,11 @@ mod tests {
     use ratatui::Terminal;
     use ratatui::backend::TestBackend;
 
-    use crate::db::repository::{ProjectRepository, TaskRepository};
+    use crate::acp::sim::{self, SimOptions};
+    use crate::config::AgentProfile;
+    use crate::db::repository::{NoteRepository, ProjectRepository, RunRepository, TaskRepository};
     use crate::db::stub::StubRepository;
+    use crate::domain::agent_run::AgentRunStatus;
     use crate::domain::task::{Priority, Status};
     use crate::screens::AUTO_REFRESH_INTERVAL;
     use crate::screens::{Action, Screen};
@@ -307,7 +615,29 @@ mod tests {
     use super::*;
 
     #[test]
-    fn restore_terminal_leaves_alternate_screen_and_shows_cursor() {
+    fn ui_context_reflects_the_resolved_appearance() {
+        use std::collections::BTreeMap;
+
+        use ratatui::style::Color;
+
+        let appearance = AppearanceConfig {
+            palette: Some("bright".to_string()),
+            colors_enabled: false,
+            tokens: BTreeMap::from([("accent".to_string(), "red".to_string())]),
+            ascii: true,
+            reduced_motion: true,
+        };
+
+        let ui = ui_context(&appearance);
+
+        assert!(!ui.theme().colors_enabled);
+        assert_eq!(ui.theme().accent, Color::Red);
+        assert_eq!(ui.glyphs(), Glyphs::ascii());
+        assert!(ui.motion().is_reduced());
+    }
+
+    #[tokio::test]
+    async fn restore_terminal_leaves_alternate_screen_and_shows_cursor() {
         let mut out = Vec::new();
         restore_terminal_on(&mut out);
         let text = String::from_utf8_lossy(&out);
@@ -340,10 +670,11 @@ mod tests {
         key_event(KeyCode::Char(c))
     }
 
-    /// Test event source that replays a scripted sequence of entries, where
-    /// `None` represents an event-loop timeout.
+    /// Test event source that replays a scripted sequence of [`TuiEvent`]s.
+    /// Running out of script means "the loop has nothing left to react to": it
+    /// stops, exactly like a real timeout followed by a stop request.
     struct VecEventSource {
-        events: Vec<Option<Event>>,
+        events: Vec<TuiEvent>,
         index: usize,
         stop: Option<Arc<AtomicBool>>,
     }
@@ -351,7 +682,7 @@ mod tests {
     impl VecEventSource {
         fn new(events: Vec<Event>) -> Self {
             Self {
-                events: events.into_iter().map(Some).collect(),
+                events: events.into_iter().map(TuiEvent::Input).collect(),
                 index: 0,
                 stop: None,
             }
@@ -359,15 +690,28 @@ mod tests {
 
         fn with_stop(events: Vec<Event>, stop: Arc<AtomicBool>) -> Self {
             Self {
-                events: events.into_iter().map(Some).collect(),
+                events: events.into_iter().map(TuiEvent::Input).collect(),
                 index: 0,
                 stop: Some(stop),
             }
         }
 
-        fn with_timeouts(events: Vec<Option<Event>>, stop: Arc<AtomicBool>) -> Self {
+        /// Replays events as they are, for the ones a terminal never produces.
+        fn with_events(events: Vec<TuiEvent>, stop: Arc<AtomicBool>) -> Self {
             Self {
                 events,
+                index: 0,
+                stop: Some(stop),
+            }
+        }
+
+        /// `None` entries become animation ticks.
+        fn with_timeouts(events: Vec<Option<Event>>, stop: Arc<AtomicBool>) -> Self {
+            Self {
+                events: events
+                    .into_iter()
+                    .map(|event| event.map_or(TuiEvent::Tick, TuiEvent::Input))
+                    .collect(),
                 index: 0,
                 stop: Some(stop),
             }
@@ -375,23 +719,28 @@ mod tests {
     }
 
     impl EventSource for VecEventSource {
-        fn next_event(&mut self, _timeout: Duration) -> anyhow::Result<Option<Event>> {
+        async fn next_event(&mut self) -> anyhow::Result<TuiEvent> {
             if self.index < self.events.len() {
                 let event = self.events[self.index].clone();
                 self.index += 1;
-                Ok(event)
-            } else {
-                if let Some(stop) = &self.stop {
-                    stop.store(true, Ordering::Relaxed);
-                }
-                Ok(None)
+                return Ok(event);
             }
+            if let Some(stop) = &self.stop {
+                stop.store(true, Ordering::Relaxed);
+            }
+            Ok(TuiEvent::Tick)
         }
+    }
+
+    /// A registry with no sessions, which is all these loop tests need.
+    fn test_sessions() -> AgentSessions {
+        let (sender, _receiver) = tokio::sync::mpsc::unbounded_channel();
+        AgentSessions::new(sender)
     }
 
     fn setup_app_with_project() -> (Arc<StubRepository>, App) {
         let repo = Arc::new(StubRepository::default());
-        let project = repo.create_project("Alpha", "First project").unwrap();
+        let project = repo.create_project("Alpha", "First project", None).unwrap();
         let project_id = project.id.unwrap();
         repo.create_task(
             project_id,
@@ -426,20 +775,28 @@ mod tests {
         (repo, app)
     }
 
-    fn run_with_events(app: &mut App, events: Vec<Event>) -> anyhow::Result<()> {
+    async fn run_with_events(app: &mut App, events: Vec<Event>) -> anyhow::Result<()> {
         let stop = Arc::new(AtomicBool::new(false));
         let mut events = VecEventSource::with_stop(events, stop.clone());
         let backend = TestBackend::new(60, 24);
         let mut terminal = Terminal::new(backend)?;
-        run_loop(app, &mut terminal, &mut events, &stop)
+        run_loop(
+            app,
+            &mut terminal,
+            &mut events,
+            &stop,
+            &UiContext::default(),
+            &mut test_sessions(),
+        )
+        .await
     }
 
-    #[test]
-    fn run_loop_breaks_on_quit_action() {
+    #[tokio::test]
+    async fn run_loop_breaks_on_quit_action() {
         let (_repo, mut app) = setup_app_with_project();
         let events = vec![char_event('q'), key_event(KeyCode::Enter)];
 
-        let result = run_with_events(&mut app, events);
+        let result = run_with_events(&mut app, events).await;
 
         assert!(result.is_ok());
         assert_eq!(app.screen, Screen::ProjectList);
@@ -452,6 +809,7 @@ mod tests {
             project_id: None,
             name: "   ".to_string(),
             description: String::new(),
+            working_dir: String::new(),
         });
 
         let text = render_app_to_string(&mut app);
@@ -470,34 +828,36 @@ mod tests {
         assert!(footer.contains("Quit"), "footer stays visible: {footer:?}");
     }
 
-    #[test]
-    fn question_mark_opens_help_and_swallows_keys_until_closed() {
+    #[tokio::test]
+    async fn question_mark_opens_help_and_swallows_keys_until_closed() {
         let (_repo, mut app) = setup_app_with_project();
         // `q` would quit, but while the overlay is open it must be swallowed.
         let events = vec![char_event('?'), char_event('q')];
 
-        run_with_events(&mut app, events).unwrap();
+        run_with_events(&mut app, events).await.unwrap();
 
         assert!(app.is_help_open());
         assert_eq!(app.screen, Screen::ProjectList);
     }
 
-    #[test]
-    fn esc_closes_help_without_reaching_the_screen() {
+    #[tokio::test]
+    async fn esc_closes_help_without_reaching_the_screen() {
         let (_repo, mut app) = setup_app_with_project();
         let events = vec![char_event('?'), key_event(KeyCode::Esc), char_event('q')];
 
-        let result = run_with_events(&mut app, events);
+        let result = run_with_events(&mut app, events).await;
 
         // The final `q` quits, proving the overlay closed on Esc.
         assert!(result.is_ok());
         assert!(!app.is_help_open());
     }
 
-    #[test]
-    fn help_overlay_lists_the_active_screen_sections() {
+    #[tokio::test]
+    async fn help_overlay_lists_the_active_screen_sections() {
         let (_repo, mut app) = setup_app_with_project();
-        run_with_events(&mut app, vec![char_event('?')]).unwrap();
+        run_with_events(&mut app, vec![char_event('?')])
+            .await
+            .unwrap();
 
         let text = render_app_to_string(&mut app);
 
@@ -515,25 +875,88 @@ mod tests {
         assert!(cancel.load(Ordering::Relaxed));
     }
 
-    #[test]
-    fn event_loop_navigates_entry_to_dashboard_on_enter() {
+    #[tokio::test]
+    async fn event_loop_navigates_entry_to_dashboard_on_enter() {
         let (_repo, mut app) = setup_app_with_project();
         assert_eq!(app.screen, Screen::ProjectList);
 
-        run_with_events(&mut app, vec![key_event(KeyCode::Enter)]).unwrap();
+        run_with_events(&mut app, vec![key_event(KeyCode::Enter)])
+            .await
+            .unwrap();
 
         assert!(matches!(app.screen, Screen::ProjectDashboard { .. }));
     }
 
-    #[test]
-    fn event_loop_ctrl_c_exits() {
+    #[tokio::test]
+    async fn event_loop_ctrl_c_exits() {
         let (_repo, mut app) = setup_app_with_project();
-        let result = run_with_events(&mut app, vec![ctrl_c_event()]);
+        let result = run_with_events(&mut app, vec![ctrl_c_event()]).await;
         assert!(result.is_ok());
     }
 
-    #[test]
-    fn dashboard_auto_refreshes_after_timeouts() {
+    #[tokio::test]
+    async fn the_loop_applies_the_version_the_background_check_found() {
+        let (_repo, mut app) = setup_app_with_project();
+        assert!(!app.has_update());
+        let stop = Arc::new(AtomicBool::new(false));
+        let mut source =
+            VecEventSource::with_events(vec![TuiEvent::Update("0.9.0".to_string())], stop.clone());
+        let mut terminal = Terminal::new(TestBackend::new(60, 24)).unwrap();
+
+        run_loop(
+            &mut app,
+            &mut terminal,
+            &mut source,
+            &stop,
+            &UiContext::default(),
+            &mut test_sessions(),
+        )
+        .await
+        .unwrap();
+
+        assert_eq!(app.update_version(), Some("0.9.0"));
+    }
+
+    #[tokio::test]
+    async fn the_loop_records_the_progress_of_an_agent_session() {
+        let (_repo, mut app) = setup_app_with_project();
+        let session = crate::acp::SessionId::new("sess-1");
+        let stop = Arc::new(AtomicBool::new(false));
+        let mut source = VecEventSource::with_events(
+            vec![TuiEvent::Agent(Box::new(events::AgentEvent {
+                session: session.clone(),
+                agent: "claude".to_string(),
+                event: crate::acp::AcpEvent::Update(crate::acp::SessionUpdateNotification {
+                    session_id: session.clone(),
+                    update: crate::acp::SessionUpdate::AgentMessageChunk {
+                        content: crate::acp::ContentBlock::text("almost there"),
+                        message_id: None,
+                    },
+                }),
+            }))],
+            stop.clone(),
+        );
+        let mut terminal = Terminal::new(TestBackend::new(60, 24)).unwrap();
+
+        run_loop(
+            &mut app,
+            &mut terminal,
+            &mut source,
+            &stop,
+            &UiContext::default(),
+            &mut test_sessions(),
+        )
+        .await
+        .unwrap();
+
+        let activity = app.agent_activity().get(&session).expect("the session");
+        assert_eq!(activity.agent, "claude");
+        assert_eq!(activity.updates, 1);
+        assert_eq!(activity.last_text.as_deref(), Some("almost there"));
+    }
+
+    #[tokio::test]
+    async fn dashboard_auto_refreshes_after_timeouts() {
         let (repo, mut app) = setup_app_with_project();
         app.dispatch(Action::Navigate(Screen::VersionDashboard {
             project_id: 1,
@@ -559,7 +982,16 @@ mod tests {
         let backend = TestBackend::new(60, 24);
         let mut terminal = Terminal::new(backend).unwrap();
 
-        run_loop(&mut app, &mut terminal, &mut source, &stop).unwrap();
+        run_loop(
+            &mut app,
+            &mut terminal,
+            &mut source,
+            &stop,
+            &UiContext::default(),
+            &mut test_sessions(),
+        )
+        .await
+        .unwrap();
 
         let text = render_app_to_string(&mut app);
         assert!(
@@ -568,8 +1000,74 @@ mod tests {
         );
     }
 
-    #[test]
-    fn dashboard_auto_refresh_pauses_while_task_list_dialog_is_open() {
+    #[tokio::test]
+    async fn agent_activity_refreshes_the_dashboard_from_the_shared_store() {
+        let (repo, mut app, _workspace, task_id) = agent_app();
+        app.dispatch(Action::ImplementTask { task_id });
+        let _request = app.take_agent_request().expect("the run is queued");
+        let session = crate::acp::SessionId::new("sess-refresh");
+        app.agent_session_started(session.clone(), None);
+        // The run opened the panel; close it so `q` reaches the screen and the
+        // scripted channel can stop the loop.
+        assert!(app.handle_agent_key(KeyCode::Esc, KeyModifiers::NONE));
+
+        // Another process (the injected MCP server) writes through SQLite.
+        repo.create_task(
+            1,
+            repo.default_version_id(1).unwrap(),
+            "MCP live task",
+            "",
+            Status::Todo,
+            Priority::Low,
+        )
+        .unwrap();
+
+        let (sender, receiver) = tokio::sync::mpsc::unbounded_channel();
+        let stop = Arc::new(AtomicBool::new(false));
+        let mut source = ChannelSource {
+            receiver,
+            sender: sender.clone(),
+            stop: stop.clone(),
+            cancel_on_first_update: false,
+        };
+        tokio::spawn(async move {
+            tokio::time::sleep(Duration::from_millis(600)).await;
+            let _ = sender.send(TuiEvent::Agent(Box::new(events::AgentEvent {
+                session,
+                agent: "sim".to_string(),
+                event: crate::acp::AcpEvent::Update(crate::acp::SessionUpdateNotification {
+                    session_id: crate::acp::SessionId::new("sess-refresh"),
+                    update: crate::acp::SessionUpdate::AgentMessageChunk {
+                        content: crate::acp::ContentBlock::text("MCP wrote a note"),
+                        message_id: None,
+                    },
+                }),
+            })));
+            let _ = sender.send(TuiEvent::Input(char_event('q')));
+        });
+
+        let backend = TestBackend::new(100, 30);
+        let mut terminal = Terminal::new(backend).unwrap();
+        run_loop(
+            &mut app,
+            &mut terminal,
+            &mut source,
+            &stop,
+            &UiContext::default(),
+            &mut test_sessions(),
+        )
+        .await
+        .unwrap();
+
+        let text = render_app_to_string_at_size(&mut app, 100, 30);
+        assert!(
+            text.contains("MCP live task"),
+            "an agent write through MCP is visible without waiting for the auto-refresh: {text}"
+        );
+    }
+
+    #[tokio::test]
+    async fn dashboard_auto_refresh_pauses_while_task_list_dialog_is_open() {
         let (repo, mut app) = setup_app_with_project();
         app.dispatch(Action::Navigate(Screen::VersionDashboard {
             project_id: 1,
@@ -596,7 +1094,16 @@ mod tests {
         let mut source = VecEventSource::with_timeouts(open_filter_events, stop.clone());
         let backend = TestBackend::new(60, 24);
         let mut terminal = Terminal::new(backend).unwrap();
-        run_loop(&mut app, &mut terminal, &mut source, &stop).unwrap();
+        run_loop(
+            &mut app,
+            &mut terminal,
+            &mut source,
+            &stop,
+            &UiContext::default(),
+            &mut test_sessions(),
+        )
+        .await
+        .unwrap();
 
         let text = render_app_to_string(&mut app);
         assert!(text.contains("Filter"));
@@ -614,13 +1121,22 @@ mod tests {
         let mut source = VecEventSource::with_timeouts(close_filter_events, stop.clone());
         let backend = TestBackend::new(60, 24);
         let mut terminal = Terminal::new(backend).unwrap();
-        run_loop(&mut app, &mut terminal, &mut source, &stop).unwrap();
+        run_loop(
+            &mut app,
+            &mut terminal,
+            &mut source,
+            &stop,
+            &UiContext::default(),
+            &mut test_sessions(),
+        )
+        .await
+        .unwrap();
 
         assert!(render_app_to_string(&mut app).contains("Dialog task"));
     }
 
-    #[test]
-    fn project_list_auto_refreshes_progress_after_timeouts() {
+    #[tokio::test]
+    async fn project_list_auto_refreshes_progress_after_timeouts() {
         let (repo, mut app) = setup_app_with_project();
         assert_eq!(app.screen, Screen::ProjectList);
 
@@ -643,7 +1159,16 @@ mod tests {
         let backend = TestBackend::new(60, 24);
         let mut terminal = Terminal::new(backend).unwrap();
 
-        run_loop(&mut app, &mut terminal, &mut source, &stop).unwrap();
+        run_loop(
+            &mut app,
+            &mut terminal,
+            &mut source,
+            &stop,
+            &UiContext::default(),
+            &mut test_sessions(),
+        )
+        .await
+        .unwrap();
 
         let text = render_app_to_string(&mut app);
         assert!(
@@ -660,12 +1185,12 @@ mod tests {
     }
 
     impl EventSource for TitleRecorder {
-        fn next_event(&mut self, _timeout: Duration) -> anyhow::Result<Option<Event>> {
+        async fn next_event(&mut self) -> anyhow::Result<TuiEvent> {
             if self.remaining == 0 {
                 self.stop.store(true, Ordering::Relaxed);
             }
             self.remaining = self.remaining.saturating_sub(1);
-            Ok(None)
+            Ok(TuiEvent::Tick)
         }
 
         fn set_title(&mut self, title: &str) {
@@ -673,8 +1198,8 @@ mod tests {
         }
     }
 
-    #[test]
-    fn window_title_is_set_for_the_current_context_only_when_it_changes() {
+    #[tokio::test]
+    async fn window_title_is_set_for_the_current_context_only_when_it_changes() {
         let (_repo, mut app) = setup_app_with_project();
         let stop = Arc::new(AtomicBool::new(false));
         let mut source = TitleRecorder {
@@ -684,7 +1209,16 @@ mod tests {
         };
         let mut terminal = Terminal::new(TestBackend::new(80, 24)).unwrap();
 
-        run_loop(&mut app, &mut terminal, &mut source, &stop).unwrap();
+        run_loop(
+            &mut app,
+            &mut terminal,
+            &mut source,
+            &stop,
+            &UiContext::default(),
+            &mut test_sessions(),
+        )
+        .await
+        .unwrap();
         assert_eq!(source.titles, vec!["pmp — Projects".to_string()]);
 
         app.dispatch(Action::Navigate(Screen::ProjectDashboard { project_id: 1 }));
@@ -694,7 +1228,16 @@ mod tests {
             remaining: 2,
             stop: stop.clone(),
         };
-        run_loop(&mut app, &mut terminal, &mut source, &stop).unwrap();
+        run_loop(
+            &mut app,
+            &mut terminal,
+            &mut source,
+            &stop,
+            &UiContext::default(),
+            &mut test_sessions(),
+        )
+        .await
+        .unwrap();
         assert_eq!(source.titles, vec!["pmp — Alpha".to_string()]);
     }
 
@@ -708,20 +1251,29 @@ mod tests {
         assert!(first.contains("Alpha"), "{first:?}");
     }
 
-    #[test]
-    fn sigterm_flag_breaks_loop() {
+    #[tokio::test]
+    async fn sigterm_flag_breaks_loop() {
         let (_repo, mut app) = setup_app_with_project();
         let stop = Arc::new(AtomicBool::new(true));
         let mut events = VecEventSource::new(vec![]);
         let backend = TestBackend::new(60, 24);
         let mut terminal = Terminal::new(backend).unwrap();
 
-        let result = run_loop(&mut app, &mut terminal, &mut events, &stop);
+        let result = run_loop(
+            &mut app,
+            &mut terminal,
+            &mut events,
+            &stop,
+            &UiContext::default(),
+            &mut test_sessions(),
+        )
+        .await;
 
         assert!(result.is_ok());
         assert_eq!(app.screen, Screen::ProjectList);
     }
 
+    #[cfg(unix)]
     #[test]
     fn sigterm_signal_sets_stop_flag() {
         let stop = setup_signal_flag().unwrap();
@@ -739,8 +1291,8 @@ mod tests {
         assert!(stop.load(Ordering::Relaxed));
     }
 
-    #[test]
-    fn full_navigation_entry_to_dashboard_to_form_and_back() {
+    #[tokio::test]
+    async fn full_navigation_entry_to_dashboard_to_form_and_back() {
         let (_repo, mut app) = setup_app_with_project();
         let events = vec![
             key_event(KeyCode::Enter),
@@ -749,7 +1301,7 @@ mod tests {
             key_event(KeyCode::Esc),
         ];
 
-        run_with_events(&mut app, events).unwrap();
+        run_with_events(&mut app, events).await.unwrap();
 
         assert_eq!(app.screen, Screen::ProjectList);
     }
@@ -835,7 +1387,9 @@ mod tests {
     fn render_app_to_string_at_size(app: &mut App, width: u16, height: u16) -> String {
         let backend = TestBackend::new(width, height);
         let mut terminal = Terminal::new(backend).unwrap();
-        terminal.draw(|frame| render_app_frame(app, frame)).unwrap();
+        terminal
+            .draw(|frame| render_app_frame(app, frame, &UiContext::default()))
+            .unwrap();
         buffer_to_string(terminal.backend().buffer())
     }
 
@@ -858,30 +1412,36 @@ mod tests {
         (repo, app)
     }
 
-    #[test]
-    fn u_opens_update_banner_and_esc_closes_it() {
+    #[tokio::test]
+    async fn u_opens_update_banner_and_esc_closes_it() {
         let (_repo, mut app) = app_with_update("0.4.0");
 
-        run_with_events(&mut app, vec![char_event('u')]).unwrap();
+        run_with_events(&mut app, vec![char_event('u')])
+            .await
+            .unwrap();
         assert!(app.is_update_banner_open());
         assert!(render_app_to_string(&mut app).contains("Update available"));
 
-        run_with_events(&mut app, vec![key_event(KeyCode::Esc)]).unwrap();
+        run_with_events(&mut app, vec![key_event(KeyCode::Esc)])
+            .await
+            .unwrap();
         assert!(!app.is_update_banner_open());
         assert!(!render_app_to_string(&mut app).contains("Update available"));
     }
 
-    #[test]
-    fn u_does_nothing_without_update() {
+    #[tokio::test]
+    async fn u_does_nothing_without_update() {
         let (_repo, mut app) = setup_app_with_project();
 
-        run_with_events(&mut app, vec![char_event('u')]).unwrap();
+        run_with_events(&mut app, vec![char_event('u')])
+            .await
+            .unwrap();
 
         assert!(!app.is_update_banner_open());
     }
 
-    #[test]
-    fn u_is_text_input_inside_forms() {
+    #[tokio::test]
+    async fn u_is_text_input_inside_forms() {
         let (_repo, mut app) = app_with_update("0.4.0");
         app.dispatch(Action::Navigate(Screen::ProjectDashboard { project_id: 1 }));
         app.dispatch(Action::Navigate(Screen::TaskForm {
@@ -889,17 +1449,21 @@ mod tests {
             task_id: None,
         }));
 
-        run_with_events(&mut app, vec![char_event('u')]).unwrap();
+        run_with_events(&mut app, vec![char_event('u')])
+            .await
+            .unwrap();
 
         assert!(!app.is_update_banner_open());
     }
 
-    #[test]
-    fn open_update_banner_swallows_keys_except_esc() {
+    #[tokio::test]
+    async fn open_update_banner_swallows_keys_except_esc() {
         let (_repo, mut app) = app_with_update("0.4.0");
 
         // Enter would open the dashboard if it reached the project list.
-        run_with_events(&mut app, vec![char_event('u'), key_event(KeyCode::Enter)]).unwrap();
+        run_with_events(&mut app, vec![char_event('u'), key_event(KeyCode::Enter)])
+            .await
+            .unwrap();
 
         assert!(app.is_update_banner_open());
         assert_eq!(app.screen, Screen::ProjectList);
@@ -932,12 +1496,410 @@ mod tests {
     }
 
     #[test]
-    fn frame_clock_withdraws_frame_time_when_the_loop_ends() {
+    fn frame_clock_animates_frames_and_leaves_the_base_context_still() {
+        let base = UiContext::default();
         {
             let clock = FrameClock::start();
-            clock.publish();
-            assert!(motion::frame_time().is_some());
+            let frame = clock.frame(&base);
+            assert!(frame.frame_time().is_some());
+            assert!(frame.animating());
         }
-        assert_eq!(motion::frame_time(), None);
+        // No global clock survives the loop: the base context stays static.
+        assert_eq!(base.frame_time(), None);
+        assert!(!base.animating());
+    }
+
+    /// Event source fed by a real channel, so the agent bridge and the loop run
+    /// exactly as in production. It stops the loop after the turn ends and can
+    /// inject `Ctrl+x` once the first streamed update proves the prompt is in
+    /// flight.
+    struct ChannelSource {
+        receiver: tokio::sync::mpsc::UnboundedReceiver<TuiEvent>,
+        sender: tokio::sync::mpsc::UnboundedSender<TuiEvent>,
+        stop: Arc<AtomicBool>,
+        cancel_on_first_update: bool,
+    }
+
+    impl EventSource for ChannelSource {
+        async fn next_event(&mut self) -> anyhow::Result<TuiEvent> {
+            let event = match self.receiver.recv().await {
+                Some(event) => event,
+                None => {
+                    self.stop.store(true, Ordering::Relaxed);
+                    return Ok(TuiEvent::Tick);
+                }
+            };
+            if self.cancel_on_first_update && matches!(event, TuiEvent::Agent(_)) {
+                self.cancel_on_first_update = false;
+                let _ = self.sender.send(TuiEvent::Input(ctrl_x_event()));
+            }
+            if matches!(event, TuiEvent::AgentFinished(_)) {
+                self.stop.store(true, Ordering::Relaxed);
+            }
+            Ok(event)
+        }
+    }
+
+    fn ctrl_x_event() -> Event {
+        Event::Key(KeyEvent {
+            code: KeyCode::Char('x'),
+            modifiers: KeyModifiers::CONTROL,
+            kind: KeyEventKind::Press,
+            state: KeyEventState::empty(),
+        })
+    }
+
+    fn agent_app() -> (Arc<StubRepository>, App, tempfile::TempDir, i64) {
+        let repo = Arc::new(StubRepository::default());
+        let workspace = tempfile::tempdir().unwrap();
+        crate::workspace::test_support::repo_with_commit(workspace.path());
+        let project = repo
+            .create_project("Alpha", "", Some(workspace.path().to_str().unwrap()))
+            .unwrap();
+        let project_id = project.id.unwrap();
+        let version_id = repo.default_version_id(project_id).unwrap();
+        let task_id = repo
+            .create_task(
+                project_id,
+                version_id,
+                "Implement C3",
+                "## Context\n\nctx\n\n## Requirements\n\nreq\n\n## Benefits\n\nben",
+                Status::Todo,
+                Priority::High,
+            )
+            .unwrap()
+            .id
+            .unwrap();
+        let mut app = App::new(repo.clone());
+        app.set_agent_profiles(BTreeMap::from([(
+            "sim".to_string(),
+            AgentProfile {
+                command: "unused".to_string(),
+                args: Vec::new(),
+                env: BTreeMap::new(),
+                model: None,
+            },
+        )]));
+        app.dispatch(Action::Navigate(Screen::VersionDashboard {
+            project_id,
+            version_id,
+        }));
+        (repo, app, workspace, task_id)
+    }
+
+    /// Starts a simulated turn the same way the loop does once a profile has
+    /// been launched: register the session and send the prepared prompt.
+    async fn start_simulated_turn(
+        app: &mut App,
+        sessions: &mut AgentSessions,
+        repo: Arc<StubRepository>,
+        workspace: &std::path::Path,
+        task_id: i64,
+        options: SimOptions,
+    ) -> (crate::acp::SessionId, sim::SimAgent, String) {
+        app.dispatch(Action::ImplementTask { task_id });
+        let request = app.take_agent_request().expect("the run is queued");
+        let expected_prompt = request.prepared.prompt.clone();
+        let (client, agent) = sim::spawn(options).await;
+        client.initialize().await.unwrap();
+        let session = client.new_session(workspace).await.unwrap();
+        sessions
+            .start_prompt(
+                client,
+                session.clone(),
+                &request.agent,
+                request.prepared.task_id,
+                request.prepared.prompt,
+                repo,
+            )
+            .unwrap();
+        app.agent_session_started(session.clone(), None);
+        (session, agent, expected_prompt)
+    }
+
+    fn channel_sessions() -> (
+        tokio::sync::mpsc::UnboundedSender<TuiEvent>,
+        tokio::sync::mpsc::UnboundedReceiver<TuiEvent>,
+        AgentSessions,
+    ) {
+        let (sender, receiver) = tokio::sync::mpsc::unbounded_channel();
+        let sessions = AgentSessions::new(sender.clone());
+        (sender, receiver, sessions)
+    }
+
+    #[tokio::test]
+    async fn c3_sends_a_task_to_a_simulated_agent_and_records_the_result() {
+        let (repo, mut app, workspace, task_id) = agent_app();
+        let (sender, receiver, mut sessions) = channel_sessions();
+        let (session, mut agent, expected_prompt) = start_simulated_turn(
+            &mut app,
+            &mut sessions,
+            repo.clone(),
+            workspace.path(),
+            task_id,
+            SimOptions {
+                updates: vec![
+                    serde_json::json!({
+                        "sessionUpdate": "agent_message_chunk",
+                        "content": { "type": "text", "text": "Implemented C3" },
+                    }),
+                    serde_json::json!({
+                        "sessionUpdate": "agent_message_chunk",
+                        "content": { "type": "text", "text": " and verified it." },
+                    }),
+                ],
+                ..SimOptions::default()
+            },
+        )
+        .await;
+        let stop = Arc::new(AtomicBool::new(false));
+        let mut source = ChannelSource {
+            receiver,
+            sender,
+            stop: stop.clone(),
+            cancel_on_first_update: false,
+        };
+        let mut terminal = Terminal::new(TestBackend::new(80, 24)).unwrap();
+
+        drive(
+            &mut app,
+            &mut terminal,
+            &mut source,
+            &stop,
+            &UiContext::default(),
+            &mut sessions,
+        )
+        .await
+        .unwrap();
+
+        // The turn ended and the session stayed open; closing it finishes the
+        // single run row and writes the closing note.
+        let closed = sessions.close(&session).await.expect("the session closes");
+        app.agent_session_closed(&closed);
+        assert_eq!(closed.status, AgentRunStatus::Finished);
+        assert_eq!(
+            repo.get_task(task_id).unwrap().status,
+            Status::InProgress,
+            "the user keeps the final verification"
+        );
+        let notes = repo.list_task_notes(task_id).unwrap();
+        assert_eq!(notes.len(), 1);
+        assert!(notes[0].content.contains("end_turn"), "{notes:?}");
+        assert!(
+            notes[0].content.contains("Implemented C3 and verified it."),
+            "{notes:?}"
+        );
+        assert!(app.agent_run().is_none(), "the run is closed");
+        assert!(sessions.is_empty(), "the agent was shut down");
+        let prompt = agent.prompt_params().expect("session/prompt was sent");
+        assert_eq!(
+            prompt["prompt"][0]["text"].as_str(),
+            Some(expected_prompt.as_str())
+        );
+        assert!(agent.finished().await);
+    }
+
+    #[tokio::test]
+    async fn c3_ctrl_x_cancels_the_running_turn_and_notes_the_partial_output() {
+        let (repo, mut app, workspace, task_id) = agent_app();
+        let (sender, receiver, mut sessions) = channel_sessions();
+        let (session, mut agent, _prompt) = start_simulated_turn(
+            &mut app,
+            &mut sessions,
+            repo.clone(),
+            workspace.path(),
+            task_id,
+            SimOptions {
+                updates: vec![serde_json::json!({
+                    "sessionUpdate": "agent_message_chunk",
+                    "content": { "type": "text", "text": "working" },
+                })],
+                wait_for_cancel: true,
+                ..SimOptions::default()
+            },
+        )
+        .await;
+        let stop = Arc::new(AtomicBool::new(false));
+        let mut source = ChannelSource {
+            receiver,
+            sender,
+            stop: stop.clone(),
+            cancel_on_first_update: true,
+        };
+        let mut terminal = Terminal::new(TestBackend::new(80, 24)).unwrap();
+
+        drive(
+            &mut app,
+            &mut terminal,
+            &mut source,
+            &stop,
+            &UiContext::default(),
+            &mut sessions,
+        )
+        .await
+        .unwrap();
+
+        // Ctrl+x cancelled the turn but kept the session; closing it finishes
+        // the run as cancelled and keeps the partial output in the note.
+        let closed = sessions.close(&session).await.expect("the session closes");
+        assert_eq!(closed.status, AgentRunStatus::Cancelled);
+        let notes = repo.list_task_notes(task_id).unwrap();
+        assert_eq!(notes.len(), 1);
+        assert!(notes[0].content.contains("cancelled"), "{notes:?}");
+        assert!(notes[0].content.contains("working"), "{notes:?}");
+        assert_eq!(repo.get_task(task_id).unwrap().status, Status::InProgress);
+        assert!(agent.was_cancelled());
+        assert!(agent.finished().await);
+        let runs = repo.list_agent_runs(task_id).unwrap();
+        assert_eq!(runs.len(), 1);
+        assert_eq!(runs[0].status, AgentRunStatus::Cancelled);
+        assert!(runs[0].summary.as_deref().unwrap().contains("cancelled"));
+    }
+
+    #[tokio::test]
+    async fn a_missing_binary_records_a_failed_attempt_and_keeps_the_tui_usable() {
+        let (repo, mut app, _workspace, task_id) = agent_app();
+        app.set_agent_profiles(BTreeMap::from([(
+            "missing".to_string(),
+            AgentProfile {
+                command: "pmp-agent-that-does-not-exist".to_string(),
+                args: Vec::new(),
+                env: BTreeMap::new(),
+                model: None,
+            },
+        )]));
+        app.dispatch(Action::ImplementTask { task_id });
+        let request = app.take_agent_request().expect("the run is queued");
+        let (sender, _receiver) = tokio::sync::mpsc::unbounded_channel();
+        let worktrees = tempfile::tempdir().unwrap();
+        let mut sessions = AgentSessions::new(sender).with_worktrees_dir(worktrees.path());
+        start_agent_run(&mut app, &mut sessions, request).await;
+
+        assert!(app.agent_run().is_none(), "the failed start is cleared");
+        assert!(
+            app.error().unwrap_or_default().contains("not found"),
+            "{:?}",
+            app.error()
+        );
+        assert_eq!(repo.get_task(task_id).unwrap().status, Status::Todo);
+        let runs = repo.list_agent_runs(task_id).unwrap();
+        assert_eq!(runs.len(), 1);
+        assert_eq!(runs[0].status, AgentRunStatus::Failed);
+        assert!(runs[0].summary.as_deref().unwrap().contains("not found"));
+        assert_eq!(repo.list_task_notes(task_id).unwrap().len(), 1);
+        // Nothing was done in the worktree, so it is released again.
+        assert!(
+            !worktrees
+                .path()
+                .join(format!("run-{}", runs[0].id.unwrap()))
+                .exists()
+        );
+    }
+
+    #[tokio::test]
+    async fn a_malformed_prompt_answer_closes_the_run_as_failed() {
+        let (repo, mut app, workspace, task_id) = agent_app();
+        let (sender, receiver, mut sessions) = channel_sessions();
+        let (_session, mut agent, _prompt) = start_simulated_turn(
+            &mut app,
+            &mut sessions,
+            repo.clone(),
+            workspace.path(),
+            task_id,
+            SimOptions {
+                garbage_on_prompt: Some("{\"jsonrpc\":".to_string()),
+                ..SimOptions::default()
+            },
+        )
+        .await;
+        let stop = Arc::new(AtomicBool::new(false));
+        let mut source = ChannelSource {
+            receiver,
+            sender,
+            stop: stop.clone(),
+            cancel_on_first_update: false,
+        };
+        let mut terminal = Terminal::new(TestBackend::new(80, 24)).unwrap();
+
+        drive(
+            &mut app,
+            &mut terminal,
+            &mut source,
+            &stop,
+            &UiContext::default(),
+            &mut sessions,
+        )
+        .await
+        .unwrap();
+
+        let runs = repo.list_agent_runs(task_id).unwrap();
+        assert_eq!(runs.len(), 1);
+        assert_eq!(runs[0].status, AgentRunStatus::Failed);
+        assert!(
+            runs[0].summary.as_deref().unwrap().contains("invalid JSON"),
+            "{runs:?}"
+        );
+        assert_eq!(repo.get_task(task_id).unwrap().status, Status::InProgress);
+        assert!(app.agent_run().is_none(), "the loop recovers");
+        assert!(sessions.is_empty(), "the failed child is gone");
+        assert!(agent.finished().await);
+    }
+
+    #[tokio::test]
+    async fn a_prompt_timeout_closes_the_run_as_failed() {
+        let (repo, mut app, workspace, task_id) = agent_app();
+        let (sender, receiver, mut sessions) = channel_sessions();
+        app.dispatch(Action::ImplementTask { task_id });
+        let request = app.take_agent_request().expect("the run is queued");
+        let (client, mut agent) = sim::spawn(SimOptions {
+            wait_for_cancel: true,
+            ..SimOptions::default()
+        })
+        .await;
+        client.initialize().await.unwrap();
+        let session = client.new_session(workspace.path()).await.unwrap();
+        let client = client.with_prompt_timeout(Duration::from_millis(100));
+        sessions
+            .start_prompt(
+                client,
+                session.clone(),
+                &request.agent,
+                task_id,
+                request.prepared.prompt,
+                repo.clone(),
+            )
+            .unwrap();
+        app.agent_session_started(session, None);
+        let stop = Arc::new(AtomicBool::new(false));
+        let mut source = ChannelSource {
+            receiver,
+            sender,
+            stop: stop.clone(),
+            cancel_on_first_update: false,
+        };
+        let mut terminal = Terminal::new(TestBackend::new(80, 24)).unwrap();
+
+        drive(
+            &mut app,
+            &mut terminal,
+            &mut source,
+            &stop,
+            &UiContext::default(),
+            &mut sessions,
+        )
+        .await
+        .unwrap();
+
+        let runs = repo.list_agent_runs(task_id).unwrap();
+        assert_eq!(runs.len(), 1);
+        assert_eq!(runs[0].status, AgentRunStatus::Failed);
+        assert!(
+            runs[0].summary.as_deref().unwrap().contains("timed out"),
+            "{runs:?}"
+        );
+        assert_eq!(repo.get_task(task_id).unwrap().status, Status::InProgress);
+        assert!(app.agent_run().is_none(), "the loop recovers");
+        assert!(sessions.is_empty(), "the hung child is shut down");
+        assert!(agent.finished().await);
     }
 }

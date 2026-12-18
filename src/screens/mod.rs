@@ -7,6 +7,17 @@ use ratatui::{Frame, layout::Rect};
 
 use crate::screens::components::help::{self, HelpSection};
 
+// Error-propagation policy for screens:
+//
+// - A query whose result is shown as real data (counts, dependency markers) or
+//   that gates a destructive action fails the flow: `init`/`refresh` return the
+//   error, and key handling returns [`Action::ReportError`]. The app turns it
+//   into an error toast.
+// - A failed query is never rendered as legitimate empty data ("only one
+//   version", zero dependencies, zero tasks).
+// - Fallbacks are only used for optional presentation (for example a missing
+//   chart) and are commented where they happen.
+
 pub const AUTO_REFRESH_INTERVAL: Duration = Duration::from_secs(5);
 
 pub mod components;
@@ -18,6 +29,7 @@ pub mod task_form;
 pub mod task_list_view;
 #[cfg(test)]
 pub mod test_utils;
+pub mod ui;
 pub mod version_dashboard;
 pub mod version_form;
 pub mod version_summary;
@@ -26,6 +38,7 @@ pub use dashboard::ProjectDashboard;
 pub use project_form::ProjectForm;
 pub use project_list::ProjectListScreen;
 pub use task_form::TaskForm;
+pub use ui::UiContext;
 pub use version_dashboard::VersionDashboard;
 pub use version_form::VersionForm;
 pub use version_summary::VersionSummaryScreen;
@@ -40,13 +53,14 @@ pub trait Component {
         self.init()
     }
     /// Advances time-driven state (eased values, pending celebrations). Called
-    /// by the event loop about every 100 ms for the active component. Reads the
-    /// frame time published through `components::motion`; does nothing by default.
-    fn tick(&mut self) {}
+    /// by the event loop about every 100 ms for the active component, with the
+    /// frame context so the movement reads an explicit clock. Does nothing by
+    /// default.
+    fn tick(&mut self, _ui: &UiContext) {}
     fn handle_event(&mut self, _event: &Event) -> Option<Action> {
         None
     }
-    fn render(&self, frame: &mut Frame, area: Rect);
+    fn render(&self, frame: &mut Frame, area: Rect, ui: &UiContext);
     fn keybindings(&self) -> &'static [(KeyEvent, &'static str)] {
         &[]
     }
@@ -112,6 +126,8 @@ pub enum Action {
         project_id: Option<i64>,
         name: String,
         description: String,
+        /// Raw text of the working directory field; empty clears it.
+        working_dir: String,
     },
     SaveTask {
         task_id: Option<i64>,
@@ -150,10 +166,29 @@ pub enum Action {
         task_id: i64,
         content: String,
     },
+    /// Send the task to a configured ACP agent for implementation. The app
+    /// validates dependencies and the project workspace before launching it.
+    ImplementTask {
+        task_id: i64,
+    },
+    /// Open the conversational assistant over the active creation form. The
+    /// draft travels with the action so the form is never rebuilt or lost.
+    AssistForm(crate::application::assistant::FormDraft),
+    /// Open the session panel of the selected task: live plan, tool calls,
+    /// streamed output and persisted history.
+    OpenAgentPanel {
+        task_id: i64,
+    },
     ExportVersionSummary {
         summary_id: i64,
     },
     Refresh,
+    /// Surfaces a failure that happened while handling a key (for example a
+    /// repository query needed to build a dialog) as an error toast. Screens
+    /// emit it instead of silently degrading to empty data.
+    ReportError {
+        message: String,
+    },
 }
 
 #[cfg(test)]
@@ -214,7 +249,7 @@ pub mod tests {
     #[test]
     fn stub_repository_implements_repository() {
         let repo = StubRepository::default();
-        let project = repo.create_project("Test", "Desc").unwrap();
+        let project = repo.create_project("Test", "Desc", None).unwrap();
         assert_eq!(project.name, "Test");
         assert!(project.id.is_some());
     }
@@ -222,7 +257,7 @@ pub mod tests {
     #[test]
     fn stub_delete_task_removes_task_and_dependency_rows() {
         let repo = StubRepository::default();
-        let project = repo.create_project("P", "").unwrap();
+        let project = repo.create_project("P", "", None).unwrap();
         let project_id = project.id.unwrap();
         let a = repo
             .create_task(
@@ -258,7 +293,7 @@ pub mod tests {
     #[test]
     fn stub_get_dependents_returns_reverse_lookup() {
         let repo = StubRepository::default();
-        let project = repo.create_project("P", "").unwrap();
+        let project = repo.create_project("P", "", None).unwrap();
         let project_id = project.id.unwrap();
         let a = repo
             .create_task(
@@ -305,7 +340,7 @@ pub mod tests {
     #[test]
     fn stub_list_tasks_by_project_orders_priority_desc_created_desc() {
         let repo = StubRepository::default();
-        let project = repo.create_project("P", "").unwrap();
+        let project = repo.create_project("P", "", None).unwrap();
         let project_id = project.id.unwrap();
         let low = repo
             .create_task(

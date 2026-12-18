@@ -1,0 +1,4392 @@
+---
+source: src/mcp/server/tests/contract.rs
+expression: tools
+---
+[
+  {
+    "name": "add_task_dependency",
+    "description": "Make one task depend on another: task_id depends on depends_on_id. Both tasks must be in the same version. Rejects self-dependencies and circular dependencies.",
+    "inputSchema": {
+      "$schema": "https://json-schema.org/draft/2020-12/schema",
+      "properties": {
+        "depends_on_id": {
+          "format": "int64",
+          "type": "integer"
+        },
+        "task_id": {
+          "format": "int64",
+          "type": "integer"
+        }
+      },
+      "required": [
+        "task_id",
+        "depends_on_id"
+      ],
+      "type": "object"
+    },
+    "outputSchema": {
+      "$schema": "https://json-schema.org/draft/2020-12/schema",
+      "properties": {
+        "depends_on_id": {
+          "format": "int64",
+          "type": "integer"
+        },
+        "task_id": {
+          "format": "int64",
+          "type": "integer"
+        }
+      },
+      "required": [
+        "task_id",
+        "depends_on_id"
+      ],
+      "type": "object"
+    },
+    "annotations": {
+      "readOnlyHint": false,
+      "destructiveHint": false,
+      "idempotentHint": true,
+      "openWorldHint": false
+    }
+  },
+  {
+    "name": "add_task_note",
+    "description": "Add a note to a task to record progress, decisions or context. Add notes as you work so the task history reflects what was actually done.",
+    "inputSchema": {
+      "$schema": "https://json-schema.org/draft/2020-12/schema",
+      "properties": {
+        "content": {
+          "type": "string"
+        },
+        "task_id": {
+          "format": "int64",
+          "type": "integer"
+        }
+      },
+      "required": [
+        "task_id",
+        "content"
+      ],
+      "type": "object"
+    },
+    "outputSchema": {
+      "$schema": "https://json-schema.org/draft/2020-12/schema",
+      "properties": {
+        "content": {
+          "type": "string"
+        },
+        "created_at": {
+          "type": "string"
+        },
+        "id": {
+          "format": "int64",
+          "type": [
+            "integer",
+            "null"
+          ]
+        },
+        "task_id": {
+          "format": "int64",
+          "type": "integer"
+        }
+      },
+      "required": [
+        "id",
+        "task_id",
+        "content",
+        "created_at"
+      ],
+      "type": "object"
+    },
+    "annotations": {
+      "readOnlyHint": false,
+      "destructiveHint": false,
+      "idempotentHint": false,
+      "openWorldHint": false
+    }
+  },
+  {
+    "name": "claim_next_task",
+    "description": "Claim the next ready task in one atomic step: the highest-priority todo task whose dependencies are all done is moved to in_progress, and the optional note is recorded as its start note. Returns the claimed task. Fails with no_ready_task when nothing is ready; nothing changes in that case. Prefer this over list_ready_tasks followed by update_task_status when you are about to start work.",
+    "inputSchema": {
+      "$schema": "https://json-schema.org/draft/2020-12/schema",
+      "properties": {
+        "note": {
+          "description": "Optional start note recorded on the claimed task in the same step.",
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "project_id": {
+          "format": "int64",
+          "type": "integer"
+        },
+        "version_id": {
+          "description": "Claim only from this version of the project.",
+          "format": "int64",
+          "type": [
+            "integer",
+            "null"
+          ]
+        }
+      },
+      "required": [
+        "project_id"
+      ],
+      "type": "object"
+    },
+    "outputSchema": {
+      "$defs": {
+        "Status": {
+          "enum": [
+            "todo",
+            "in_progress",
+            "done"
+          ],
+          "type": "string"
+        }
+      },
+      "$schema": "https://json-schema.org/draft/2020-12/schema",
+      "properties": {
+        "completed_at": {
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "created_at": {
+          "type": "string"
+        },
+        "description": {
+          "type": "string"
+        },
+        "id": {
+          "format": "int64",
+          "type": [
+            "integer",
+            "null"
+          ]
+        },
+        "name": {
+          "type": "string"
+        },
+        "priority": {
+          "description": "Priority: 1 = Low, 2 = Medium, 3 = High.",
+          "enum": [
+            1,
+            2,
+            3
+          ],
+          "maximum": 3,
+          "minimum": 1,
+          "type": "integer"
+        },
+        "project_id": {
+          "format": "int64",
+          "type": "integer"
+        },
+        "status": {
+          "$ref": "#/$defs/Status"
+        },
+        "version_id": {
+          "format": "int64",
+          "type": "integer"
+        }
+      },
+      "required": [
+        "id",
+        "project_id",
+        "version_id",
+        "name",
+        "description",
+        "status",
+        "priority",
+        "created_at",
+        "completed_at"
+      ],
+      "type": "object"
+    },
+    "annotations": {
+      "readOnlyHint": false,
+      "destructiveHint": true,
+      "idempotentHint": false,
+      "openWorldHint": false
+    }
+  },
+  {
+    "name": "compact_version",
+    "description": "Compact a version into a frozen summary. Freezes only its done tasks (with their notes/dependencies) and deletes them; todo tasks stay in the version. Fails if any task is in_progress, or if there is nothing to freeze (no done tasks and no previous summary). If todo tasks remain, the version stays open; otherwise it is marked released by default. When recompacting, the new summary must preserve the relevant knowledge from the previous summary (available in the preview as previous_summary) while incorporating the new tasks, notes and dependencies with their completed_at.",
+    "inputSchema": {
+      "$schema": "https://json-schema.org/draft/2020-12/schema",
+      "properties": {
+        "mark_released": {
+          "description": "When omitted or true, the version is marked `released` after compacting\nonce no tasks remain. Ignored while todo tasks remain: the version stays open.",
+          "type": [
+            "boolean",
+            "null"
+          ]
+        },
+        "summary": {
+          "type": "string"
+        },
+        "version_id": {
+          "format": "int64",
+          "type": "integer"
+        }
+      },
+      "required": [
+        "version_id",
+        "summary"
+      ],
+      "type": "object"
+    },
+    "outputSchema": {
+      "$schema": "https://json-schema.org/draft/2020-12/schema",
+      "properties": {
+        "created_at": {
+          "type": "string"
+        },
+        "generated_at": {
+          "type": "string"
+        },
+        "id": {
+          "format": "int64",
+          "type": [
+            "integer",
+            "null"
+          ]
+        },
+        "snapshot_json": {
+          "type": "string"
+        },
+        "summary": {
+          "type": "string"
+        },
+        "version_id": {
+          "format": "int64",
+          "type": "integer"
+        }
+      },
+      "required": [
+        "id",
+        "version_id",
+        "summary",
+        "snapshot_json",
+        "generated_at",
+        "created_at"
+      ],
+      "type": "object"
+    },
+    "annotations": {
+      "readOnlyHint": false,
+      "destructiveHint": true,
+      "idempotentHint": false,
+      "openWorldHint": false
+    }
+  },
+  {
+    "name": "create_project",
+    "description": "Create a new project. Use when the user asks to start a new project. Requires a non-empty name; description and working_dir are optional. working_dir must be an absolute path; it is normalized before storing. The project starts with a default version (see list_versions).",
+    "inputSchema": {
+      "$schema": "https://json-schema.org/draft/2020-12/schema",
+      "properties": {
+        "description": {
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "name": {
+          "type": "string"
+        },
+        "working_dir": {
+          "description": "Absolute path of the project's workspace on disk. Optional: omit it for\na project that is not bound to a directory yet.",
+          "type": [
+            "string",
+            "null"
+          ]
+        }
+      },
+      "required": [
+        "name"
+      ],
+      "type": "object"
+    },
+    "outputSchema": {
+      "$schema": "https://json-schema.org/draft/2020-12/schema",
+      "properties": {
+        "created_at": {
+          "type": "string"
+        },
+        "description": {
+          "type": "string"
+        },
+        "id": {
+          "format": "int64",
+          "type": [
+            "integer",
+            "null"
+          ]
+        },
+        "name": {
+          "type": "string"
+        },
+        "working_dir": {
+          "description": "Absolute, normalized location of the project's workspace on disk.\nProjects created before the field existed keep `None`.",
+          "type": [
+            "string",
+            "null"
+          ]
+        }
+      },
+      "required": [
+        "id",
+        "name",
+        "description",
+        "created_at"
+      ],
+      "type": "object"
+    },
+    "annotations": {
+      "readOnlyHint": false,
+      "destructiveHint": false,
+      "idempotentHint": false,
+      "openWorldHint": false
+    }
+  },
+  {
+    "name": "create_task",
+    "description": "Create a new task in a version of a project. Use only when the user asks for a new task or work item. Requires the project id, the version id (see list_versions), a task name, and context, requirements and benefits. The task starts as todo. Optionally accepts a priority (Low, Medium, High); defaults to Medium.",
+    "inputSchema": {
+      "$defs": {
+        "PriorityParam": {
+          "description": "Priority as accepted by MCP tools. Serialized as a plain string enum\n(`\"Low\"`, `\"Medium\"`, `\"High\"`) so the generated input schema is a\nnon-nullable string enum that clients can rely on. Defaults to Medium.",
+          "enum": [
+            "Low",
+            "Medium",
+            "High"
+          ],
+          "type": "string"
+        }
+      },
+      "$schema": "https://json-schema.org/draft/2020-12/schema",
+      "properties": {
+        "benefits": {
+          "type": "string"
+        },
+        "context": {
+          "type": "string"
+        },
+        "name": {
+          "type": "string"
+        },
+        "priority": {
+          "$ref": "#/$defs/PriorityParam",
+          "description": "Task priority: `Low`, `Medium` or `High`. Defaults to `Medium`."
+        },
+        "project_id": {
+          "format": "int64",
+          "type": "integer"
+        },
+        "requirements": {
+          "type": "string"
+        },
+        "version_id": {
+          "description": "Version the task is added to; must belong to `project_id`.",
+          "format": "int64",
+          "type": "integer"
+        }
+      },
+      "required": [
+        "project_id",
+        "version_id",
+        "name",
+        "context",
+        "requirements",
+        "benefits"
+      ],
+      "type": "object"
+    },
+    "outputSchema": {
+      "$defs": {
+        "Status": {
+          "enum": [
+            "todo",
+            "in_progress",
+            "done"
+          ],
+          "type": "string"
+        }
+      },
+      "$schema": "https://json-schema.org/draft/2020-12/schema",
+      "properties": {
+        "completed_at": {
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "created_at": {
+          "type": "string"
+        },
+        "description": {
+          "type": "string"
+        },
+        "id": {
+          "format": "int64",
+          "type": [
+            "integer",
+            "null"
+          ]
+        },
+        "name": {
+          "type": "string"
+        },
+        "priority": {
+          "description": "Priority: 1 = Low, 2 = Medium, 3 = High.",
+          "enum": [
+            1,
+            2,
+            3
+          ],
+          "maximum": 3,
+          "minimum": 1,
+          "type": "integer"
+        },
+        "project_id": {
+          "format": "int64",
+          "type": "integer"
+        },
+        "status": {
+          "$ref": "#/$defs/Status"
+        },
+        "version_id": {
+          "format": "int64",
+          "type": "integer"
+        }
+      },
+      "required": [
+        "id",
+        "project_id",
+        "version_id",
+        "name",
+        "description",
+        "status",
+        "priority",
+        "created_at",
+        "completed_at"
+      ],
+      "type": "object"
+    },
+    "annotations": {
+      "readOnlyHint": false,
+      "destructiveHint": false,
+      "idempotentHint": false,
+      "openWorldHint": false
+    }
+  },
+  {
+    "name": "create_tasks_batch",
+    "description": "Create a whole plan of new tasks in one version in a single atomic call. Prefer it over repeated create_task and add_task_dependency calls when planning a release. Each task has a key (your temporary name, unique within the call), name, context, requirements, benefits and an optional priority (Low, Medium, High). depends_on lists dependencies: a string is the key of another task in this call (forward references are fine), a number is the id of an existing task of the same version. All tasks start as todo. Either everything is created or nothing is: on failure the error includes index (the 0-based position of the offending task in the tasks array) and code (for example validation or dependency_cycle), and no task is stored. Returns the created tasks with their keys.",
+    "inputSchema": {
+      "$defs": {
+        "BatchDependency": {
+          "anyOf": [
+            {
+              "type": "string"
+            },
+            {
+              "format": "int64",
+              "type": "integer"
+            }
+          ],
+          "description": "A dependency of a batch task: either the key of another task of the same\nbatch, or the id of an existing task of the same version."
+        },
+        "BatchTaskParams": {
+          "description": "One task of a `create_tasks_batch` call.",
+          "properties": {
+            "benefits": {
+              "type": "string"
+            },
+            "context": {
+              "type": "string"
+            },
+            "depends_on": {
+              "default": [],
+              "description": "Dependencies. A string is the key of another task of this call; a number\nis the id of an existing task of the same version.",
+              "items": {
+                "$ref": "#/$defs/BatchDependency"
+              },
+              "type": "array"
+            },
+            "key": {
+              "description": "Your temporary name for the task. Unique within the call; other tasks of\nthe call refer to it in `depends_on`.",
+              "type": "string"
+            },
+            "name": {
+              "type": "string"
+            },
+            "priority": {
+              "$ref": "#/$defs/PriorityParam",
+              "description": "Task priority: `Low`, `Medium` or `High`. Defaults to `Medium`."
+            },
+            "requirements": {
+              "type": "string"
+            }
+          },
+          "required": [
+            "key",
+            "name",
+            "context",
+            "requirements",
+            "benefits"
+          ],
+          "type": "object"
+        },
+        "PriorityParam": {
+          "description": "Priority as accepted by MCP tools. Serialized as a plain string enum\n(`\"Low\"`, `\"Medium\"`, `\"High\"`) so the generated input schema is a\nnon-nullable string enum that clients can rely on. Defaults to Medium.",
+          "enum": [
+            "Low",
+            "Medium",
+            "High"
+          ],
+          "type": "string"
+        }
+      },
+      "$schema": "https://json-schema.org/draft/2020-12/schema",
+      "properties": {
+        "project_id": {
+          "format": "int64",
+          "type": "integer"
+        },
+        "tasks": {
+          "description": "New tasks, at most 500. Either all of them are created or none is.",
+          "items": {
+            "$ref": "#/$defs/BatchTaskParams"
+          },
+          "type": "array"
+        },
+        "version_id": {
+          "description": "Version every task is added to; must belong to `project_id`.",
+          "format": "int64",
+          "type": "integer"
+        }
+      },
+      "required": [
+        "project_id",
+        "version_id",
+        "tasks"
+      ],
+      "type": "object"
+    },
+    "outputSchema": {
+      "$defs": {
+        "CreatedTask": {
+          "description": "A task created by a batch, with the temporary key the client gave it.",
+          "properties": {
+            "key": {
+              "type": "string"
+            },
+            "task": {
+              "$ref": "#/$defs/Task"
+            }
+          },
+          "required": [
+            "key",
+            "task"
+          ],
+          "type": "object"
+        },
+        "Status": {
+          "enum": [
+            "todo",
+            "in_progress",
+            "done"
+          ],
+          "type": "string"
+        },
+        "Task": {
+          "properties": {
+            "completed_at": {
+              "type": [
+                "string",
+                "null"
+              ]
+            },
+            "created_at": {
+              "type": "string"
+            },
+            "description": {
+              "type": "string"
+            },
+            "id": {
+              "format": "int64",
+              "type": [
+                "integer",
+                "null"
+              ]
+            },
+            "name": {
+              "type": "string"
+            },
+            "priority": {
+              "description": "Priority: 1 = Low, 2 = Medium, 3 = High.",
+              "enum": [
+                1,
+                2,
+                3
+              ],
+              "maximum": 3,
+              "minimum": 1,
+              "type": "integer"
+            },
+            "project_id": {
+              "format": "int64",
+              "type": "integer"
+            },
+            "status": {
+              "$ref": "#/$defs/Status"
+            },
+            "version_id": {
+              "format": "int64",
+              "type": "integer"
+            }
+          },
+          "required": [
+            "id",
+            "project_id",
+            "version_id",
+            "name",
+            "description",
+            "status",
+            "priority",
+            "created_at",
+            "completed_at"
+          ],
+          "type": "object"
+        }
+      },
+      "$schema": "https://json-schema.org/draft/2020-12/schema",
+      "properties": {
+        "tasks": {
+          "items": {
+            "$ref": "#/$defs/CreatedTask"
+          },
+          "type": "array"
+        }
+      },
+      "required": [
+        "tasks"
+      ],
+      "type": "object"
+    },
+    "annotations": {
+      "readOnlyHint": false,
+      "destructiveHint": false,
+      "idempotentHint": false,
+      "openWorldHint": false
+    }
+  },
+  {
+    "name": "create_version",
+    "description": "Create a version (release line) in a project. Use when planning a new release, for example v0.2.0. Name must be unique within the project and not empty. Status is backlog (default), open or released.",
+    "inputSchema": {
+      "$defs": {
+        "VersionStatus": {
+          "enum": [
+            "backlog",
+            "open",
+            "released"
+          ],
+          "type": "string"
+        }
+      },
+      "$schema": "https://json-schema.org/draft/2020-12/schema",
+      "properties": {
+        "description": {
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "name": {
+          "type": "string"
+        },
+        "project_id": {
+          "format": "int64",
+          "type": "integer"
+        },
+        "status": {
+          "anyOf": [
+            {
+              "$ref": "#/$defs/VersionStatus"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "description": "`backlog` (default), `open` or `released`."
+        }
+      },
+      "required": [
+        "project_id",
+        "name"
+      ],
+      "type": "object"
+    },
+    "outputSchema": {
+      "$defs": {
+        "VersionStatus": {
+          "enum": [
+            "backlog",
+            "open",
+            "released"
+          ],
+          "type": "string"
+        }
+      },
+      "$schema": "https://json-schema.org/draft/2020-12/schema",
+      "properties": {
+        "created_at": {
+          "type": "string"
+        },
+        "description": {
+          "type": "string"
+        },
+        "id": {
+          "format": "int64",
+          "type": [
+            "integer",
+            "null"
+          ]
+        },
+        "name": {
+          "type": "string"
+        },
+        "project_id": {
+          "format": "int64",
+          "type": "integer"
+        },
+        "status": {
+          "$ref": "#/$defs/VersionStatus"
+        }
+      },
+      "required": [
+        "id",
+        "project_id",
+        "name",
+        "description",
+        "status",
+        "created_at"
+      ],
+      "type": "object"
+    },
+    "annotations": {
+      "readOnlyHint": false,
+      "destructiveHint": false,
+      "idempotentHint": false,
+      "openWorldHint": false
+    }
+  },
+  {
+    "name": "delete_project",
+    "description": "Delete a project with all its versions, tasks, notes and summaries. Irreversible. Refused with error code confirmation_required while it has active (todo or in_progress) tasks, unless confirm is true; the refusal lists the blocking task ids. Only delete when the user explicitly asks; the response reports everything removed.",
+    "inputSchema": {
+      "$schema": "https://json-schema.org/draft/2020-12/schema",
+      "properties": {
+        "confirm": {
+          "default": false,
+          "type": "boolean"
+        },
+        "project_id": {
+          "format": "int64",
+          "type": "integer"
+        }
+      },
+      "required": [
+        "project_id"
+      ],
+      "type": "object"
+    },
+    "outputSchema": {
+      "$defs": {
+        "Removed": {
+          "description": "What a deletion removed, including everything dropped in cascade.",
+          "properties": {
+            "summaries": {
+              "format": "uint32",
+              "minimum": 0,
+              "type": "integer"
+            },
+            "tasks": {
+              "$ref": "#/$defs/TaskCounts"
+            },
+            "versions": {
+              "format": "uint32",
+              "minimum": 0,
+              "type": "integer"
+            }
+          },
+          "required": [
+            "versions",
+            "tasks",
+            "summaries"
+          ],
+          "type": "object"
+        },
+        "TaskCounts": {
+          "description": "Task counts by status.",
+          "properties": {
+            "done": {
+              "format": "uint32",
+              "minimum": 0,
+              "type": "integer"
+            },
+            "in_progress": {
+              "format": "uint32",
+              "minimum": 0,
+              "type": "integer"
+            },
+            "todo": {
+              "format": "uint32",
+              "minimum": 0,
+              "type": "integer"
+            }
+          },
+          "required": [
+            "todo",
+            "in_progress",
+            "done"
+          ],
+          "type": "object"
+        }
+      },
+      "$schema": "https://json-schema.org/draft/2020-12/schema",
+      "properties": {
+        "id": {
+          "format": "int64",
+          "type": "integer"
+        },
+        "kind": {
+          "type": "string"
+        },
+        "removed": {
+          "$ref": "#/$defs/Removed"
+        }
+      },
+      "required": [
+        "kind",
+        "id",
+        "removed"
+      ],
+      "type": "object"
+    },
+    "annotations": {
+      "readOnlyHint": false,
+      "destructiveHint": true,
+      "idempotentHint": true,
+      "openWorldHint": false
+    }
+  },
+  {
+    "name": "delete_task",
+    "description": "Delete a task with its notes and dependency links. Irreversible. Refused with error code confirmation_required while the task is in_progress or other tasks depend on it, unless confirm is true; the refusal lists the dependent task ids. Only delete when the user explicitly asks, for example a task created by mistake. To retire finished work, use the done status instead.",
+    "inputSchema": {
+      "$schema": "https://json-schema.org/draft/2020-12/schema",
+      "properties": {
+        "confirm": {
+          "default": false,
+          "type": "boolean"
+        },
+        "task_id": {
+          "format": "int64",
+          "type": "integer"
+        }
+      },
+      "required": [
+        "task_id"
+      ],
+      "type": "object"
+    },
+    "outputSchema": {
+      "$defs": {
+        "Removed": {
+          "description": "What a deletion removed, including everything dropped in cascade.",
+          "properties": {
+            "summaries": {
+              "format": "uint32",
+              "minimum": 0,
+              "type": "integer"
+            },
+            "tasks": {
+              "$ref": "#/$defs/TaskCounts"
+            },
+            "versions": {
+              "format": "uint32",
+              "minimum": 0,
+              "type": "integer"
+            }
+          },
+          "required": [
+            "versions",
+            "tasks",
+            "summaries"
+          ],
+          "type": "object"
+        },
+        "TaskCounts": {
+          "description": "Task counts by status.",
+          "properties": {
+            "done": {
+              "format": "uint32",
+              "minimum": 0,
+              "type": "integer"
+            },
+            "in_progress": {
+              "format": "uint32",
+              "minimum": 0,
+              "type": "integer"
+            },
+            "todo": {
+              "format": "uint32",
+              "minimum": 0,
+              "type": "integer"
+            }
+          },
+          "required": [
+            "todo",
+            "in_progress",
+            "done"
+          ],
+          "type": "object"
+        }
+      },
+      "$schema": "https://json-schema.org/draft/2020-12/schema",
+      "properties": {
+        "id": {
+          "format": "int64",
+          "type": "integer"
+        },
+        "kind": {
+          "type": "string"
+        },
+        "removed": {
+          "$ref": "#/$defs/Removed"
+        }
+      },
+      "required": [
+        "kind",
+        "id",
+        "removed"
+      ],
+      "type": "object"
+    },
+    "annotations": {
+      "readOnlyHint": false,
+      "destructiveHint": true,
+      "idempotentHint": true,
+      "openWorldHint": false
+    }
+  },
+  {
+    "name": "delete_task_note",
+    "description": "Delete a task note by its note id.",
+    "inputSchema": {
+      "$schema": "https://json-schema.org/draft/2020-12/schema",
+      "properties": {
+        "note_id": {
+          "format": "int64",
+          "type": "integer"
+        }
+      },
+      "required": [
+        "note_id"
+      ],
+      "type": "object"
+    },
+    "outputSchema": {
+      "$schema": "https://json-schema.org/draft/2020-12/schema",
+      "properties": {
+        "note_id": {
+          "format": "int64",
+          "type": "integer"
+        }
+      },
+      "required": [
+        "note_id"
+      ],
+      "type": "object"
+    },
+    "annotations": {
+      "readOnlyHint": false,
+      "destructiveHint": true,
+      "idempotentHint": true,
+      "openWorldHint": false
+    }
+  },
+  {
+    "name": "delete_version",
+    "description": "Delete a version with its tasks, notes and summaries. Irreversible. Refused with error code confirmation_required while it has active (todo or in_progress) tasks, unless confirm is true; the refusal lists the blocking task ids. Done tasks are removed without confirmation, so prefer compact_version to keep history. Only delete when the user explicitly asks.",
+    "inputSchema": {
+      "$schema": "https://json-schema.org/draft/2020-12/schema",
+      "properties": {
+        "confirm": {
+          "default": false,
+          "type": "boolean"
+        },
+        "version_id": {
+          "format": "int64",
+          "type": "integer"
+        }
+      },
+      "required": [
+        "version_id"
+      ],
+      "type": "object"
+    },
+    "outputSchema": {
+      "$defs": {
+        "Removed": {
+          "description": "What a deletion removed, including everything dropped in cascade.",
+          "properties": {
+            "summaries": {
+              "format": "uint32",
+              "minimum": 0,
+              "type": "integer"
+            },
+            "tasks": {
+              "$ref": "#/$defs/TaskCounts"
+            },
+            "versions": {
+              "format": "uint32",
+              "minimum": 0,
+              "type": "integer"
+            }
+          },
+          "required": [
+            "versions",
+            "tasks",
+            "summaries"
+          ],
+          "type": "object"
+        },
+        "TaskCounts": {
+          "description": "Task counts by status.",
+          "properties": {
+            "done": {
+              "format": "uint32",
+              "minimum": 0,
+              "type": "integer"
+            },
+            "in_progress": {
+              "format": "uint32",
+              "minimum": 0,
+              "type": "integer"
+            },
+            "todo": {
+              "format": "uint32",
+              "minimum": 0,
+              "type": "integer"
+            }
+          },
+          "required": [
+            "todo",
+            "in_progress",
+            "done"
+          ],
+          "type": "object"
+        }
+      },
+      "$schema": "https://json-schema.org/draft/2020-12/schema",
+      "properties": {
+        "id": {
+          "format": "int64",
+          "type": "integer"
+        },
+        "kind": {
+          "type": "string"
+        },
+        "removed": {
+          "$ref": "#/$defs/Removed"
+        }
+      },
+      "required": [
+        "kind",
+        "id",
+        "removed"
+      ],
+      "type": "object"
+    },
+    "annotations": {
+      "readOnlyHint": false,
+      "destructiveHint": true,
+      "idempotentHint": true,
+      "openWorldHint": false
+    }
+  },
+  {
+    "name": "delete_version_summary",
+    "description": "Delete a version summary by its id, restricted to the given version. Use to remove a compaction artifact; tasks already deleted during compaction are not restored.",
+    "inputSchema": {
+      "$schema": "https://json-schema.org/draft/2020-12/schema",
+      "properties": {
+        "summary_id": {
+          "format": "int64",
+          "type": "integer"
+        },
+        "version_id": {
+          "description": "The version the summary belongs to; a mismatch is reported as not found.",
+          "format": "int64",
+          "type": "integer"
+        }
+      },
+      "required": [
+        "version_id",
+        "summary_id"
+      ],
+      "type": "object"
+    },
+    "outputSchema": {
+      "$schema": "https://json-schema.org/draft/2020-12/schema",
+      "properties": {
+        "summary_id": {
+          "format": "int64",
+          "type": "integer"
+        }
+      },
+      "required": [
+        "summary_id"
+      ],
+      "type": "object"
+    },
+    "annotations": {
+      "readOnlyHint": false,
+      "destructiveHint": true,
+      "idempotentHint": true,
+      "openWorldHint": false
+    }
+  },
+  {
+    "name": "export_release_notes",
+    "description": "Export the release notes of a version to a Markdown file inside the app's exports folder. The document combines the frozen changes of the selected compacted summary (default: the latest one) with the live tasks, and includes an executive summary, version metrics, completed changes, remaining work and a Changelog entry ready for CHANGELOG.md or a GitHub Release. The tool takes no destination path. Returns the written path.",
+    "inputSchema": {
+      "$schema": "https://json-schema.org/draft/2020-12/schema",
+      "properties": {
+        "summary_id": {
+          "description": "Compacted summary to base the notes on. Omit it to use the latest\nsummary of the version, if it has one.",
+          "format": "int64",
+          "type": [
+            "integer",
+            "null"
+          ]
+        },
+        "version_id": {
+          "format": "int64",
+          "type": "integer"
+        }
+      },
+      "required": [
+        "version_id"
+      ],
+      "type": "object"
+    },
+    "outputSchema": {
+      "$schema": "https://json-schema.org/draft/2020-12/schema",
+      "properties": {
+        "path": {
+          "type": "string"
+        }
+      },
+      "required": [
+        "path"
+      ],
+      "type": "object"
+    },
+    "annotations": {
+      "readOnlyHint": false,
+      "destructiveHint": false,
+      "idempotentHint": false,
+      "openWorldHint": false
+    }
+  },
+  {
+    "name": "export_version_summary",
+    "description": "Export a version summary to a self-contained Markdown file with Mermaid charts (status pie, priority pie, dependency flowchart) and a task table. The file is always written inside the app's exports folder; the tool takes no destination path. Use to share or render a compacted version outside the app. Returns the written path.",
+    "inputSchema": {
+      "$schema": "https://json-schema.org/draft/2020-12/schema",
+      "properties": {
+        "summary_id": {
+          "format": "int64",
+          "type": "integer"
+        }
+      },
+      "required": [
+        "summary_id"
+      ],
+      "type": "object"
+    },
+    "outputSchema": {
+      "$schema": "https://json-schema.org/draft/2020-12/schema",
+      "properties": {
+        "path": {
+          "type": "string"
+        }
+      },
+      "required": [
+        "path"
+      ],
+      "type": "object"
+    },
+    "annotations": {
+      "readOnlyHint": false,
+      "destructiveHint": false,
+      "idempotentHint": false,
+      "openWorldHint": false
+    }
+  },
+  {
+    "name": "get_project",
+    "description": "Get one project by id: its details (including working_dir), number of versions and task counts by status. Use when the user asks about a specific project or before deleting it.",
+    "inputSchema": {
+      "$schema": "https://json-schema.org/draft/2020-12/schema",
+      "properties": {
+        "project_id": {
+          "format": "int64",
+          "type": "integer"
+        }
+      },
+      "required": [
+        "project_id"
+      ],
+      "type": "object"
+    },
+    "outputSchema": {
+      "$defs": {
+        "Project": {
+          "properties": {
+            "created_at": {
+              "type": "string"
+            },
+            "description": {
+              "type": "string"
+            },
+            "id": {
+              "format": "int64",
+              "type": [
+                "integer",
+                "null"
+              ]
+            },
+            "name": {
+              "type": "string"
+            },
+            "working_dir": {
+              "description": "Absolute, normalized location of the project's workspace on disk.\nProjects created before the field existed keep `None`.",
+              "type": [
+                "string",
+                "null"
+              ]
+            }
+          },
+          "required": [
+            "id",
+            "name",
+            "description",
+            "created_at"
+          ],
+          "type": "object"
+        },
+        "TaskCounts": {
+          "description": "Task counts by status.",
+          "properties": {
+            "done": {
+              "format": "uint32",
+              "minimum": 0,
+              "type": "integer"
+            },
+            "in_progress": {
+              "format": "uint32",
+              "minimum": 0,
+              "type": "integer"
+            },
+            "todo": {
+              "format": "uint32",
+              "minimum": 0,
+              "type": "integer"
+            }
+          },
+          "required": [
+            "todo",
+            "in_progress",
+            "done"
+          ],
+          "type": "object"
+        }
+      },
+      "$schema": "https://json-schema.org/draft/2020-12/schema",
+      "properties": {
+        "project": {
+          "$ref": "#/$defs/Project"
+        },
+        "tasks": {
+          "$ref": "#/$defs/TaskCounts"
+        },
+        "versions": {
+          "format": "uint32",
+          "minimum": 0,
+          "type": "integer"
+        }
+      },
+      "required": [
+        "project",
+        "versions",
+        "tasks"
+      ],
+      "type": "object"
+    },
+    "annotations": {
+      "readOnlyHint": true,
+      "destructiveHint": false,
+      "idempotentHint": true,
+      "openWorldHint": false
+    }
+  },
+  {
+    "name": "get_project_stats",
+    "description": "Aggregate metrics of a whole project across its versions: task counts by status and priority, completion percentage, todo tasks ready vs blocked by dependencies, the pending tasks with the most dependents (bottlenecks) and completions of the last 14 days. Use before planning or reprioritizing work, or to answer how a project is progressing.",
+    "inputSchema": {
+      "$schema": "https://json-schema.org/draft/2020-12/schema",
+      "properties": {
+        "project_id": {
+          "format": "int64",
+          "type": "integer"
+        }
+      },
+      "required": [
+        "project_id"
+      ],
+      "type": "object"
+    },
+    "outputSchema": {
+      "$defs": {
+        "Bottleneck": {
+          "description": "A pending task that many others wait for.",
+          "properties": {
+            "dependents": {
+              "description": "Tasks that depend on this one, done or not.",
+              "format": "uint32",
+              "minimum": 0,
+              "type": "integer"
+            },
+            "name": {
+              "type": "string"
+            },
+            "priority": {
+              "description": "Priority: 1 = Low, 2 = Medium, 3 = High.",
+              "enum": [
+                1,
+                2,
+                3
+              ],
+              "maximum": 3,
+              "minimum": 1,
+              "type": "integer"
+            },
+            "status": {
+              "$ref": "#/$defs/Status"
+            },
+            "task_id": {
+              "format": "int64",
+              "type": "integer"
+            }
+          },
+          "required": [
+            "task_id",
+            "name",
+            "status",
+            "priority",
+            "dependents"
+          ],
+          "type": "object"
+        },
+        "PriorityCounts": {
+          "description": "Tasks per priority.",
+          "properties": {
+            "high": {
+              "format": "uint32",
+              "minimum": 0,
+              "type": "integer"
+            },
+            "low": {
+              "format": "uint32",
+              "minimum": 0,
+              "type": "integer"
+            },
+            "medium": {
+              "format": "uint32",
+              "minimum": 0,
+              "type": "integer"
+            }
+          },
+          "required": [
+            "low",
+            "medium",
+            "high"
+          ],
+          "type": "object"
+        },
+        "RecentActivity": {
+          "description": "Completions of the last [`ACTIVITY_DAYS`] days, oldest first. The last\nentry is today (UTC).",
+          "properties": {
+            "completions": {
+              "items": {
+                "format": "uint32",
+                "minimum": 0,
+                "type": "integer"
+              },
+              "type": "array"
+            },
+            "days": {
+              "format": "uint32",
+              "minimum": 0,
+              "type": "integer"
+            },
+            "last_completed_at": {
+              "description": "Latest `completed_at` among the done tasks, if any.",
+              "type": [
+                "string",
+                "null"
+              ]
+            }
+          },
+          "required": [
+            "days",
+            "completions",
+            "last_completed_at"
+          ],
+          "type": "object"
+        },
+        "Status": {
+          "enum": [
+            "todo",
+            "in_progress",
+            "done"
+          ],
+          "type": "string"
+        },
+        "StatusCounts": {
+          "description": "Tasks per status, the same shape the MCP tools already use.",
+          "properties": {
+            "done": {
+              "format": "uint32",
+              "minimum": 0,
+              "type": "integer"
+            },
+            "in_progress": {
+              "format": "uint32",
+              "minimum": 0,
+              "type": "integer"
+            },
+            "todo": {
+              "format": "uint32",
+              "minimum": 0,
+              "type": "integer"
+            }
+          },
+          "required": [
+            "todo",
+            "in_progress",
+            "done"
+          ],
+          "type": "object"
+        },
+        "TaskStats": {
+          "description": "Metrics shared by projects and versions.",
+          "properties": {
+            "blocked": {
+              "description": "Todo tasks waiting for at least one dependency. `ready + blocked` is\nthe number of todo tasks.",
+              "format": "uint32",
+              "minimum": 0,
+              "type": "integer"
+            },
+            "bottlenecks": {
+              "description": "Pending tasks with dependents, most dependents first.",
+              "items": {
+                "$ref": "#/$defs/Bottleneck"
+              },
+              "type": "array"
+            },
+            "completion_percent": {
+              "description": "Done out of total, rounded to a whole percentage.",
+              "format": "uint64",
+              "minimum": 0,
+              "type": "integer"
+            },
+            "priority": {
+              "$ref": "#/$defs/PriorityCounts"
+            },
+            "ready": {
+              "description": "Todo tasks whose dependencies are all done.",
+              "format": "uint32",
+              "minimum": 0,
+              "type": "integer"
+            },
+            "recent_activity": {
+              "$ref": "#/$defs/RecentActivity"
+            },
+            "tasks": {
+              "$ref": "#/$defs/StatusCounts",
+              "description": "Tasks per status; `tasks.total()` is the total."
+            },
+            "total": {
+              "format": "uint32",
+              "minimum": 0,
+              "type": "integer"
+            }
+          },
+          "required": [
+            "tasks",
+            "total",
+            "completion_percent",
+            "priority",
+            "ready",
+            "blocked",
+            "bottlenecks",
+            "recent_activity"
+          ],
+          "type": "object"
+        }
+      },
+      "$schema": "https://json-schema.org/draft/2020-12/schema",
+      "properties": {
+        "project_id": {
+          "format": "int64",
+          "type": "integer"
+        },
+        "stats": {
+          "$ref": "#/$defs/TaskStats"
+        },
+        "versions": {
+          "format": "uint32",
+          "minimum": 0,
+          "type": "integer"
+        }
+      },
+      "required": [
+        "project_id",
+        "versions",
+        "stats"
+      ],
+      "type": "object"
+    },
+    "annotations": {
+      "readOnlyHint": true,
+      "destructiveHint": false,
+      "idempotentHint": true,
+      "openWorldHint": false
+    }
+  },
+  {
+    "name": "get_task",
+    "description": "Get one task by id: its name, status, priority, the Context, Requirements and Benefits sections, the 5 most recent notes, and the ids of the tasks it depends on and the tasks it blocks. Use instead of list_tasks when you need the full detail of a single task.",
+    "inputSchema": {
+      "$schema": "https://json-schema.org/draft/2020-12/schema",
+      "properties": {
+        "task_id": {
+          "format": "int64",
+          "type": "integer"
+        }
+      },
+      "required": [
+        "task_id"
+      ],
+      "type": "object"
+    },
+    "outputSchema": {
+      "$defs": {
+        "Status": {
+          "enum": [
+            "todo",
+            "in_progress",
+            "done"
+          ],
+          "type": "string"
+        },
+        "Task": {
+          "properties": {
+            "completed_at": {
+              "type": [
+                "string",
+                "null"
+              ]
+            },
+            "created_at": {
+              "type": "string"
+            },
+            "description": {
+              "type": "string"
+            },
+            "id": {
+              "format": "int64",
+              "type": [
+                "integer",
+                "null"
+              ]
+            },
+            "name": {
+              "type": "string"
+            },
+            "priority": {
+              "description": "Priority: 1 = Low, 2 = Medium, 3 = High.",
+              "enum": [
+                1,
+                2,
+                3
+              ],
+              "maximum": 3,
+              "minimum": 1,
+              "type": "integer"
+            },
+            "project_id": {
+              "format": "int64",
+              "type": "integer"
+            },
+            "status": {
+              "$ref": "#/$defs/Status"
+            },
+            "version_id": {
+              "format": "int64",
+              "type": "integer"
+            }
+          },
+          "required": [
+            "id",
+            "project_id",
+            "version_id",
+            "name",
+            "description",
+            "status",
+            "priority",
+            "created_at",
+            "completed_at"
+          ],
+          "type": "object"
+        },
+        "TaskNote": {
+          "properties": {
+            "content": {
+              "type": "string"
+            },
+            "created_at": {
+              "type": "string"
+            },
+            "id": {
+              "format": "int64",
+              "type": [
+                "integer",
+                "null"
+              ]
+            },
+            "task_id": {
+              "format": "int64",
+              "type": "integer"
+            }
+          },
+          "required": [
+            "id",
+            "task_id",
+            "content",
+            "created_at"
+          ],
+          "type": "object"
+        },
+        "TaskSections": {
+          "description": "The three sections of a task description, as written by `compose_description`.",
+          "properties": {
+            "benefits": {
+              "type": "string"
+            },
+            "context": {
+              "type": "string"
+            },
+            "requirements": {
+              "type": "string"
+            }
+          },
+          "required": [
+            "context",
+            "requirements",
+            "benefits"
+          ],
+          "type": "object"
+        }
+      },
+      "$schema": "https://json-schema.org/draft/2020-12/schema",
+      "properties": {
+        "blocks": {
+          "items": {
+            "format": "int64",
+            "type": "integer"
+          },
+          "type": "array"
+        },
+        "depends_on": {
+          "items": {
+            "format": "int64",
+            "type": "integer"
+          },
+          "type": "array"
+        },
+        "recent_notes": {
+          "items": {
+            "$ref": "#/$defs/TaskNote"
+          },
+          "type": "array"
+        },
+        "sections": {
+          "$ref": "#/$defs/TaskSections"
+        },
+        "task": {
+          "$ref": "#/$defs/Task"
+        }
+      },
+      "required": [
+        "task",
+        "sections",
+        "recent_notes",
+        "depends_on",
+        "blocks"
+      ],
+      "type": "object"
+    },
+    "annotations": {
+      "readOnlyHint": true,
+      "destructiveHint": false,
+      "idempotentHint": true,
+      "openWorldHint": false
+    }
+  },
+  {
+    "name": "get_task_dependencies",
+    "description": "Get the dependency neighbourhood of a task: blocked_by (the tasks it waits for) and blocks (the tasks waiting for it), each resolved to id, name, status and priority, plus ready: true when the task is todo and every blocker is done. Check before starting a task: incomplete blockers block marking it done.",
+    "inputSchema": {
+      "$schema": "https://json-schema.org/draft/2020-12/schema",
+      "properties": {
+        "task_id": {
+          "format": "int64",
+          "type": "integer"
+        }
+      },
+      "required": [
+        "task_id"
+      ],
+      "type": "object"
+    },
+    "outputSchema": {
+      "$defs": {
+        "Status": {
+          "enum": [
+            "todo",
+            "in_progress",
+            "done"
+          ],
+          "type": "string"
+        },
+        "TaskRef": {
+          "description": "A task named from a dependency edge: enough to identify it and judge whether\nit is finished.",
+          "properties": {
+            "id": {
+              "format": "int64",
+              "type": "integer"
+            },
+            "name": {
+              "type": "string"
+            },
+            "priority": {
+              "description": "Priority: 1 = Low, 2 = Medium, 3 = High.",
+              "enum": [
+                1,
+                2,
+                3
+              ],
+              "maximum": 3,
+              "minimum": 1,
+              "type": "integer"
+            },
+            "status": {
+              "$ref": "#/$defs/Status"
+            }
+          },
+          "required": [
+            "id",
+            "name",
+            "status",
+            "priority"
+          ],
+          "type": "object"
+        }
+      },
+      "$schema": "https://json-schema.org/draft/2020-12/schema",
+      "properties": {
+        "blocked_by": {
+          "description": "Tasks this one waits for.",
+          "items": {
+            "$ref": "#/$defs/TaskRef"
+          },
+          "type": "array"
+        },
+        "blocks": {
+          "description": "Tasks waiting for this one.",
+          "items": {
+            "$ref": "#/$defs/TaskRef"
+          },
+          "type": "array"
+        },
+        "ready": {
+          "description": "Todo and every blocker is done: the task can be claimed now.",
+          "type": "boolean"
+        },
+        "task_id": {
+          "format": "int64",
+          "type": "integer"
+        }
+      },
+      "required": [
+        "task_id",
+        "ready",
+        "blocked_by",
+        "blocks"
+      ],
+      "type": "object"
+    },
+    "annotations": {
+      "readOnlyHint": true,
+      "destructiveHint": false,
+      "idempotentHint": true,
+      "openWorldHint": false
+    }
+  },
+  {
+    "name": "get_task_dependents",
+    "description": "Get the tasks that depend on a task (the ones it blocks), resolved to id, name, status and priority. The same view as get_task_dependencies is returned. Use to understand the impact of changing or deleting a task.",
+    "inputSchema": {
+      "$schema": "https://json-schema.org/draft/2020-12/schema",
+      "properties": {
+        "task_id": {
+          "format": "int64",
+          "type": "integer"
+        }
+      },
+      "required": [
+        "task_id"
+      ],
+      "type": "object"
+    },
+    "outputSchema": {
+      "$defs": {
+        "Status": {
+          "enum": [
+            "todo",
+            "in_progress",
+            "done"
+          ],
+          "type": "string"
+        },
+        "TaskRef": {
+          "description": "A task named from a dependency edge: enough to identify it and judge whether\nit is finished.",
+          "properties": {
+            "id": {
+              "format": "int64",
+              "type": "integer"
+            },
+            "name": {
+              "type": "string"
+            },
+            "priority": {
+              "description": "Priority: 1 = Low, 2 = Medium, 3 = High.",
+              "enum": [
+                1,
+                2,
+                3
+              ],
+              "maximum": 3,
+              "minimum": 1,
+              "type": "integer"
+            },
+            "status": {
+              "$ref": "#/$defs/Status"
+            }
+          },
+          "required": [
+            "id",
+            "name",
+            "status",
+            "priority"
+          ],
+          "type": "object"
+        }
+      },
+      "$schema": "https://json-schema.org/draft/2020-12/schema",
+      "properties": {
+        "blocked_by": {
+          "description": "Tasks this one waits for.",
+          "items": {
+            "$ref": "#/$defs/TaskRef"
+          },
+          "type": "array"
+        },
+        "blocks": {
+          "description": "Tasks waiting for this one.",
+          "items": {
+            "$ref": "#/$defs/TaskRef"
+          },
+          "type": "array"
+        },
+        "ready": {
+          "description": "Todo and every blocker is done: the task can be claimed now.",
+          "type": "boolean"
+        },
+        "task_id": {
+          "format": "int64",
+          "type": "integer"
+        }
+      },
+      "required": [
+        "task_id",
+        "ready",
+        "blocked_by",
+        "blocks"
+      ],
+      "type": "object"
+    },
+    "annotations": {
+      "readOnlyHint": true,
+      "destructiveHint": false,
+      "idempotentHint": true,
+      "openWorldHint": false
+    }
+  },
+  {
+    "name": "get_version",
+    "description": "Get one version by id: its details, task counts by status and number of compaction summaries. Use when the user asks about a specific release line or before deleting it.",
+    "inputSchema": {
+      "$schema": "https://json-schema.org/draft/2020-12/schema",
+      "properties": {
+        "version_id": {
+          "format": "int64",
+          "type": "integer"
+        }
+      },
+      "required": [
+        "version_id"
+      ],
+      "type": "object"
+    },
+    "outputSchema": {
+      "$defs": {
+        "TaskCounts": {
+          "description": "Task counts by status.",
+          "properties": {
+            "done": {
+              "format": "uint32",
+              "minimum": 0,
+              "type": "integer"
+            },
+            "in_progress": {
+              "format": "uint32",
+              "minimum": 0,
+              "type": "integer"
+            },
+            "todo": {
+              "format": "uint32",
+              "minimum": 0,
+              "type": "integer"
+            }
+          },
+          "required": [
+            "todo",
+            "in_progress",
+            "done"
+          ],
+          "type": "object"
+        },
+        "Version": {
+          "properties": {
+            "created_at": {
+              "type": "string"
+            },
+            "description": {
+              "type": "string"
+            },
+            "id": {
+              "format": "int64",
+              "type": [
+                "integer",
+                "null"
+              ]
+            },
+            "name": {
+              "type": "string"
+            },
+            "project_id": {
+              "format": "int64",
+              "type": "integer"
+            },
+            "status": {
+              "$ref": "#/$defs/VersionStatus"
+            }
+          },
+          "required": [
+            "id",
+            "project_id",
+            "name",
+            "description",
+            "status",
+            "created_at"
+          ],
+          "type": "object"
+        },
+        "VersionStatus": {
+          "enum": [
+            "backlog",
+            "open",
+            "released"
+          ],
+          "type": "string"
+        }
+      },
+      "$schema": "https://json-schema.org/draft/2020-12/schema",
+      "properties": {
+        "summaries": {
+          "format": "uint32",
+          "minimum": 0,
+          "type": "integer"
+        },
+        "tasks": {
+          "$ref": "#/$defs/TaskCounts"
+        },
+        "version": {
+          "$ref": "#/$defs/Version"
+        }
+      },
+      "required": [
+        "version",
+        "tasks",
+        "summaries"
+      ],
+      "type": "object"
+    },
+    "annotations": {
+      "readOnlyHint": true,
+      "destructiveHint": false,
+      "idempotentHint": true,
+      "openWorldHint": false
+    }
+  },
+  {
+    "name": "get_version_stats",
+    "description": "Aggregate metrics of one version: task counts by status and priority, completion percentage, todo tasks ready vs blocked by dependencies, the pending tasks with the most dependents (bottlenecks) and completions of the last 14 days. Use before planning, prioritizing or compacting a release.",
+    "inputSchema": {
+      "$schema": "https://json-schema.org/draft/2020-12/schema",
+      "properties": {
+        "version_id": {
+          "format": "int64",
+          "type": "integer"
+        }
+      },
+      "required": [
+        "version_id"
+      ],
+      "type": "object"
+    },
+    "outputSchema": {
+      "$defs": {
+        "Bottleneck": {
+          "description": "A pending task that many others wait for.",
+          "properties": {
+            "dependents": {
+              "description": "Tasks that depend on this one, done or not.",
+              "format": "uint32",
+              "minimum": 0,
+              "type": "integer"
+            },
+            "name": {
+              "type": "string"
+            },
+            "priority": {
+              "description": "Priority: 1 = Low, 2 = Medium, 3 = High.",
+              "enum": [
+                1,
+                2,
+                3
+              ],
+              "maximum": 3,
+              "minimum": 1,
+              "type": "integer"
+            },
+            "status": {
+              "$ref": "#/$defs/Status"
+            },
+            "task_id": {
+              "format": "int64",
+              "type": "integer"
+            }
+          },
+          "required": [
+            "task_id",
+            "name",
+            "status",
+            "priority",
+            "dependents"
+          ],
+          "type": "object"
+        },
+        "PriorityCounts": {
+          "description": "Tasks per priority.",
+          "properties": {
+            "high": {
+              "format": "uint32",
+              "minimum": 0,
+              "type": "integer"
+            },
+            "low": {
+              "format": "uint32",
+              "minimum": 0,
+              "type": "integer"
+            },
+            "medium": {
+              "format": "uint32",
+              "minimum": 0,
+              "type": "integer"
+            }
+          },
+          "required": [
+            "low",
+            "medium",
+            "high"
+          ],
+          "type": "object"
+        },
+        "RecentActivity": {
+          "description": "Completions of the last [`ACTIVITY_DAYS`] days, oldest first. The last\nentry is today (UTC).",
+          "properties": {
+            "completions": {
+              "items": {
+                "format": "uint32",
+                "minimum": 0,
+                "type": "integer"
+              },
+              "type": "array"
+            },
+            "days": {
+              "format": "uint32",
+              "minimum": 0,
+              "type": "integer"
+            },
+            "last_completed_at": {
+              "description": "Latest `completed_at` among the done tasks, if any.",
+              "type": [
+                "string",
+                "null"
+              ]
+            }
+          },
+          "required": [
+            "days",
+            "completions",
+            "last_completed_at"
+          ],
+          "type": "object"
+        },
+        "Status": {
+          "enum": [
+            "todo",
+            "in_progress",
+            "done"
+          ],
+          "type": "string"
+        },
+        "StatusCounts": {
+          "description": "Tasks per status, the same shape the MCP tools already use.",
+          "properties": {
+            "done": {
+              "format": "uint32",
+              "minimum": 0,
+              "type": "integer"
+            },
+            "in_progress": {
+              "format": "uint32",
+              "minimum": 0,
+              "type": "integer"
+            },
+            "todo": {
+              "format": "uint32",
+              "minimum": 0,
+              "type": "integer"
+            }
+          },
+          "required": [
+            "todo",
+            "in_progress",
+            "done"
+          ],
+          "type": "object"
+        },
+        "TaskStats": {
+          "description": "Metrics shared by projects and versions.",
+          "properties": {
+            "blocked": {
+              "description": "Todo tasks waiting for at least one dependency. `ready + blocked` is\nthe number of todo tasks.",
+              "format": "uint32",
+              "minimum": 0,
+              "type": "integer"
+            },
+            "bottlenecks": {
+              "description": "Pending tasks with dependents, most dependents first.",
+              "items": {
+                "$ref": "#/$defs/Bottleneck"
+              },
+              "type": "array"
+            },
+            "completion_percent": {
+              "description": "Done out of total, rounded to a whole percentage.",
+              "format": "uint64",
+              "minimum": 0,
+              "type": "integer"
+            },
+            "priority": {
+              "$ref": "#/$defs/PriorityCounts"
+            },
+            "ready": {
+              "description": "Todo tasks whose dependencies are all done.",
+              "format": "uint32",
+              "minimum": 0,
+              "type": "integer"
+            },
+            "recent_activity": {
+              "$ref": "#/$defs/RecentActivity"
+            },
+            "tasks": {
+              "$ref": "#/$defs/StatusCounts",
+              "description": "Tasks per status; `tasks.total()` is the total."
+            },
+            "total": {
+              "format": "uint32",
+              "minimum": 0,
+              "type": "integer"
+            }
+          },
+          "required": [
+            "tasks",
+            "total",
+            "completion_percent",
+            "priority",
+            "ready",
+            "blocked",
+            "bottlenecks",
+            "recent_activity"
+          ],
+          "type": "object"
+        }
+      },
+      "$schema": "https://json-schema.org/draft/2020-12/schema",
+      "properties": {
+        "project_id": {
+          "format": "int64",
+          "type": "integer"
+        },
+        "stats": {
+          "$ref": "#/$defs/TaskStats"
+        },
+        "version_id": {
+          "format": "int64",
+          "type": "integer"
+        }
+      },
+      "required": [
+        "project_id",
+        "version_id",
+        "stats"
+      ],
+      "type": "object"
+    },
+    "annotations": {
+      "readOnlyHint": true,
+      "destructiveHint": false,
+      "idempotentHint": true,
+      "openWorldHint": false
+    }
+  },
+  {
+    "name": "list_agent_runs",
+    "description": "List the recorded agent runs of a task, newest first. Each run reports the profile, session, status (running, finished, failed or cancelled), start and end times, stop reason, one-line summary and the transcript file path. Use to audit how a task was implemented and why a previous attempt ended.",
+    "inputSchema": {
+      "$schema": "https://json-schema.org/draft/2020-12/schema",
+      "properties": {
+        "task_id": {
+          "format": "int64",
+          "type": "integer"
+        }
+      },
+      "required": [
+        "task_id"
+      ],
+      "type": "object"
+    },
+    "outputSchema": {
+      "$defs": {
+        "AgentRun": {
+          "description": "Persisted metadata of one run of an agent over a task.",
+          "properties": {
+            "agent_profile": {
+              "description": "Name of the `[agents.<name>]` profile that was launched.",
+              "type": "string"
+            },
+            "finished_at": {
+              "type": [
+                "string",
+                "null"
+              ]
+            },
+            "id": {
+              "format": "int64",
+              "type": [
+                "integer",
+                "null"
+              ]
+            },
+            "model": {
+              "description": "Effective model selected for the session, when the agent announced a\nmodel selector. `None` keeps the agent's own default.",
+              "type": [
+                "string",
+                "null"
+              ]
+            },
+            "session_id": {
+              "description": "ACP session id reported by the agent.",
+              "type": "string"
+            },
+            "started_at": {
+              "type": "string"
+            },
+            "status": {
+              "$ref": "#/$defs/AgentRunStatus"
+            },
+            "stop_reason": {
+              "description": "ACP stop reason (`end_turn`, `cancelled`, ...), when the agent sent one.",
+              "type": [
+                "string",
+                "null"
+              ]
+            },
+            "summary": {
+              "description": "One-line outcome, safe to show in a list.",
+              "type": [
+                "string",
+                "null"
+              ]
+            },
+            "task_id": {
+              "format": "int64",
+              "type": "integer"
+            },
+            "transcript_path": {
+              "description": "JSONL file with the streamed `session/update` notifications, under\n`<data dir>/runs/`. `None` when the transcript could not be written.",
+              "type": [
+                "string",
+                "null"
+              ]
+            },
+            "workspace": {
+              "anyOf": [
+                {
+                  "$ref": "#/$defs/RunWorkspace"
+                },
+                {
+                  "type": "null"
+                }
+              ],
+              "description": "The worktree, branch and base commit the run worked on. `None` for\nruns that never got a workspace."
+            }
+          },
+          "required": [
+            "id",
+            "task_id",
+            "agent_profile",
+            "session_id",
+            "status",
+            "started_at",
+            "finished_at",
+            "stop_reason",
+            "summary",
+            "transcript_path",
+            "model",
+            "workspace"
+          ],
+          "type": "object"
+        },
+        "AgentRunStatus": {
+          "description": "Lifecycle of one agent run.",
+          "oneOf": [
+            {
+              "const": "running",
+              "description": "The prompt was sent and the turn has not ended yet.",
+              "type": "string"
+            },
+            {
+              "const": "finished",
+              "description": "The agent ended its turn on its own.",
+              "type": "string"
+            },
+            {
+              "const": "failed",
+              "description": "The agent or the transport failed.",
+              "type": "string"
+            },
+            {
+              "const": "cancelled",
+              "description": "The user asked to stop the turn.",
+              "type": "string"
+            }
+          ]
+        },
+        "CleanupState": {
+          "description": "Where the work of a run is kept after the agent stops.",
+          "oneOf": [
+            {
+              "const": "active",
+              "description": "The run is still going and its worktree is in use.",
+              "type": "string"
+            },
+            {
+              "const": "retained",
+              "description": "The run ended; its worktree and branch are kept for review.",
+              "type": "string"
+            },
+            {
+              "const": "removed",
+              "description": "The worktree was removed explicitly; the branch keeps the commits.",
+              "type": "string"
+            },
+            {
+              "const": "branch_removed",
+              "description": "The worktree and the branch were removed explicitly.",
+              "type": "string"
+            }
+          ]
+        },
+        "RunWorkspace": {
+          "description": "The isolated Git workspace a run works in.",
+          "properties": {
+            "base_commit": {
+              "description": "Commit the branch started from: the checkout's HEAD at launch.",
+              "type": "string"
+            },
+            "branch": {
+              "description": "Branch checked out in the worktree, unique per run.",
+              "type": "string"
+            },
+            "path": {
+              "description": "Worktree directory the agent runs in, under `<data dir>/worktrees/`.",
+              "type": "string"
+            },
+            "repository_path": {
+              "description": "Checkout the worktree was created from (the repository top level).",
+              "type": "string"
+            },
+            "state": {
+              "$ref": "#/$defs/CleanupState"
+            }
+          },
+          "required": [
+            "repository_path",
+            "path",
+            "branch",
+            "base_commit",
+            "state"
+          ],
+          "type": "object"
+        }
+      },
+      "$schema": "https://json-schema.org/draft/2020-12/schema",
+      "properties": {
+        "items": {
+          "items": {
+            "$ref": "#/$defs/AgentRun"
+          },
+          "type": "array"
+        }
+      },
+      "required": [
+        "items"
+      ],
+      "type": "object"
+    },
+    "annotations": {
+      "readOnlyHint": true,
+      "destructiveHint": false,
+      "idempotentHint": true,
+      "openWorldHint": false
+    }
+  },
+  {
+    "name": "list_projects",
+    "description": "List all projects of the user. Use to discover project ids before listing versions or tasks, or when the user asks what projects they have.",
+    "inputSchema": {
+      "properties": {},
+      "type": "object"
+    },
+    "outputSchema": {
+      "$defs": {
+        "Project": {
+          "properties": {
+            "created_at": {
+              "type": "string"
+            },
+            "description": {
+              "type": "string"
+            },
+            "id": {
+              "format": "int64",
+              "type": [
+                "integer",
+                "null"
+              ]
+            },
+            "name": {
+              "type": "string"
+            },
+            "working_dir": {
+              "description": "Absolute, normalized location of the project's workspace on disk.\nProjects created before the field existed keep `None`.",
+              "type": [
+                "string",
+                "null"
+              ]
+            }
+          },
+          "required": [
+            "id",
+            "name",
+            "description",
+            "created_at"
+          ],
+          "type": "object"
+        }
+      },
+      "$schema": "https://json-schema.org/draft/2020-12/schema",
+      "properties": {
+        "items": {
+          "items": {
+            "$ref": "#/$defs/Project"
+          },
+          "type": "array"
+        }
+      },
+      "required": [
+        "items"
+      ],
+      "type": "object"
+    },
+    "annotations": {
+      "readOnlyHint": true,
+      "destructiveHint": false,
+      "idempotentHint": true,
+      "openWorldHint": false
+    }
+  },
+  {
+    "name": "list_ready_tasks",
+    "description": "List the tasks ready to implement: todo tasks whose dependencies are all done, highest priority first, then lowest id. Same summary shape and pagination as list_tasks (limit, offset, total, has_more). Use to see what can be worked on now; use claim_next_task to take one.",
+    "inputSchema": {
+      "$schema": "https://json-schema.org/draft/2020-12/schema",
+      "properties": {
+        "include_description": {
+          "description": "Include each task's full description. Defaults to false.",
+          "type": [
+            "boolean",
+            "null"
+          ]
+        },
+        "limit": {
+          "description": "Maximum tasks to return. Defaults to 100; capped at 500.",
+          "format": "uint32",
+          "minimum": 0,
+          "type": [
+            "integer",
+            "null"
+          ]
+        },
+        "offset": {
+          "description": "Number of ready tasks to skip. Defaults to 0.",
+          "format": "uint32",
+          "minimum": 0,
+          "type": [
+            "integer",
+            "null"
+          ]
+        },
+        "project_id": {
+          "format": "int64",
+          "type": "integer"
+        },
+        "version_id": {
+          "description": "Restrict the list to one version of the project.",
+          "format": "int64",
+          "type": [
+            "integer",
+            "null"
+          ]
+        }
+      },
+      "required": [
+        "project_id"
+      ],
+      "type": "object"
+    },
+    "outputSchema": {
+      "$defs": {
+        "Status": {
+          "enum": [
+            "todo",
+            "in_progress",
+            "done"
+          ],
+          "type": "string"
+        },
+        "TaskSummary": {
+          "description": "Lightweight view of a task for listings: identity, state, timestamps and\ndependency counters. The description is included only on request.",
+          "properties": {
+            "blocks_count": {
+              "description": "Tasks waiting for this one.",
+              "format": "uint32",
+              "minimum": 0,
+              "type": "integer"
+            },
+            "completed_at": {
+              "type": [
+                "string",
+                "null"
+              ]
+            },
+            "created_at": {
+              "type": "string"
+            },
+            "depends_on_count": {
+              "description": "Tasks this one waits for.",
+              "format": "uint32",
+              "minimum": 0,
+              "type": "integer"
+            },
+            "description": {
+              "type": [
+                "string",
+                "null"
+              ]
+            },
+            "id": {
+              "format": "int64",
+              "type": [
+                "integer",
+                "null"
+              ]
+            },
+            "name": {
+              "type": "string"
+            },
+            "priority": {
+              "description": "Priority: 1 = Low, 2 = Medium, 3 = High.",
+              "enum": [
+                1,
+                2,
+                3
+              ],
+              "maximum": 3,
+              "minimum": 1,
+              "type": "integer"
+            },
+            "project_id": {
+              "format": "int64",
+              "type": "integer"
+            },
+            "status": {
+              "$ref": "#/$defs/Status"
+            },
+            "version_id": {
+              "format": "int64",
+              "type": "integer"
+            }
+          },
+          "required": [
+            "id",
+            "project_id",
+            "version_id",
+            "name",
+            "status",
+            "priority",
+            "created_at",
+            "completed_at",
+            "depends_on_count",
+            "blocks_count"
+          ],
+          "type": "object"
+        }
+      },
+      "$schema": "https://json-schema.org/draft/2020-12/schema",
+      "properties": {
+        "has_more": {
+          "type": "boolean"
+        },
+        "limit": {
+          "format": "uint32",
+          "minimum": 0,
+          "type": "integer"
+        },
+        "offset": {
+          "format": "uint32",
+          "minimum": 0,
+          "type": "integer"
+        },
+        "tasks": {
+          "items": {
+            "$ref": "#/$defs/TaskSummary"
+          },
+          "type": "array"
+        },
+        "total": {
+          "format": "uint64",
+          "minimum": 0,
+          "type": "integer"
+        }
+      },
+      "required": [
+        "tasks",
+        "total",
+        "limit",
+        "offset",
+        "has_more"
+      ],
+      "type": "object"
+    },
+    "annotations": {
+      "readOnlyHint": true,
+      "destructiveHint": false,
+      "idempotentHint": true,
+      "openWorldHint": false
+    }
+  },
+  {
+    "name": "list_task_notes",
+    "description": "List the notes of a task, newest first. Results are paginated: use limit (default 100, max 500) and offset, and check has_more/total to fetch older notes. Use to read progress updates, decisions, context and reminders before continuing work on it.",
+    "inputSchema": {
+      "$schema": "https://json-schema.org/draft/2020-12/schema",
+      "properties": {
+        "limit": {
+          "description": "Maximum notes to return. Defaults to 100; capped at 500.",
+          "format": "uint32",
+          "minimum": 0,
+          "type": [
+            "integer",
+            "null"
+          ]
+        },
+        "offset": {
+          "description": "Number of notes to skip, newest first. Defaults to 0.",
+          "format": "uint32",
+          "minimum": 0,
+          "type": [
+            "integer",
+            "null"
+          ]
+        },
+        "task_id": {
+          "format": "int64",
+          "type": "integer"
+        }
+      },
+      "required": [
+        "task_id"
+      ],
+      "type": "object"
+    },
+    "outputSchema": {
+      "$defs": {
+        "TaskNote": {
+          "properties": {
+            "content": {
+              "type": "string"
+            },
+            "created_at": {
+              "type": "string"
+            },
+            "id": {
+              "format": "int64",
+              "type": [
+                "integer",
+                "null"
+              ]
+            },
+            "task_id": {
+              "format": "int64",
+              "type": "integer"
+            }
+          },
+          "required": [
+            "id",
+            "task_id",
+            "content",
+            "created_at"
+          ],
+          "type": "object"
+        }
+      },
+      "$schema": "https://json-schema.org/draft/2020-12/schema",
+      "properties": {
+        "has_more": {
+          "type": "boolean"
+        },
+        "limit": {
+          "format": "uint32",
+          "minimum": 0,
+          "type": "integer"
+        },
+        "notes": {
+          "items": {
+            "$ref": "#/$defs/TaskNote"
+          },
+          "type": "array"
+        },
+        "offset": {
+          "format": "uint32",
+          "minimum": 0,
+          "type": "integer"
+        },
+        "total": {
+          "format": "uint64",
+          "minimum": 0,
+          "type": "integer"
+        }
+      },
+      "required": [
+        "notes",
+        "total",
+        "limit",
+        "offset",
+        "has_more"
+      ],
+      "type": "object"
+    },
+    "annotations": {
+      "readOnlyHint": true,
+      "destructiveHint": false,
+      "idempotentHint": true,
+      "openWorldHint": false
+    }
+  },
+  {
+    "name": "list_tasks",
+    "description": "List tasks for a project. Filters, all optional and combinable: version_id (see list_versions), status (todo, in_progress, done), priority (Low, Medium, High), query (case-insensitive text found in the name, description or notes), ids (up to 500 task ids), only_ready (todo with every dependency done) or only_blocked (waiting for an unfinished dependency), and updated_or_created_since (tasks created, completed or noted at or after a UTC time, YYYY-MM-DD or YYYY-MM-DD HH:MM:SS). Each task comes as a light summary (id, names, status, priority, timestamps, depends_on_count and blocks_count); set include_description to true to add the full description, or call get_task for one task. Results are paginated: use limit (default 100, max 500) and offset, and check has_more/total to fetch the next page. Use when the user asks about their tasks, to-dos, pending work or progress, to search for a topic, or to pick the next task to work on.",
+    "inputSchema": {
+      "$defs": {
+        "PriorityParam": {
+          "description": "Priority as accepted by MCP tools. Serialized as a plain string enum\n(`\"Low\"`, `\"Medium\"`, `\"High\"`) so the generated input schema is a\nnon-nullable string enum that clients can rely on. Defaults to Medium.",
+          "enum": [
+            "Low",
+            "Medium",
+            "High"
+          ],
+          "type": "string"
+        },
+        "Status": {
+          "enum": [
+            "todo",
+            "in_progress",
+            "done"
+          ],
+          "type": "string"
+        }
+      },
+      "$schema": "https://json-schema.org/draft/2020-12/schema",
+      "properties": {
+        "ids": {
+          "description": "Only the tasks with these ids (at most 500).",
+          "items": {
+            "format": "int64",
+            "type": "integer"
+          },
+          "type": [
+            "array",
+            "null"
+          ]
+        },
+        "include_description": {
+          "description": "Include each task's full description (Context, Requirements, Benefits).\nDefaults to false: listings return a light summary; use get_task for one task's detail.",
+          "type": [
+            "boolean",
+            "null"
+          ]
+        },
+        "limit": {
+          "description": "Maximum tasks to return. Defaults to 100; capped at 500.",
+          "format": "uint32",
+          "minimum": 0,
+          "type": [
+            "integer",
+            "null"
+          ]
+        },
+        "offset": {
+          "description": "Number of matching tasks to skip. Defaults to 0.",
+          "format": "uint32",
+          "minimum": 0,
+          "type": [
+            "integer",
+            "null"
+          ]
+        },
+        "only_blocked": {
+          "description": "Only tasks with at least one dependency that is not done yet. Cannot be combined with only_ready.",
+          "type": [
+            "boolean",
+            "null"
+          ]
+        },
+        "only_ready": {
+          "description": "Only tasks ready to implement: todo, with every dependency done.",
+          "type": [
+            "boolean",
+            "null"
+          ]
+        },
+        "priority": {
+          "anyOf": [
+            {
+              "$ref": "#/$defs/PriorityParam"
+            },
+            {
+              "type": "null"
+            }
+          ]
+        },
+        "project_id": {
+          "format": "int64",
+          "type": "integer"
+        },
+        "query": {
+          "description": "Case-insensitive text searched in the name, the description and the notes of each task.",
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "status": {
+          "anyOf": [
+            {
+              "$ref": "#/$defs/Status"
+            },
+            {
+              "type": "null"
+            }
+          ]
+        },
+        "updated_or_created_since": {
+          "description": "Only tasks created, completed or noted at or after this UTC time, as `YYYY-MM-DD` (midnight) or `YYYY-MM-DD HH:MM:SS`.",
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "version_id": {
+          "description": "Restrict the list to one version of the project.",
+          "format": "int64",
+          "type": [
+            "integer",
+            "null"
+          ]
+        }
+      },
+      "required": [
+        "project_id"
+      ],
+      "type": "object"
+    },
+    "outputSchema": {
+      "$defs": {
+        "Status": {
+          "enum": [
+            "todo",
+            "in_progress",
+            "done"
+          ],
+          "type": "string"
+        },
+        "TaskSummary": {
+          "description": "Lightweight view of a task for listings: identity, state, timestamps and\ndependency counters. The description is included only on request.",
+          "properties": {
+            "blocks_count": {
+              "description": "Tasks waiting for this one.",
+              "format": "uint32",
+              "minimum": 0,
+              "type": "integer"
+            },
+            "completed_at": {
+              "type": [
+                "string",
+                "null"
+              ]
+            },
+            "created_at": {
+              "type": "string"
+            },
+            "depends_on_count": {
+              "description": "Tasks this one waits for.",
+              "format": "uint32",
+              "minimum": 0,
+              "type": "integer"
+            },
+            "description": {
+              "type": [
+                "string",
+                "null"
+              ]
+            },
+            "id": {
+              "format": "int64",
+              "type": [
+                "integer",
+                "null"
+              ]
+            },
+            "name": {
+              "type": "string"
+            },
+            "priority": {
+              "description": "Priority: 1 = Low, 2 = Medium, 3 = High.",
+              "enum": [
+                1,
+                2,
+                3
+              ],
+              "maximum": 3,
+              "minimum": 1,
+              "type": "integer"
+            },
+            "project_id": {
+              "format": "int64",
+              "type": "integer"
+            },
+            "status": {
+              "$ref": "#/$defs/Status"
+            },
+            "version_id": {
+              "format": "int64",
+              "type": "integer"
+            }
+          },
+          "required": [
+            "id",
+            "project_id",
+            "version_id",
+            "name",
+            "status",
+            "priority",
+            "created_at",
+            "completed_at",
+            "depends_on_count",
+            "blocks_count"
+          ],
+          "type": "object"
+        }
+      },
+      "$schema": "https://json-schema.org/draft/2020-12/schema",
+      "properties": {
+        "has_more": {
+          "type": "boolean"
+        },
+        "limit": {
+          "format": "uint32",
+          "minimum": 0,
+          "type": "integer"
+        },
+        "offset": {
+          "format": "uint32",
+          "minimum": 0,
+          "type": "integer"
+        },
+        "tasks": {
+          "items": {
+            "$ref": "#/$defs/TaskSummary"
+          },
+          "type": "array"
+        },
+        "total": {
+          "format": "uint64",
+          "minimum": 0,
+          "type": "integer"
+        }
+      },
+      "required": [
+        "tasks",
+        "total",
+        "limit",
+        "offset",
+        "has_more"
+      ],
+      "type": "object"
+    },
+    "annotations": {
+      "readOnlyHint": true,
+      "destructiveHint": false,
+      "idempotentHint": true,
+      "openWorldHint": false
+    }
+  },
+  {
+    "name": "list_version_summaries",
+    "description": "List the summaries of a version, newest first. Each entry is a light view (id, version_id, generated_at, created_at and a short excerpt of the prose) without the JSON snapshot, so a listing stays small; call read_version_summary for the full prose and frozen snapshot. Results are paginated: use limit (default 100, max 500) and offset, and check has_more/total to fetch the next page. A version holds at most one summary; after compaction its tasks live only in the summary snapshot. Use to review what was frozen.",
+    "inputSchema": {
+      "$schema": "https://json-schema.org/draft/2020-12/schema",
+      "properties": {
+        "limit": {
+          "description": "Maximum summaries to return. Defaults to 100; capped at 500.",
+          "format": "uint32",
+          "minimum": 0,
+          "type": [
+            "integer",
+            "null"
+          ]
+        },
+        "offset": {
+          "description": "Number of summaries to skip, newest first. Defaults to 0.",
+          "format": "uint32",
+          "minimum": 0,
+          "type": [
+            "integer",
+            "null"
+          ]
+        },
+        "version_id": {
+          "format": "int64",
+          "type": "integer"
+        }
+      },
+      "required": [
+        "version_id"
+      ],
+      "type": "object"
+    },
+    "outputSchema": {
+      "$defs": {
+        "SummaryInfo": {
+          "description": "Lightweight view of a summary for listings: identity, dates and a short\nexcerpt, never the `snapshot_json`, which can approach the response limit.",
+          "properties": {
+            "created_at": {
+              "type": "string"
+            },
+            "generated_at": {
+              "type": "string"
+            },
+            "id": {
+              "format": "int64",
+              "type": [
+                "integer",
+                "null"
+              ]
+            },
+            "summary_excerpt": {
+              "description": "First [`SUMMARY_EXCERPT_CHARS`] characters of the prose, with `…` when\nit was cut.",
+              "type": "string"
+            },
+            "summary_truncated": {
+              "description": "True when the summary is longer than the excerpt.",
+              "type": "boolean"
+            },
+            "version_id": {
+              "format": "int64",
+              "type": "integer"
+            }
+          },
+          "required": [
+            "id",
+            "version_id",
+            "summary_excerpt",
+            "summary_truncated",
+            "generated_at",
+            "created_at"
+          ],
+          "type": "object"
+        }
+      },
+      "$schema": "https://json-schema.org/draft/2020-12/schema",
+      "properties": {
+        "has_more": {
+          "type": "boolean"
+        },
+        "limit": {
+          "format": "uint32",
+          "minimum": 0,
+          "type": "integer"
+        },
+        "offset": {
+          "format": "uint32",
+          "minimum": 0,
+          "type": "integer"
+        },
+        "summaries": {
+          "items": {
+            "$ref": "#/$defs/SummaryInfo"
+          },
+          "type": "array"
+        },
+        "total": {
+          "format": "uint64",
+          "minimum": 0,
+          "type": "integer"
+        }
+      },
+      "required": [
+        "summaries",
+        "total",
+        "limit",
+        "offset",
+        "has_more"
+      ],
+      "type": "object"
+    },
+    "annotations": {
+      "readOnlyHint": true,
+      "destructiveHint": false,
+      "idempotentHint": true,
+      "openWorldHint": false
+    }
+  },
+  {
+    "name": "list_versions",
+    "description": "List the versions (release lines) of a project, open ones first, then backlog, then released. Use to find the version_id that tasks must be created in, or to check which versions are active or released.",
+    "inputSchema": {
+      "$schema": "https://json-schema.org/draft/2020-12/schema",
+      "properties": {
+        "project_id": {
+          "format": "int64",
+          "type": "integer"
+        }
+      },
+      "required": [
+        "project_id"
+      ],
+      "type": "object"
+    },
+    "outputSchema": {
+      "$defs": {
+        "Version": {
+          "properties": {
+            "created_at": {
+              "type": "string"
+            },
+            "description": {
+              "type": "string"
+            },
+            "id": {
+              "format": "int64",
+              "type": [
+                "integer",
+                "null"
+              ]
+            },
+            "name": {
+              "type": "string"
+            },
+            "project_id": {
+              "format": "int64",
+              "type": "integer"
+            },
+            "status": {
+              "$ref": "#/$defs/VersionStatus"
+            }
+          },
+          "required": [
+            "id",
+            "project_id",
+            "name",
+            "description",
+            "status",
+            "created_at"
+          ],
+          "type": "object"
+        },
+        "VersionStatus": {
+          "enum": [
+            "backlog",
+            "open",
+            "released"
+          ],
+          "type": "string"
+        }
+      },
+      "$schema": "https://json-schema.org/draft/2020-12/schema",
+      "properties": {
+        "items": {
+          "items": {
+            "$ref": "#/$defs/Version"
+          },
+          "type": "array"
+        }
+      },
+      "required": [
+        "items"
+      ],
+      "type": "object"
+    },
+    "annotations": {
+      "readOnlyHint": true,
+      "destructiveHint": false,
+      "idempotentHint": true,
+      "openWorldHint": false
+    }
+  },
+  {
+    "name": "move_task",
+    "description": "Move a task to another version of its own project. Only the version changes: notes, status, priority and dates stay. Moving to the current version is a no-op. Fails if the target version belongs to another project, or if the task has dependencies or dependents: they must stay within one version, so clear them first with set_task_dependencies. Returns the updated task.",
+    "inputSchema": {
+      "$schema": "https://json-schema.org/draft/2020-12/schema",
+      "properties": {
+        "task_id": {
+          "format": "int64",
+          "type": "integer"
+        },
+        "version_id": {
+          "description": "Version of the same project the task moves to.",
+          "format": "int64",
+          "type": "integer"
+        }
+      },
+      "required": [
+        "task_id",
+        "version_id"
+      ],
+      "type": "object"
+    },
+    "outputSchema": {
+      "$defs": {
+        "Status": {
+          "enum": [
+            "todo",
+            "in_progress",
+            "done"
+          ],
+          "type": "string"
+        }
+      },
+      "$schema": "https://json-schema.org/draft/2020-12/schema",
+      "properties": {
+        "completed_at": {
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "created_at": {
+          "type": "string"
+        },
+        "description": {
+          "type": "string"
+        },
+        "id": {
+          "format": "int64",
+          "type": [
+            "integer",
+            "null"
+          ]
+        },
+        "name": {
+          "type": "string"
+        },
+        "priority": {
+          "description": "Priority: 1 = Low, 2 = Medium, 3 = High.",
+          "enum": [
+            1,
+            2,
+            3
+          ],
+          "maximum": 3,
+          "minimum": 1,
+          "type": "integer"
+        },
+        "project_id": {
+          "format": "int64",
+          "type": "integer"
+        },
+        "status": {
+          "$ref": "#/$defs/Status"
+        },
+        "version_id": {
+          "format": "int64",
+          "type": "integer"
+        }
+      },
+      "required": [
+        "id",
+        "project_id",
+        "version_id",
+        "name",
+        "description",
+        "status",
+        "priority",
+        "created_at",
+        "completed_at"
+      ],
+      "type": "object"
+    },
+    "annotations": {
+      "readOnlyHint": false,
+      "destructiveHint": true,
+      "idempotentHint": true,
+      "openWorldHint": false
+    }
+  },
+  {
+    "name": "preview_compact_version",
+    "description": "Preview the JSON snapshot that compact_version would freeze for a version, without changing anything. Includes the version, its done tasks (todo tasks are not frozen), their notes and dependencies, plus the previous summary when recompacting. Use before compact_version to review what will be persisted.",
+    "inputSchema": {
+      "$schema": "https://json-schema.org/draft/2020-12/schema",
+      "properties": {
+        "version_id": {
+          "format": "int64",
+          "type": "integer"
+        }
+      },
+      "required": [
+        "version_id"
+      ],
+      "type": "object"
+    },
+    "outputSchema": {
+      "$defs": {
+        "Status": {
+          "enum": [
+            "todo",
+            "in_progress",
+            "done"
+          ],
+          "type": "string"
+        },
+        "Task": {
+          "properties": {
+            "completed_at": {
+              "type": [
+                "string",
+                "null"
+              ]
+            },
+            "created_at": {
+              "type": "string"
+            },
+            "description": {
+              "type": "string"
+            },
+            "id": {
+              "format": "int64",
+              "type": [
+                "integer",
+                "null"
+              ]
+            },
+            "name": {
+              "type": "string"
+            },
+            "priority": {
+              "description": "Priority: 1 = Low, 2 = Medium, 3 = High.",
+              "enum": [
+                1,
+                2,
+                3
+              ],
+              "maximum": 3,
+              "minimum": 1,
+              "type": "integer"
+            },
+            "project_id": {
+              "format": "int64",
+              "type": "integer"
+            },
+            "status": {
+              "$ref": "#/$defs/Status"
+            },
+            "version_id": {
+              "format": "int64",
+              "type": "integer"
+            }
+          },
+          "required": [
+            "id",
+            "project_id",
+            "version_id",
+            "name",
+            "description",
+            "status",
+            "priority",
+            "created_at",
+            "completed_at"
+          ],
+          "type": "object"
+        },
+        "TaskDependency": {
+          "properties": {
+            "depends_on_id": {
+              "format": "int64",
+              "type": "integer"
+            },
+            "task_id": {
+              "format": "int64",
+              "type": "integer"
+            }
+          },
+          "required": [
+            "task_id",
+            "depends_on_id"
+          ],
+          "type": "object"
+        },
+        "TaskNote": {
+          "properties": {
+            "content": {
+              "type": "string"
+            },
+            "created_at": {
+              "type": "string"
+            },
+            "id": {
+              "format": "int64",
+              "type": [
+                "integer",
+                "null"
+              ]
+            },
+            "task_id": {
+              "format": "int64",
+              "type": "integer"
+            }
+          },
+          "required": [
+            "id",
+            "task_id",
+            "content",
+            "created_at"
+          ],
+          "type": "object"
+        },
+        "Version": {
+          "properties": {
+            "created_at": {
+              "type": "string"
+            },
+            "description": {
+              "type": "string"
+            },
+            "id": {
+              "format": "int64",
+              "type": [
+                "integer",
+                "null"
+              ]
+            },
+            "name": {
+              "type": "string"
+            },
+            "project_id": {
+              "format": "int64",
+              "type": "integer"
+            },
+            "status": {
+              "$ref": "#/$defs/VersionStatus"
+            }
+          },
+          "required": [
+            "id",
+            "project_id",
+            "name",
+            "description",
+            "status",
+            "created_at"
+          ],
+          "type": "object"
+        },
+        "VersionStatus": {
+          "enum": [
+            "backlog",
+            "open",
+            "released"
+          ],
+          "type": "string"
+        },
+        "VersionSummary": {
+          "description": "Frozen summary of a compacted version.\n\nA version may hold at most one summary (`UNIQUE(version_id)`): once it is\ncompacted, its tasks live only inside `snapshot_json` and the human readable\nprose is kept in `summary`.",
+          "properties": {
+            "created_at": {
+              "type": "string"
+            },
+            "generated_at": {
+              "type": "string"
+            },
+            "id": {
+              "format": "int64",
+              "type": [
+                "integer",
+                "null"
+              ]
+            },
+            "snapshot_json": {
+              "type": "string"
+            },
+            "summary": {
+              "type": "string"
+            },
+            "version_id": {
+              "format": "int64",
+              "type": "integer"
+            }
+          },
+          "required": [
+            "id",
+            "version_id",
+            "summary",
+            "snapshot_json",
+            "generated_at",
+            "created_at"
+          ],
+          "type": "object"
+        }
+      },
+      "$schema": "https://json-schema.org/draft/2020-12/schema",
+      "properties": {
+        "dependencies": {
+          "items": {
+            "$ref": "#/$defs/TaskDependency"
+          },
+          "type": "array"
+        },
+        "notes": {
+          "items": {
+            "$ref": "#/$defs/TaskNote"
+          },
+          "type": "array"
+        },
+        "previous_summary": {
+          "anyOf": [
+            {
+              "$ref": "#/$defs/VersionSummary"
+            },
+            {
+              "type": "null"
+            }
+          ]
+        },
+        "tasks": {
+          "items": {
+            "$ref": "#/$defs/Task"
+          },
+          "type": "array"
+        },
+        "version": {
+          "$ref": "#/$defs/Version"
+        }
+      },
+      "required": [
+        "version",
+        "previous_summary",
+        "tasks",
+        "notes",
+        "dependencies"
+      ],
+      "type": "object"
+    },
+    "annotations": {
+      "readOnlyHint": true,
+      "destructiveHint": false,
+      "idempotentHint": true,
+      "openWorldHint": false
+    }
+  },
+  {
+    "name": "read_version_summary",
+    "description": "Read one version summary by id, restricted to the given version. Returns the summary prose plus its frozen snapshot JSON. Use to inspect what a compacted version contained.",
+    "inputSchema": {
+      "$schema": "https://json-schema.org/draft/2020-12/schema",
+      "properties": {
+        "summary_id": {
+          "format": "int64",
+          "type": "integer"
+        },
+        "version_id": {
+          "format": "int64",
+          "type": "integer"
+        }
+      },
+      "required": [
+        "version_id",
+        "summary_id"
+      ],
+      "type": "object"
+    },
+    "outputSchema": {
+      "$schema": "https://json-schema.org/draft/2020-12/schema",
+      "properties": {
+        "created_at": {
+          "type": "string"
+        },
+        "generated_at": {
+          "type": "string"
+        },
+        "id": {
+          "format": "int64",
+          "type": [
+            "integer",
+            "null"
+          ]
+        },
+        "snapshot_json": {
+          "type": "string"
+        },
+        "summary": {
+          "type": "string"
+        },
+        "version_id": {
+          "format": "int64",
+          "type": "integer"
+        }
+      },
+      "required": [
+        "id",
+        "version_id",
+        "summary",
+        "snapshot_json",
+        "generated_at",
+        "created_at"
+      ],
+      "type": "object"
+    },
+    "annotations": {
+      "readOnlyHint": true,
+      "destructiveHint": false,
+      "idempotentHint": true,
+      "openWorldHint": false
+    }
+  },
+  {
+    "name": "remove_task_dependency",
+    "description": "Remove a dependency between two tasks. The task_id depends on depends_on_id.",
+    "inputSchema": {
+      "$schema": "https://json-schema.org/draft/2020-12/schema",
+      "properties": {
+        "depends_on_id": {
+          "format": "int64",
+          "type": "integer"
+        },
+        "task_id": {
+          "format": "int64",
+          "type": "integer"
+        }
+      },
+      "required": [
+        "task_id",
+        "depends_on_id"
+      ],
+      "type": "object"
+    },
+    "outputSchema": {
+      "$schema": "https://json-schema.org/draft/2020-12/schema",
+      "properties": {
+        "depends_on_id": {
+          "format": "int64",
+          "type": "integer"
+        },
+        "task_id": {
+          "format": "int64",
+          "type": "integer"
+        }
+      },
+      "required": [
+        "task_id",
+        "depends_on_id"
+      ],
+      "type": "object"
+    },
+    "annotations": {
+      "readOnlyHint": false,
+      "destructiveHint": true,
+      "idempotentHint": true,
+      "openWorldHint": false
+    }
+  },
+  {
+    "name": "set_task_dependencies",
+    "description": "Set the complete list of tasks that a task depends on, replacing the current list in one atomic operation. Prefer this over add/remove when changing several dependencies. Pass an empty list to clear them. Rejects self-dependencies, cycles and tasks from another version; on error nothing is changed. Returns the resulting depends_on ids.",
+    "inputSchema": {
+      "$schema": "https://json-schema.org/draft/2020-12/schema",
+      "properties": {
+        "depends_on_ids": {
+          "description": "Full new set of task ids that `task_id` depends on. Empty clears them.",
+          "items": {
+            "format": "int64",
+            "type": "integer"
+          },
+          "type": "array"
+        },
+        "task_id": {
+          "format": "int64",
+          "type": "integer"
+        }
+      },
+      "required": [
+        "task_id",
+        "depends_on_ids"
+      ],
+      "type": "object"
+    },
+    "outputSchema": {
+      "$schema": "https://json-schema.org/draft/2020-12/schema",
+      "properties": {
+        "depends_on_ids": {
+          "items": {
+            "format": "int64",
+            "type": "integer"
+          },
+          "type": "array"
+        },
+        "task_id": {
+          "format": "int64",
+          "type": "integer"
+        }
+      },
+      "required": [
+        "task_id",
+        "depends_on_ids"
+      ],
+      "type": "object"
+    },
+    "annotations": {
+      "readOnlyHint": false,
+      "destructiveHint": true,
+      "idempotentHint": true,
+      "openWorldHint": false
+    }
+  },
+  {
+    "name": "update_project",
+    "description": "Rename a project and/or change its description or working directory. Requires the project id and a non-empty name. Omit description or working_dir to keep the current value; send an empty working_dir to clear it. Relative paths are rejected. Use to edit project metadata instead of editing the database.",
+    "inputSchema": {
+      "$schema": "https://json-schema.org/draft/2020-12/schema",
+      "properties": {
+        "description": {
+          "description": "New description. When omitted, the current description is kept.",
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "name": {
+          "type": "string"
+        },
+        "project_id": {
+          "format": "int64",
+          "type": "integer"
+        },
+        "working_dir": {
+          "description": "New working directory. Omit it to keep the current one; send an empty\nstring to clear it. Relative paths are rejected.",
+          "type": [
+            "string",
+            "null"
+          ]
+        }
+      },
+      "required": [
+        "project_id",
+        "name"
+      ],
+      "type": "object"
+    },
+    "outputSchema": {
+      "$schema": "https://json-schema.org/draft/2020-12/schema",
+      "properties": {
+        "created_at": {
+          "type": "string"
+        },
+        "description": {
+          "type": "string"
+        },
+        "id": {
+          "format": "int64",
+          "type": [
+            "integer",
+            "null"
+          ]
+        },
+        "name": {
+          "type": "string"
+        },
+        "working_dir": {
+          "description": "Absolute, normalized location of the project's workspace on disk.\nProjects created before the field existed keep `None`.",
+          "type": [
+            "string",
+            "null"
+          ]
+        }
+      },
+      "required": [
+        "id",
+        "name",
+        "description",
+        "created_at"
+      ],
+      "type": "object"
+    },
+    "annotations": {
+      "readOnlyHint": false,
+      "destructiveHint": true,
+      "idempotentHint": true,
+      "openWorldHint": false
+    }
+  },
+  {
+    "name": "update_task",
+    "description": "Edit an existing task: name and/or the context, requirements and benefits sections. Omitted fields keep their current value, so send only what changes. Status, priority and dependencies are not changed here (use update_task_status, update_task_priority and set_task_dependencies). Returns the updated task.",
+    "inputSchema": {
+      "$schema": "https://json-schema.org/draft/2020-12/schema",
+      "properties": {
+        "benefits": {
+          "description": "New benefits section. Omit to keep the current one.",
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "context": {
+          "description": "New context section. Omit to keep the current one.",
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "name": {
+          "description": "New name. Must not be blank when provided.",
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "requirements": {
+          "description": "New requirements section. Omit to keep the current one.",
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "task_id": {
+          "format": "int64",
+          "type": "integer"
+        }
+      },
+      "required": [
+        "task_id"
+      ],
+      "type": "object"
+    },
+    "outputSchema": {
+      "$defs": {
+        "Status": {
+          "enum": [
+            "todo",
+            "in_progress",
+            "done"
+          ],
+          "type": "string"
+        }
+      },
+      "$schema": "https://json-schema.org/draft/2020-12/schema",
+      "properties": {
+        "completed_at": {
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "created_at": {
+          "type": "string"
+        },
+        "description": {
+          "type": "string"
+        },
+        "id": {
+          "format": "int64",
+          "type": [
+            "integer",
+            "null"
+          ]
+        },
+        "name": {
+          "type": "string"
+        },
+        "priority": {
+          "description": "Priority: 1 = Low, 2 = Medium, 3 = High.",
+          "enum": [
+            1,
+            2,
+            3
+          ],
+          "maximum": 3,
+          "minimum": 1,
+          "type": "integer"
+        },
+        "project_id": {
+          "format": "int64",
+          "type": "integer"
+        },
+        "status": {
+          "$ref": "#/$defs/Status"
+        },
+        "version_id": {
+          "format": "int64",
+          "type": "integer"
+        }
+      },
+      "required": [
+        "id",
+        "project_id",
+        "version_id",
+        "name",
+        "description",
+        "status",
+        "priority",
+        "created_at",
+        "completed_at"
+      ],
+      "type": "object"
+    },
+    "annotations": {
+      "readOnlyHint": false,
+      "destructiveHint": true,
+      "idempotentHint": true,
+      "openWorldHint": false
+    }
+  },
+  {
+    "name": "update_task_priority",
+    "description": "Change the priority of an existing task to Low, Medium or High. Use to reprioritize work; prefer this over editing the database directly.",
+    "inputSchema": {
+      "$defs": {
+        "PriorityParam": {
+          "description": "Priority as accepted by MCP tools. Serialized as a plain string enum\n(`\"Low\"`, `\"Medium\"`, `\"High\"`) so the generated input schema is a\nnon-nullable string enum that clients can rely on. Defaults to Medium.",
+          "enum": [
+            "Low",
+            "Medium",
+            "High"
+          ],
+          "type": "string"
+        }
+      },
+      "$schema": "https://json-schema.org/draft/2020-12/schema",
+      "properties": {
+        "priority": {
+          "$ref": "#/$defs/PriorityParam"
+        },
+        "task_id": {
+          "format": "int64",
+          "type": "integer"
+        }
+      },
+      "required": [
+        "task_id",
+        "priority"
+      ],
+      "type": "object"
+    },
+    "outputSchema": {
+      "$defs": {
+        "Status": {
+          "enum": [
+            "todo",
+            "in_progress",
+            "done"
+          ],
+          "type": "string"
+        }
+      },
+      "$schema": "https://json-schema.org/draft/2020-12/schema",
+      "properties": {
+        "completed_at": {
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "created_at": {
+          "type": "string"
+        },
+        "description": {
+          "type": "string"
+        },
+        "id": {
+          "format": "int64",
+          "type": [
+            "integer",
+            "null"
+          ]
+        },
+        "name": {
+          "type": "string"
+        },
+        "priority": {
+          "description": "Priority: 1 = Low, 2 = Medium, 3 = High.",
+          "enum": [
+            1,
+            2,
+            3
+          ],
+          "maximum": 3,
+          "minimum": 1,
+          "type": "integer"
+        },
+        "project_id": {
+          "format": "int64",
+          "type": "integer"
+        },
+        "status": {
+          "$ref": "#/$defs/Status"
+        },
+        "version_id": {
+          "format": "int64",
+          "type": "integer"
+        }
+      },
+      "required": [
+        "id",
+        "project_id",
+        "version_id",
+        "name",
+        "description",
+        "status",
+        "priority",
+        "created_at",
+        "completed_at"
+      ],
+      "type": "object"
+    },
+    "annotations": {
+      "readOnlyHint": false,
+      "destructiveHint": true,
+      "idempotentHint": true,
+      "openWorldHint": false
+    }
+  },
+  {
+    "name": "update_task_status",
+    "description": "Change the status of a task to todo, in_progress or done. Call with in_progress when you start working on a task and with done when it is finished. Marking a task done fails with a validation error while it has incomplete dependencies; finish those first. An MCP server injected into a PMP ACP run rejects done for the task it is implementing with completion_requires_user, so the user validates the work; an external server gets task_has_active_run instead while PMP manages that task. Unknown task ids return task not found.",
+    "inputSchema": {
+      "$defs": {
+        "Status": {
+          "enum": [
+            "todo",
+            "in_progress",
+            "done"
+          ],
+          "type": "string"
+        }
+      },
+      "$schema": "https://json-schema.org/draft/2020-12/schema",
+      "properties": {
+        "status": {
+          "$ref": "#/$defs/Status"
+        },
+        "task_id": {
+          "format": "int64",
+          "type": "integer"
+        }
+      },
+      "required": [
+        "task_id",
+        "status"
+      ],
+      "type": "object"
+    },
+    "outputSchema": {
+      "$defs": {
+        "Status": {
+          "enum": [
+            "todo",
+            "in_progress",
+            "done"
+          ],
+          "type": "string"
+        }
+      },
+      "$schema": "https://json-schema.org/draft/2020-12/schema",
+      "properties": {
+        "completed_at": {
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "created_at": {
+          "type": "string"
+        },
+        "description": {
+          "type": "string"
+        },
+        "id": {
+          "format": "int64",
+          "type": [
+            "integer",
+            "null"
+          ]
+        },
+        "name": {
+          "type": "string"
+        },
+        "priority": {
+          "description": "Priority: 1 = Low, 2 = Medium, 3 = High.",
+          "enum": [
+            1,
+            2,
+            3
+          ],
+          "maximum": 3,
+          "minimum": 1,
+          "type": "integer"
+        },
+        "project_id": {
+          "format": "int64",
+          "type": "integer"
+        },
+        "status": {
+          "$ref": "#/$defs/Status"
+        },
+        "version_id": {
+          "format": "int64",
+          "type": "integer"
+        }
+      },
+      "required": [
+        "id",
+        "project_id",
+        "version_id",
+        "name",
+        "description",
+        "status",
+        "priority",
+        "created_at",
+        "completed_at"
+      ],
+      "type": "object"
+    },
+    "annotations": {
+      "readOnlyHint": false,
+      "destructiveHint": true,
+      "idempotentHint": true,
+      "openWorldHint": false
+    }
+  },
+  {
+    "name": "update_version",
+    "description": "Rename a version and/or change its description or status. Requires the version id and a non-empty name. Omit description or status to keep the current ones. Status is backlog, open or released. Fails when the name already exists in the same project. Use to edit version metadata instead of editing the database.",
+    "inputSchema": {
+      "$defs": {
+        "VersionStatus": {
+          "enum": [
+            "backlog",
+            "open",
+            "released"
+          ],
+          "type": "string"
+        }
+      },
+      "$schema": "https://json-schema.org/draft/2020-12/schema",
+      "properties": {
+        "description": {
+          "description": "New description. When omitted, the current description is kept.",
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "name": {
+          "description": "New name. Must not be blank.",
+          "type": "string"
+        },
+        "status": {
+          "anyOf": [
+            {
+              "$ref": "#/$defs/VersionStatus"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "description": "New status: `backlog`, `open` or `released`. When omitted, the current status is kept."
+        },
+        "version_id": {
+          "format": "int64",
+          "type": "integer"
+        }
+      },
+      "required": [
+        "version_id",
+        "name"
+      ],
+      "type": "object"
+    },
+    "outputSchema": {
+      "$defs": {
+        "VersionStatus": {
+          "enum": [
+            "backlog",
+            "open",
+            "released"
+          ],
+          "type": "string"
+        }
+      },
+      "$schema": "https://json-schema.org/draft/2020-12/schema",
+      "properties": {
+        "created_at": {
+          "type": "string"
+        },
+        "description": {
+          "type": "string"
+        },
+        "id": {
+          "format": "int64",
+          "type": [
+            "integer",
+            "null"
+          ]
+        },
+        "name": {
+          "type": "string"
+        },
+        "project_id": {
+          "format": "int64",
+          "type": "integer"
+        },
+        "status": {
+          "$ref": "#/$defs/VersionStatus"
+        }
+      },
+      "required": [
+        "id",
+        "project_id",
+        "name",
+        "description",
+        "status",
+        "created_at"
+      ],
+      "type": "object"
+    },
+    "annotations": {
+      "readOnlyHint": false,
+      "destructiveHint": true,
+      "idempotentHint": true,
+      "openWorldHint": false
+    }
+  }
+]

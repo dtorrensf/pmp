@@ -4,32 +4,57 @@ use std::sync::Arc;
 
 use anyhow::Context;
 use pmp::app::App;
+use pmp::config::Config;
 use pmp::db::sqlite::SqliteRepository;
+use pmp::paths::Paths;
 const HELP: &str = include_str!("../help.txt");
 
 #[tokio::main(flavor = "current_thread")]
 async fn main() -> anyhow::Result<()> {
     let args: Vec<String> = std::env::args().collect();
+    // Composition root: files and environment are read once, then injected.
+    let config = Config::load();
     match args.get(1).map(String::as_str) {
         Some("-v" | "--version") => println!("{}", env!("CARGO_PKG_VERSION")),
         Some("-h" | "--help") => println!("{}", HELP),
-        Some("mcp") => pmp::mcp::serve(open_repo()?).await?,
+        Some("doctor") => std::process::exit(pmp::doctor::run(&config)),
+        Some("config") => std::process::exit(pmp::config_cli::run(&args[2..])),
+        Some("agents") => std::process::exit(pmp::agents_cli::run(&config, &args[2..]).await),
+        Some("snapshot") => std::process::exit(pmp::snapshot_cli::run(&args[2..])),
+        Some("release-notes") => std::process::exit(pmp::release_cli::run(&args[2..])),
+        Some("task") => std::process::exit(pmp::task_cli::run(&config, &args[2..]).await),
+        Some("mcp") => {
+            let paths = Paths::discover()?;
+            pmp::logging::init(&config.logging, &paths.logs_dir);
+            pmp::mcp::serve(&args[2..], open_repo(&config, &paths)?, config.mcp.timeout).await?
+        }
         Some(arg) => {
             eprintln!("error: unknown argument '{}'\n\n{}", arg, HELP);
             std::process::exit(1);
         }
         None => {
-            let mut app = App::new(open_repo()?);
+            let paths = Paths::discover()?;
+            pmp::logging::init(&config.logging, &paths.logs_dir);
+            let mut app = App::new(open_repo(&config, &paths)?);
+            app.set_default_working_dir(
+                std::env::current_dir()
+                    .ok()
+                    .map(|dir| dir.to_string_lossy().into_owned()),
+            );
             app.set_pending_update(pmp::update::spawn_check(env!("CARGO_PKG_VERSION")));
-            pmp::tui::run(app)?
+            app.set_runs_dir(paths.data_dir.join("runs"));
+            app.set_worktrees_dir(paths.worktrees_dir.clone());
+            app.set_data_dir(paths.data_dir.clone());
+            pmp::tui::run(app, &config).await?
         }
     }
     Ok(())
 }
 
-fn open_repo() -> anyhow::Result<Arc<SqliteRepository>> {
-    let data_dir = dirs::data_dir().context("locate data directory")?;
-    let db_path = data_dir.join("pmp").join("pmp.db");
-    std::fs::create_dir_all(db_path.parent().unwrap())?;
-    Ok(Arc::new(SqliteRepository::open(&db_path)?))
+fn open_repo(config: &Config, paths: &Paths) -> anyhow::Result<Arc<SqliteRepository>> {
+    paths.ensure_data_dir().context("create data directory")?;
+    Ok(Arc::new(SqliteRepository::open_with(
+        &paths.db_path,
+        config.database.busy,
+    )?))
 }

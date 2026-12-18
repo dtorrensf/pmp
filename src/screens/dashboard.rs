@@ -12,26 +12,27 @@ use ratatui::{
 };
 use unicode_width::UnicodeWidthStr;
 
+use crate::application;
+use crate::application::stats::{
+    ACTIVITY_DAYS, completion_percentage, completions_per_day, percent, today_epoch_day,
+};
 use crate::db::repository::Repository;
 use crate::domain::project::Project;
 use crate::domain::task::{Status, Task};
 use crate::domain::version::Version;
-use crate::screens::components::activity::{ACTIVITY_DAYS, completions_per_day, today_epoch_day};
+use crate::screens::UiContext;
 use crate::screens::components::confirm_dialog::{ConfirmDialog, ConfirmState};
 use crate::screens::components::empty_state::EmptyState;
-use crate::screens::components::glyphs;
 use crate::screens::components::help::{self, HelpSection};
 use crate::screens::components::keys::key;
 use crate::screens::components::list_navigation::move_selection;
 use crate::screens::components::motion::Tween;
-use crate::screens::components::progress::{completion_percentage, percent};
 use crate::screens::components::scroll::{
     ListScroll, TextScroll, list_rows, render_list_scrollbar, wrapped_line_count,
 };
 use crate::screens::components::stacked_bar::{
     STATUS_ROW_OVERHEAD, stacked_bar_spans, status_counts, status_rows,
 };
-use crate::screens::components::theme::{status_style, version_status_style};
 use crate::screens::{AUTO_REFRESH_INTERVAL, Action, Component, Screen};
 
 /// Width, in cells, of the stacked progress bar of each version.
@@ -60,7 +61,7 @@ impl VersionRow {
     /// One list line: name, stacked bar, percentage and counts per status, e.g.
     /// `v0.1.0 [Open]  ██████████ (100%)  todo(0) in-progress(0) done(1)`.
     /// `name_width` pads the name column so the bars line up across rows.
-    pub fn line(&self, name_width: usize) -> Line<'static> {
+    pub fn line(&self, name_width: usize, ui: &UiContext) -> Line<'static> {
         let parts = [
             ("todo", self.todo, Status::Todo),
             ("in-progress", self.in_progress, Status::InProgress),
@@ -69,13 +70,14 @@ impl VersionRow {
         let mut spans = vec![
             Span::styled(
                 pad_display(&self.name_column(), name_width),
-                version_status_style(self.version.status),
+                ui.version_status_style(self.version.status),
             ),
             Span::raw("  "),
         ];
         spans.extend(stacked_bar_spans(
             [self.todo, self.in_progress, self.done],
             VERSION_BAR_WIDTH,
+            ui,
         ));
         spans.push(Span::raw(format!(" ({}%)  ", self.percentage)));
         for (i, (label, count, status)) in parts.iter().enumerate() {
@@ -84,7 +86,7 @@ impl VersionRow {
             }
             spans.push(Span::styled(
                 format!("{label}({count})"),
-                status_style(*status),
+                ui.status_style(*status),
             ));
         }
         Line::from(spans)
@@ -177,9 +179,12 @@ impl ProjectDashboard {
     }
 
     fn load(&mut self) -> anyhow::Result<()> {
-        self.project = Some(self.repo.get_project(self.project_id)?);
-        self.all_tasks = self.repo.list_tasks_by_project(self.project_id)?;
-        let versions = self.repo.list_versions_by_project(self.project_id)?;
+        self.project = Some(application::projects::get(
+            self.repo.as_ref(),
+            self.project_id,
+        )?);
+        self.all_tasks = application::tasks::list_by_project(self.repo.as_ref(), self.project_id)?;
+        let versions = application::versions::list(self.repo.as_ref(), self.project_id)?;
         self.versions = versions
             .into_iter()
             .map(|version| {
@@ -225,8 +230,8 @@ impl Component for ProjectDashboard {
         self.load()
     }
 
-    fn tick(&mut self) {
-        self.gauge.set(self.gauge_ratio());
+    fn tick(&mut self, ui: &UiContext) {
+        self.gauge.set(self.gauge_ratio(), ui.motion());
     }
 
     fn help_sections(&self) -> Vec<HelpSection> {
@@ -331,7 +336,7 @@ impl Component for ProjectDashboard {
         }
     }
 
-    fn render(&self, frame: &mut Frame, area: Rect) {
+    fn render(&self, frame: &mut Frame, area: Rect, ui: &UiContext) {
         let project_name = self
             .project
             .as_ref()
@@ -343,6 +348,7 @@ impl Component for ProjectDashboard {
             .as_ref()
             .map(|p| p.description.as_str())
             .unwrap_or("");
+        let working_dir = self.project.as_ref().and_then(|p| p.working_dir.as_deref());
 
         let outer_block = Block::default()
             .title(project_name.to_string())
@@ -362,11 +368,22 @@ impl Component for ProjectDashboard {
 
         let desc_block = Block::default().borders(Borders::BOTTOM);
         let desc_inner = desc_block.inner(chunks[0]);
-        let desc_offset = self.description_scroll.sync(
-            wrapped_line_count(project_description, desc_inner.width),
-            desc_inner.height,
-        );
-        let desc = Paragraph::new(Text::from(project_description.to_string()))
+        let (desc_text, desc_lines) = match working_dir {
+            Some(dir) => (
+                Text::from(vec![
+                    Line::styled(dir.to_string(), ui.muted_style()),
+                    Line::raw(project_description.to_string()),
+                ]),
+                wrapped_line_count(dir, desc_inner.width)
+                    + wrapped_line_count(project_description, desc_inner.width),
+            ),
+            None => (
+                Text::from(project_description.to_string()),
+                wrapped_line_count(project_description, desc_inner.width),
+            ),
+        };
+        let desc_offset = self.description_scroll.sync(desc_lines, desc_inner.height);
+        let desc = Paragraph::new(desc_text)
             .block(desc_block)
             .wrap(Wrap { trim: true })
             .scroll((desc_offset, 0));
@@ -380,7 +397,7 @@ impl Component for ProjectDashboard {
         // the count, so narrow terminals shorten the bar, never the text.
         let bar_width = (status_inner.width as usize).saturating_sub(STATUS_ROW_OVERHEAD);
         frame.render_widget(
-            Paragraph::new(Text::from(status_rows(counts, bar_width))),
+            Paragraph::new(Text::from(status_rows(counts, bar_width, ui))),
             status_inner,
         );
 
@@ -389,7 +406,7 @@ impl Component for ProjectDashboard {
         let percentage = completion_percentage(&self.all_tasks);
         let gauge = Gauge::default()
             .block(Block::default().title("Progress").borders(Borders::ALL))
-            .ratio(self.gauge.value())
+            .ratio(self.gauge.value(ui.motion()))
             .use_unicode(true)
             .label(format!("{done}/{total} tasks ({percentage}%)"));
         // The activity sparkline sits beside the gauge when there is room.
@@ -404,35 +421,35 @@ impl Component for ProjectDashboard {
             let activity = Sparkline::default()
                 .block(Block::default().title("14 days").borders(Borders::ALL))
                 .data(counts)
-                .style(status_style(Status::Done));
+                .style(ui.status_style(Status::Done));
             frame.render_widget(activity, activity_area);
         } else {
             frame.render_widget(gauge, chunks[2]);
         }
 
-        self.render_versions(frame, chunks[3]);
+        self.render_versions(frame, chunks[3], ui);
     }
 }
 
 impl ProjectDashboard {
-    fn render_versions(&self, frame: &mut Frame, area: Rect) {
-        self.render_versions_list(frame, area);
+    fn render_versions(&self, frame: &mut Frame, area: Rect, ui: &UiContext) {
+        self.render_versions_list(frame, area, ui);
         // The list stays visible, dimmed, behind the confirmation modal, which
         // is centered on the whole screen rather than on the versions list.
         if let Some(dialog) = self.confirm_delete.dialog() {
-            dialog.render(frame, frame.area());
+            dialog.render(frame, frame.area(), ui);
         }
     }
 
-    fn render_versions_list(&self, frame: &mut Frame, area: Rect) {
+    fn render_versions_list(&self, frame: &mut Frame, area: Rect, ui: &UiContext) {
         let block = Block::default().title("Versions").borders(Borders::ALL);
         if self.versions.is_empty() {
             let inner = block.inner(area);
             frame.render_widget(block, area);
             EmptyState::new("No versions yet")
-                .with_icon(glyphs::glyphs().status_todo)
+                .with_icon(ui.status_icon(Status::Todo))
                 .with_hint("Press c to create one.")
-                .render(frame, inner);
+                .render(frame, inner, ui);
             return;
         }
         // Rows that fit inside the top and bottom borders.
@@ -440,7 +457,7 @@ impl ProjectDashboard {
         let range =
             self.versions_scroll
                 .visible_range(self.versions.len(), self.selected, row_height);
-        let lines = version_lines(&self.versions);
+        let lines = version_lines(&self.versions, ui);
         let items: Vec<ListItem> = lines[range.clone()]
             .iter()
             .enumerate()
@@ -449,7 +466,7 @@ impl ProjectDashboard {
                 // A marker in front of the selected version; the same width
                 // on the others keeps the columns aligned.
                 let marker = if i == self.selected {
-                    format!("{} ", glyphs::glyphs().selection)
+                    format!("{} ", ui.glyphs().selection)
                 } else {
                     "  ".to_string()
                 };
@@ -472,13 +489,13 @@ fn pad_display(text: &str, width: usize) -> String {
 
 /// Lines for the versions list. The name column is padded to the longest
 /// name so every bar starts at the same column.
-fn version_lines(rows: &[VersionRow]) -> Vec<Line<'static>> {
+fn version_lines(rows: &[VersionRow], ui: &UiContext) -> Vec<Line<'static>> {
     let name_width = rows
         .iter()
         .map(|row| row.name_column().width())
         .max()
         .unwrap_or(0);
-    rows.iter().map(|row| row.line(name_width)).collect()
+    rows.iter().map(|row| row.line(name_width, ui)).collect()
 }
 
 #[cfg(test)]
@@ -502,7 +519,7 @@ mod tests {
     fn setup_with_tasks() -> (Arc<StubRepository>, ProjectDashboard, i64) {
         let repo = Arc::new(StubRepository::default());
         let project_id = repo
-            .create_project("Alpha", "First project")
+            .create_project("Alpha", "First project", None)
             .unwrap()
             .id
             .unwrap();
@@ -536,11 +553,15 @@ mod tests {
         (repo, dashboard, project_id)
     }
 
+    fn ui() -> UiContext {
+        UiContext::default()
+    }
+
     fn render_text(dashboard: &ProjectDashboard) -> String {
         let backend = TestBackend::new(70, 30);
         let mut terminal = Terminal::new(backend).unwrap();
         terminal
-            .draw(|frame| dashboard.render(frame, frame.area()))
+            .draw(|frame| dashboard.render(frame, frame.area(), &ui()))
             .unwrap();
         buffer_to_string(terminal.backend().buffer())
     }
@@ -580,7 +601,7 @@ mod tests {
         let lines: Vec<String> = dashboard
             .versions()
             .iter()
-            .map(|row| plain(&row.line(0)))
+            .map(|row| plain(&row.line(0, &ui())))
             .collect();
         assert_eq!(
             lines[0],
@@ -607,14 +628,31 @@ mod tests {
     }
 
     #[test]
+    fn dashboard_shows_the_project_working_dir() {
+        let repo = Arc::new(StubRepository::default());
+        let project_id = repo
+            .create_project("Alpha", "First project", Some("/srv/repos/alpha"))
+            .unwrap()
+            .id
+            .unwrap();
+        let mut dashboard = ProjectDashboard::new(repo);
+        dashboard.set_project_id(project_id);
+        dashboard.init().unwrap();
+
+        let text = render_text(&dashboard);
+        assert!(text.contains("/srv/repos/alpha"), "{text}");
+        assert!(text.contains("First project"), "{text}");
+    }
+
+    #[test]
     fn version_without_tasks_shows_empty_bar() {
         let repo = Arc::new(StubRepository::default());
-        let project_id = repo.create_project("Empty", "").unwrap().id.unwrap();
+        let project_id = repo.create_project("Empty", "", None).unwrap().id.unwrap();
         let mut dashboard = ProjectDashboard::new(repo.clone());
         dashboard.set_project_id(project_id);
         dashboard.init().unwrap();
         assert_eq!(
-            plain(&dashboard.versions()[0].line(0)),
+            plain(&dashboard.versions()[0].line(0, &ui())),
             "v0 [Backlog]  ░░░░░░░░░░ (0%)  todo(0) in-progress(0) done(0)"
         );
     }
@@ -624,7 +662,7 @@ mod tests {
         let (repo, mut dashboard, project_id) = setup_with_tasks();
         repo.create_version(project_id, "v10.0.0-rc1", "").unwrap();
         dashboard.refresh().unwrap();
-        let columns: Vec<usize> = version_lines(dashboard.versions())
+        let columns: Vec<usize> = version_lines(dashboard.versions(), &ui())
             .iter()
             .map(|line| {
                 plain(line)
@@ -673,7 +711,7 @@ mod tests {
         let backend = TestBackend::new(12, 20);
         let mut terminal = Terminal::new(backend).unwrap();
         terminal
-            .draw(|frame| dashboard.render(frame, frame.area()))
+            .draw(|frame| dashboard.render(frame, frame.area(), &ui()))
             .unwrap();
     }
 
@@ -687,7 +725,7 @@ mod tests {
         let backend = TestBackend::new(40, 30);
         let mut terminal = Terminal::new(backend).unwrap();
         terminal
-            .draw(|frame| dashboard.render(frame, frame.area()))
+            .draw(|frame| dashboard.render(frame, frame.area(), &ui()))
             .unwrap();
         let narrow = buffer_to_string(terminal.backend().buffer());
         assert!(!narrow.contains("14 days"));
@@ -700,7 +738,7 @@ mod tests {
     #[test]
     fn gauge_shows_zero_percent_when_no_tasks() {
         let repo = Arc::new(StubRepository::default());
-        let project_id = repo.create_project("Empty", "").unwrap().id.unwrap();
+        let project_id = repo.create_project("Empty", "", None).unwrap().id.unwrap();
         let mut dashboard = ProjectDashboard::new(repo.clone());
         dashboard.set_project_id(project_id);
         dashboard.init().unwrap();
@@ -751,7 +789,7 @@ mod tests {
     #[test]
     fn v_does_nothing_without_versions() {
         let repo = Arc::new(StubRepository::default());
-        let project_id = repo.create_project("Empty", "").unwrap().id.unwrap();
+        let project_id = repo.create_project("Empty", "", None).unwrap().id.unwrap();
         let mut dashboard = ProjectDashboard::new(repo.clone());
         dashboard.set_project_id(project_id);
         dashboard.init().unwrap();
@@ -853,7 +891,7 @@ mod tests {
     #[test]
     fn empty_project_shows_create_hint() {
         let repo = Arc::new(StubRepository::default());
-        let project_id = repo.create_project("Empty", "").unwrap().id.unwrap();
+        let project_id = repo.create_project("Empty", "", None).unwrap().id.unwrap();
         let mut dashboard = ProjectDashboard::new(repo.clone());
         dashboard.set_project_id(project_id);
         dashboard.init().unwrap();
@@ -876,7 +914,7 @@ mod tests {
     #[test]
     fn long_versions_list_scrolls_to_selected_version() {
         let repo = Arc::new(StubRepository::default());
-        let project_id = repo.create_project("Alpha", "").unwrap().id.unwrap();
+        let project_id = repo.create_project("Alpha", "", None).unwrap().id.unwrap();
         for i in 0..12 {
             repo.create_version(project_id, &format!("Ver{i:02}"), "")
                 .unwrap();
@@ -928,7 +966,7 @@ mod tests {
             .collect::<Vec<_>>()
             .join("\n");
         let project_id = repo
-            .create_project("Alpha", &description)
+            .create_project("Alpha", &description, None)
             .unwrap()
             .id
             .unwrap();

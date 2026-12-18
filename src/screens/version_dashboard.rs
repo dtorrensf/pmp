@@ -14,17 +14,16 @@ use ratatui::{
     widgets::{Block, Borders},
 };
 
+use crate::application;
 use crate::db::repository::Repository;
 use crate::domain::task::{Priority, Status, Task};
 use crate::domain::version::{Version, VersionStatus};
 use crate::domain::version_summary::VersionSummary;
 use crate::screens::components::help::{self, HelpSection};
 use crate::screens::components::keys::key;
-use crate::screens::components::motion;
-use crate::screens::components::theme;
 use crate::screens::task_list_view::{DependencySummary, TaskListView};
 pub use crate::screens::task_list_view::{FilterField, FilterState, TaskListMode};
-use crate::screens::{AUTO_REFRESH_INTERVAL, Action, Component, Screen};
+use crate::screens::{AUTO_REFRESH_INTERVAL, Action, Component, Screen, UiContext};
 
 pub struct VersionDashboard {
     repo: Arc<dyn Repository>,
@@ -38,6 +37,8 @@ pub struct VersionDashboard {
     observed: Option<VersionMilestones>,
     /// Frame time at which the current celebration started, if any.
     celebration: Option<Duration>,
+    /// A milestone was just reached; the next tick stamps its start time.
+    pending_celebration: bool,
 }
 
 /// The milestones a version can celebrate: all its tasks done, or a summary
@@ -63,6 +64,8 @@ impl VersionDashboard {
         (key(KeyCode::Char('x')), "Clear filters"),
         (key(KeyCode::Char('o')), "Sort"),
         (key(KeyCode::Char('m')), "Move"),
+        (key(KeyCode::Char('i')), "Implement"),
+        (key(KeyCode::Char('a')), "Agents"),
         (key(KeyCode::Char('s')), "Summary"),
         (key(KeyCode::Char('e')), "Export"),
         (key(KeyCode::Char('c')), "New"),
@@ -81,6 +84,7 @@ impl VersionDashboard {
             view: TaskListView::new(),
             observed: None,
             celebration: None,
+            pending_celebration: false,
         }
     }
 
@@ -118,71 +122,82 @@ impl VersionDashboard {
     }
 
     /// Opens the move popup for the selected task with every other version of
-    /// the project as destination. A failed version lookup leaves the popup
-    /// with no targets, which shows the "only version" message.
-    fn open_move_popup(&mut self) {
-        let targets = self
-            .repo
-            .list_versions_by_project(self.project_id)
-            .unwrap_or_default()
+    /// the project as destination.
+    ///
+    /// The popup is not opened when the version lookup fails: showing "this is
+    /// the only version" would be a lie and would hide the failure. The error
+    /// travels to the app as [`Action::ReportError`].
+    fn open_move_popup(&mut self) -> Option<Action> {
+        let versions = match application::versions::list(self.repo.as_ref(), self.project_id) {
+            Ok(versions) => versions,
+            Err(error) => {
+                return Some(Action::ReportError {
+                    message: error.user_message(),
+                });
+            }
+        };
+        let targets = versions
             .into_iter()
             .filter(|v| v.id != Some(self.version_id))
             .collect();
         self.view.open_move(targets);
+        None
     }
 
     fn load_tasks(&mut self) -> anyhow::Result<()> {
-        let version = self.repo.get_version(self.version_id)?;
+        let version = application::versions::get(self.repo.as_ref(), self.version_id)?;
         self.project_id = version.project_id;
-        self.project_name = Some(self.repo.get_project(version.project_id)?.name);
+        self.project_name =
+            Some(application::projects::get(self.repo.as_ref(), version.project_id)?.name);
         self.version = Some(version);
-        self.summaries = self.repo.list_version_summaries(self.version_id)?;
-        let tasks = self.repo.list_tasks_by_version(self.version_id)?;
+        self.summaries = application::summaries::list(self.repo.as_ref(), self.version_id)?;
+        let tasks = application::tasks::list_by_version(self.repo.as_ref(), self.version_id)?;
         // Dependencies live in the same version, so their status is known
         // from the tasks just loaded.
         let statuses: std::collections::HashMap<i64, Status> = tasks
             .iter()
             .filter_map(|task| task.id.map(|id| (id, task.status)))
             .collect();
-        let dependency_summaries = tasks
-            .iter()
-            .filter_map(|task| task.id)
-            .map(|id| {
-                let dependencies = self.repo.get_dependencies(id).unwrap_or_default();
-                let pending = dependencies
-                    .iter()
-                    .filter(|dep| statuses.get(dep) != Some(&Status::Done))
-                    .count();
-                let summary = DependencySummary {
+        let mut dependency_summaries = std::collections::HashMap::new();
+        for id in tasks.iter().filter_map(|task| task.id) {
+            let dependencies = application::dependencies::list(self.repo.as_ref(), id)?;
+            let pending = dependencies
+                .iter()
+                .filter(|dep| statuses.get(dep) != Some(&Status::Done))
+                .count();
+            dependency_summaries.insert(
+                id,
+                DependencySummary {
                     total: dependencies.len(),
                     pending,
-                };
-                (id, summary)
-            })
-            .collect::<std::collections::HashMap<_, _>>();
+                },
+            );
+        }
         self.view.set_tasks(tasks);
         self.view.set_dependency_summaries(dependency_summaries);
-        self.observe_milestones();
+        if self.observe_milestones() {
+            self.pending_celebration = true;
+        }
         Ok(())
     }
 
-    /// Starts a celebration when the version has just reached one of its
-    /// milestones. The first state seen for a version is a baseline, so
-    /// opening an already finished version does not celebrate.
-    fn observe_milestones(&mut self) {
+    /// Reports whether the version has just reached one of its milestones. The
+    /// first state seen for a version is a baseline, so opening an already
+    /// finished version does not celebrate. The frame loop stamps the actual
+    /// start time in [`Component::tick`], the first place that has a clock.
+    fn observe_milestones(&mut self) -> bool {
         let current = VersionMilestones {
             version_id: self.version_id,
             complete: self.is_complete(),
             compacted: !self.summaries.is_empty(),
         };
-        if let Some(previous) = self.observed
-            && previous.version_id == current.version_id
-            && ((!previous.complete && current.complete)
-                || (!previous.compacted && current.compacted))
-        {
-            self.celebration = motion::frame_time();
-        }
+        let crossed = self.observed.is_some_and(|previous| {
+            previous.version_id == current.version_id
+                && ((!previous.complete && current.complete)
+                    || (!previous.compacted && current.compacted))
+        });
         self.observed = Some(current);
+        crossed
     }
 
     /// `true` when the version has tasks and all of them are done.
@@ -197,6 +212,13 @@ impl VersionDashboard {
 }
 
 impl Component for VersionDashboard {
+    fn tick(&mut self, ui: &UiContext) {
+        if self.pending_celebration {
+            self.pending_celebration = false;
+            self.celebration = ui.frame_time();
+        }
+    }
+
     fn init(&mut self) -> anyhow::Result<()> {
         self.load_tasks()?;
         self.view.set_mode(TaskListMode::Browsing);
@@ -211,9 +233,8 @@ impl Component for VersionDashboard {
     fn help_sections(&self) -> Vec<HelpSection> {
         help::sections(self.keybindings(), |label| match label {
             "Down" | "Up" => help::NAVIGATION,
-            "New" | "Edit" | "Cycle" | "Delete" | "Filter" | "Clear filters" | "Sort" | "Move" => {
-                help::TASKS
-            }
+            "New" | "Edit" | "Cycle" | "Delete" | "Filter" | "Clear filters" | "Sort" | "Move"
+            | "Implement" | "Agents" => help::TASKS,
             "Summary" | "Export" => help::VERSIONS,
             _ => help::APPLICATION,
         })
@@ -241,9 +262,22 @@ impl Component for VersionDashboard {
             if self.view.is_browsing() {
                 match code {
                     KeyCode::Char('r') => return Some(Action::Refresh),
-                    KeyCode::Char('m') => {
-                        self.open_move_popup();
-                        return None;
+                    KeyCode::Char('m') => return self.open_move_popup(),
+                    KeyCode::Char('i') => {
+                        return self
+                            .view
+                            .tasks()
+                            .get(self.view.selected())
+                            .and_then(|task| task.id)
+                            .map(|task_id| Action::ImplementTask { task_id });
+                    }
+                    KeyCode::Char('a') => {
+                        return self
+                            .view
+                            .tasks()
+                            .get(self.view.selected())
+                            .and_then(|task| task.id)
+                            .map(|task_id| Action::OpenAgentPanel { task_id });
                     }
                     KeyCode::Char('c') => {
                         return Some(Action::Navigate(Screen::TaskForm {
@@ -281,29 +315,28 @@ impl Component for VersionDashboard {
         }
     }
 
-    fn render(&self, frame: &mut Frame, area: Rect) {
+    fn render(&self, frame: &mut Frame, area: Rect, ui: &UiContext) {
         let mut block = Block::default()
-            .title(self.breadcrumb())
-            .title_bottom(self.view.table_title())
+            .title(self.breadcrumb(ui))
+            .title_bottom(self.view.table_title(ui))
             .borders(Borders::ALL);
-        if motion::celebrating(self.celebration) {
-            block = block.border_style(theme::theme().success_style().add_modifier(Modifier::BOLD));
+        if ui.celebrating(self.celebration) {
+            block = block.border_style(ui.success_style().add_modifier(Modifier::BOLD));
         }
         let inner = block.inner(area);
         frame.render_widget(block, area);
-        self.view.render(frame, inner);
+        self.view.render(frame, inner, ui);
     }
 }
 
 impl VersionDashboard {
     /// `Project › Version › Status`, plus a badge with the summary count when
     /// the version is released or already has summaries.
-    fn breadcrumb(&self) -> Line<'static> {
+    fn breadcrumb(&self, ui: &UiContext) -> Line<'static> {
         let Some(version) = &self.version else {
             return Line::from("Version");
         };
-        let theme = theme::theme();
-        let separator = Span::styled(" › ", theme.muted_style());
+        let separator = Span::styled(" › ", ui.muted_style());
         let mut spans = Vec::new();
         if let Some(project) = &self.project_name {
             spans.push(Span::styled(
@@ -312,11 +345,11 @@ impl VersionDashboard {
             ));
             spans.push(separator.clone());
         }
-        spans.push(Span::styled(version.name.clone(), theme.text_style()));
+        spans.push(Span::styled(version.name.clone(), ui.text_style()));
         spans.push(separator);
         spans.push(Span::styled(
             version.status.label(),
-            theme.version_status_style(version.status),
+            ui.version_status_style(version.status),
         ));
         if version.status == VersionStatus::Released || !self.summaries.is_empty() {
             let count = self.summaries.len();
@@ -328,7 +361,7 @@ impl VersionDashboard {
             spans.push(Span::raw(" "));
             spans.push(Span::styled(
                 format!(" {label} "),
-                theme.accent_style().add_modifier(Modifier::REVERSED),
+                ui.accent_style().add_modifier(Modifier::REVERSED),
             ));
         }
         Line::from(spans)
@@ -339,6 +372,12 @@ impl VersionDashboard {
 mod tests {
     use crate::db::repository::*;
     use std::sync::Arc;
+
+    use crate::screens::components::motion;
+
+    fn ui() -> UiContext {
+        UiContext::default()
+    }
 
     use crossterm::event::KeyCode;
     use ratatui::Terminal;
@@ -354,7 +393,7 @@ mod tests {
 
     fn setup_with_tasks() -> (Arc<StubRepository>, VersionDashboard, i64) {
         let repo = Arc::new(StubRepository::default());
-        let project = repo.create_project("Alpha", "First project").unwrap();
+        let project = repo.create_project("Alpha", "First project", None).unwrap();
         let project_id = project.id.unwrap();
         repo.create_task(
             project_id,
@@ -438,6 +477,8 @@ mod tests {
                 (KeyCode::Char('x'), "Clear filters"),
                 (KeyCode::Char('o'), "Sort"),
                 (KeyCode::Char('m'), "Move"),
+                (KeyCode::Char('i'), "Implement"),
+                (KeyCode::Char('a'), "Agents"),
                 (KeyCode::Char('s'), "Summary"),
                 (KeyCode::Char('e'), "Export"),
                 (KeyCode::Char('c'), "New"),
@@ -457,7 +498,7 @@ mod tests {
     #[test]
     fn init_clamps_selection_when_task_list_shrinks() {
         let repo = Arc::new(StubRepository::default());
-        let project = repo.create_project("Alpha", "").unwrap();
+        let project = repo.create_project("Alpha", "", None).unwrap();
         let project_id = project.id.unwrap();
         repo.create_task(
             project_id,
@@ -478,7 +519,7 @@ mod tests {
     #[test]
     fn init_on_empty_project_renders_no_tasks_message() {
         let repo = Arc::new(StubRepository::default());
-        let project = repo.create_project("Empty", "").unwrap();
+        let project = repo.create_project("Empty", "", None).unwrap();
         let project_id = project.id.unwrap();
         let mut screen = VersionDashboard::new(repo.clone());
         screen.set_ids(project_id, repo.default_version_id(project_id).unwrap());
@@ -487,7 +528,7 @@ mod tests {
         let backend = TestBackend::new(60, 20);
         let mut terminal = Terminal::new(backend).unwrap();
         terminal
-            .draw(|frame| screen.render(frame, frame.area()))
+            .draw(|frame| screen.render(frame, frame.area(), &ui()))
             .unwrap();
         let buffer = terminal.backend().buffer().clone();
         let text = buffer_to_string(&buffer);
@@ -501,7 +542,7 @@ mod tests {
         let backend = TestBackend::new(60, 20);
         let mut terminal = Terminal::new(backend).unwrap();
         terminal
-            .draw(|frame| screen.render(frame, frame.area()))
+            .draw(|frame| screen.render(frame, frame.area(), &ui()))
             .unwrap();
         let buffer = terminal.backend().buffer().clone();
         let text = buffer_to_string(&buffer);
@@ -511,7 +552,7 @@ mod tests {
     #[test]
     fn empty_list_renders_no_tasks_message() {
         let repo = Arc::new(StubRepository::default());
-        let project = repo.create_project("Empty", "").unwrap();
+        let project = repo.create_project("Empty", "", None).unwrap();
         let mut screen = VersionDashboard::new(repo.clone());
         screen.set_ids(
             project.id.unwrap(),
@@ -522,7 +563,7 @@ mod tests {
         let backend = TestBackend::new(60, 20);
         let mut terminal = Terminal::new(backend).unwrap();
         terminal
-            .draw(|frame| screen.render(frame, frame.area()))
+            .draw(|frame| screen.render(frame, frame.area(), &ui()))
             .unwrap();
         let buffer = terminal.backend().buffer().clone();
         let text = buffer_to_string(&buffer);
@@ -543,7 +584,7 @@ mod tests {
         let backend = TestBackend::new(60, 20);
         let mut terminal = Terminal::new(backend).unwrap();
         terminal
-            .draw(|frame| screen.render(frame, frame.area()))
+            .draw(|frame| screen.render(frame, frame.area(), &ui()))
             .unwrap();
         let buffer = terminal.backend().buffer().clone();
         let text = buffer_to_string(&buffer);
@@ -566,7 +607,7 @@ mod tests {
         let backend = TestBackend::new(60, 20);
         let mut terminal = Terminal::new(backend).unwrap();
         terminal
-            .draw(|frame| screen.render(frame, frame.area()))
+            .draw(|frame| screen.render(frame, frame.area(), &ui()))
             .unwrap();
         let buffer = terminal.backend().buffer().clone();
         let text = buffer_to_string(&buffer);
@@ -579,7 +620,7 @@ mod tests {
         let backend = TestBackend::new(80, 24);
         let mut terminal = Terminal::new(backend).unwrap();
         terminal
-            .draw(|frame| screen.render(frame, frame.area()))
+            .draw(|frame| screen.render(frame, frame.area(), &ui()))
             .unwrap();
         let buffer = terminal.backend().buffer().clone();
         let text = buffer_to_string(&buffer);
@@ -682,7 +723,7 @@ mod tests {
         let backend = TestBackend::new(60, 20);
         let mut terminal = Terminal::new(backend).unwrap();
         terminal
-            .draw(|frame| screen.render(frame, frame.area()))
+            .draw(|frame| screen.render(frame, frame.area(), &ui()))
             .unwrap();
         let text = buffer_to_string(terminal.backend().buffer());
         assert!(text.contains("Released"));
@@ -703,7 +744,7 @@ mod tests {
         let backend = TestBackend::new(60, 20);
         let mut terminal = Terminal::new(backend).unwrap();
         terminal
-            .draw(|frame| screen.render(frame, frame.area()))
+            .draw(|frame| screen.render(frame, frame.area(), &ui()))
             .unwrap();
         let text = buffer_to_string(terminal.backend().buffer());
         assert!(text.contains("Alpha › v0 › Open"), "{text}");
@@ -713,6 +754,34 @@ mod tests {
             VersionStatus::Open
         );
         assert!(!screen.tasks().is_empty(), "pending tasks must remain");
+    }
+
+    #[test]
+    fn i_key_emits_implement_task_for_the_selected_task() {
+        let (_repo, mut screen, _project_id) = setup_with_tasks();
+        screen.view.set_selected(1);
+        let task_id = screen.tasks()[1].id.unwrap();
+        let action = screen.handle_event(&key_event(KeyCode::Char('i')));
+        assert_eq!(action, Some(Action::ImplementTask { task_id }));
+    }
+
+    #[test]
+    fn a_key_opens_the_agent_panel_for_the_selected_task() {
+        let (_repo, mut screen, _project_id) = setup_with_tasks();
+        screen.view.set_selected(1);
+        let task_id = screen.tasks()[1].id.unwrap();
+        let action = screen.handle_event(&key_event(KeyCode::Char('a')));
+        assert_eq!(action, Some(Action::OpenAgentPanel { task_id }));
+    }
+
+    #[test]
+    fn i_key_without_tasks_does_nothing() {
+        let repo = Arc::new(StubRepository::default());
+        let project_id = repo.create_project("Empty", "", None).unwrap().id.unwrap();
+        let mut screen = VersionDashboard::new(repo.clone());
+        screen.set_ids(project_id, repo.default_version_id(project_id).unwrap());
+        screen.init().unwrap();
+        assert_eq!(screen.handle_event(&key_event(KeyCode::Char('i'))), None);
     }
 
     #[test]
@@ -806,7 +875,7 @@ mod tests {
     #[test]
     fn tab_noop_when_empty_list() {
         let repo = Arc::new(StubRepository::default());
-        let project = repo.create_project("Empty", "").unwrap();
+        let project = repo.create_project("Empty", "", None).unwrap();
         let project_id = project.id.unwrap();
         let mut screen = VersionDashboard::new(repo.clone());
         screen.set_ids(project_id, repo.default_version_id(project_id).unwrap());
@@ -884,7 +953,7 @@ mod tests {
     #[test]
     fn long_task_list_scrolls_to_selected_task() {
         let repo = Arc::new(StubRepository::default());
-        let project_id = repo.create_project("Alpha", "").unwrap().id.unwrap();
+        let project_id = repo.create_project("Alpha", "", None).unwrap().id.unwrap();
         let version_id = repo.default_version_id(project_id).unwrap();
         for i in 0..30 {
             repo.create_task(
@@ -949,7 +1018,7 @@ mod tests {
     #[test]
     fn version_dashboard_empty_snapshot() {
         let repo = Arc::new(StubRepository::default());
-        let project = repo.create_project("Empty", "No tasks here").unwrap();
+        let project = repo.create_project("Empty", "No tasks here", None).unwrap();
         let mut screen = VersionDashboard::new(repo.clone());
         screen.set_ids(
             project.id.unwrap(),
@@ -1167,7 +1236,7 @@ mod tests {
     #[test]
     fn move_popup_without_selected_task_does_nothing() {
         let repo = Arc::new(StubRepository::default());
-        let project_id = repo.create_project("Empty", "").unwrap().id.unwrap();
+        let project_id = repo.create_project("Empty", "", None).unwrap().id.unwrap();
         repo.create_version(project_id, "v0.2.0", "").unwrap();
         let mut screen = VersionDashboard::new(repo.clone());
         screen.set_ids(project_id, repo.default_version_id(project_id).unwrap());
@@ -1183,20 +1252,21 @@ mod tests {
         }
     }
 
+    fn ui_at(elapsed: Duration) -> UiContext {
+        UiContext::default().with_frame_time(elapsed)
+    }
+
     #[test]
     fn completing_the_last_task_celebrates_on_refresh() {
         let (repo, mut screen, _project_id) = setup_with_tasks();
         let version_id = screen.version_id();
         let start = Duration::from_secs(10);
 
-        motion::with_frame_time(Some(start), || {
-            complete_every_task(&repo, version_id);
-            screen.refresh().unwrap();
-            assert!(motion::celebrating(screen.celebration));
-        });
-        motion::with_frame_time(Some(start + motion::CELEBRATION_DURATION), || {
-            assert!(!motion::celebrating(screen.celebration));
-        });
+        complete_every_task(&repo, version_id);
+        screen.refresh().unwrap();
+        screen.tick(&ui_at(start));
+        assert!(ui_at(start).celebrating(screen.celebration));
+        assert!(!ui_at(start + motion::CELEBRATION_DURATION).celebrating(screen.celebration));
     }
 
     #[test]
@@ -1207,9 +1277,8 @@ mod tests {
 
         let mut screen = VersionDashboard::new(repo.clone());
         screen.set_ids(1, version_id);
-        motion::with_frame_time(Some(Duration::from_secs(10)), || {
-            screen.init().unwrap();
-        });
+        screen.init().unwrap();
+        screen.tick(&ui_at(Duration::from_secs(10)));
 
         assert_eq!(screen.celebration, None);
     }
@@ -1219,18 +1288,16 @@ mod tests {
         let (repo, mut screen, _project_id) = setup_with_tasks();
         let version_id = screen.version_id();
         complete_every_task(&repo, version_id);
-        motion::with_frame_time(Some(Duration::from_secs(1)), || {
-            screen.refresh().unwrap();
-        });
+        screen.refresh().unwrap();
+        screen.tick(&ui_at(Duration::from_secs(1)));
         assert!(screen.celebration.is_some());
 
         screen.celebration = None;
         let snapshot = repo.build_compact_snapshot(version_id).unwrap();
         repo.compact_version(version_id, "Summary", &snapshot)
             .unwrap();
-        motion::with_frame_time(Some(Duration::from_secs(2)), || {
-            screen.refresh().unwrap();
-        });
+        screen.refresh().unwrap();
+        screen.tick(&ui_at(Duration::from_secs(2)));
 
         assert_eq!(screen.celebration, Some(Duration::from_secs(2)));
     }
@@ -1241,7 +1308,102 @@ mod tests {
         complete_every_task(&repo, screen.version_id());
 
         screen.refresh().unwrap();
+        screen.tick(&UiContext::default());
 
-        assert!(!motion::celebrating(screen.celebration));
+        assert!(!UiContext::default().celebrating(screen.celebration));
+    }
+}
+
+#[cfg(test)]
+mod error_propagation_tests {
+    use std::sync::Arc;
+
+    use crossterm::event::KeyCode;
+
+    use crate::db::repository::{
+        ProjectRepository, RepositoryPolicy, TaskRepository, VersionRepository,
+    };
+    use crate::db::stub::StubRepository;
+    use crate::domain::task::{Priority, Status};
+    use crate::screens::test_utils::{FaultyRepository, key_event};
+
+    use super::*;
+
+    /// Seeds a stub with one project, two versions and one task in the first.
+    fn seeded() -> (StubRepository, i64, i64) {
+        let repo = StubRepository::default();
+        let project_id = repo.create_project("Alpha", "", None).unwrap().id.unwrap();
+        let version_id = repo.default_version_id(project_id).unwrap();
+        repo.create_version(project_id, "v0.2.0", "").unwrap();
+        repo.create_task(
+            project_id,
+            version_id,
+            "T1",
+            "",
+            Status::Todo,
+            Priority::Medium,
+        )
+        .unwrap();
+        (repo, project_id, version_id)
+    }
+
+    fn dashboard(repo: Arc<dyn Repository>, project_id: i64, version_id: i64) -> VersionDashboard {
+        let mut screen = VersionDashboard::new(repo);
+        screen.set_ids(project_id, version_id);
+        screen
+    }
+
+    /// A failed version lookup must surface as an error action and must not
+    /// open the popup, which would claim "this is the only version".
+    #[test]
+    fn move_popup_reports_the_error_instead_of_opening() {
+        let (inner, project_id, version_id) = seeded();
+        let repo = Arc::new(FaultyRepository {
+            inner,
+            fail_versions: true,
+            ..FaultyRepository::default()
+        });
+        let mut screen = dashboard(repo.clone(), project_id, version_id);
+        screen.init().unwrap();
+
+        let action = screen.handle_event(&key_event(KeyCode::Char('m')));
+
+        assert!(
+            matches!(action, Some(Action::ReportError { .. })),
+            "expected an error action, got {action:?}"
+        );
+        assert!(
+            screen.view.is_browsing(),
+            "the move popup must not open without the target list"
+        );
+    }
+
+    /// A failed dependency query must fail the load instead of rendering the
+    /// list with misleading (zero) dependency markers.
+    #[test]
+    fn dependency_query_failure_fails_the_load() {
+        let (inner, project_id, version_id) = seeded();
+        let repo = Arc::new(FaultyRepository {
+            inner,
+            fail_dependencies: true,
+            ..FaultyRepository::default()
+        });
+        let mut screen = dashboard(repo, project_id, version_id);
+
+        assert!(screen.init().is_err());
+    }
+
+    /// The same load succeeds when the query works, so the test above fails
+    /// for the right reason.
+    #[test]
+    fn dependency_markers_load_when_the_query_works() {
+        let (inner, project_id, version_id) = seeded();
+        let repo = Arc::new(FaultyRepository {
+            inner,
+            ..FaultyRepository::default()
+        });
+        let mut screen = dashboard(repo, project_id, version_id);
+
+        assert!(screen.init().is_ok());
     }
 }

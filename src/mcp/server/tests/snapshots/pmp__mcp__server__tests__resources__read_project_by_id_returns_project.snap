@@ -1,0 +1,14 @@
+---
+source: src/mcp/server/tests/resources.rs
+expression: result
+---
+{
+  "resultType": "complete",
+  "contents": [
+    {
+      "uri": "pmp://projects/1",
+      "mimeType": "application/json",
+      "text": "{\n  \"id\": 1,\n  \"name\": \"Alpha\",\n  \"description\": \"First project\",\n  \"created_at\": \"[timestamp]\"\n}"
+    }
+  ]
+}
