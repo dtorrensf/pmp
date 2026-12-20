@@ -61,6 +61,9 @@ pub struct SimOptions {
     /// Answer `session/set_config_option` with this error instead of applying
     /// the change.
     pub fail_set_config: Option<String>,
+    /// Answer `session/set_config_option` with an empty `configOptions` list,
+    /// like agents that apply the value but do not echo the new state.
+    pub empty_set_config_response: bool,
 }
 
 impl Default for SimOptions {
@@ -80,6 +83,7 @@ impl Default for SimOptions {
             hang: false,
             config_options: Vec::new(),
             fail_set_config: None,
+            empty_set_config_response: false,
         }
     }
 }
@@ -322,7 +326,17 @@ where
                         }
                     }
                 }
-                reply(&mut writer, id, json!({ "configOptions": config_options })).await;
+                let response_options = if options.empty_set_config_response {
+                    Vec::new()
+                } else {
+                    config_options.clone()
+                };
+                reply(
+                    &mut writer,
+                    id,
+                    json!({ "configOptions": response_options }),
+                )
+                .await;
             }
             "session/prompt" => {
                 store(&observed.prompt_params, &params);

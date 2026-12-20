@@ -87,48 +87,23 @@ impl AssistantSessions {
             }
         };
         let session = response.session_id.clone();
-        let options = response.config_options;
-        let requested = match models::resolve_requested(&options, profile.model.as_deref()) {
-            Ok(requested) => requested,
+        let initial = match models::resolve_initial(
+            &client,
+            &session,
+            response.config_options,
+            profile.model.as_deref(),
+        )
+        .await
+        {
+            Ok(initial) => initial,
             Err(error) => {
                 client.shutdown().await;
                 return Err(error);
             }
         };
-        let (options, model, picker) = match requested {
-            Some(value) => {
-                let Some(option) = models::model_option(&options) else {
-                    client.shutdown().await;
-                    return Err(AppError::Validation(
-                        "the agent announced no model selector".to_string(),
-                    ));
-                };
-                match client.set_config_option(&session, &option.id, &value).await {
-                    Ok(updated) => {
-                        if updated.is_empty() {
-                            (options, Some(value), None)
-                        } else {
-                            let effective =
-                                models::effective_model(&updated).or_else(|| Some(value.clone()));
-                            (updated, effective, None)
-                        }
-                    }
-                    Err(error) => {
-                        client.shutdown().await;
-                        return Err(error);
-                    }
-                }
-            }
-            None => {
-                let picker = ModelPicker::from_options(&options);
-                let model = if picker.is_none() {
-                    models::effective_model(&options)
-                } else {
-                    None
-                };
-                (options, model, picker)
-            }
-        };
+        let options = initial.config_options;
+        let model = initial.model;
+        let picker = initial.model_picker;
         let start_now = picker.is_none();
         let state = Arc::new(StdMutex::new(State {
             prompt: Some(prompt),
@@ -205,39 +180,11 @@ impl AssistantSessions {
                 "the assistant session is no longer open".to_string(),
             ));
         };
-        let (model, updated) = match value {
-            Some(value) => {
-                let options = lock(&handle.options).clone();
-                let Some(option) = models::model_option(&options) else {
-                    return Err(AppError::Validation(
-                        "the agent did not announce a model selector".to_string(),
-                    ));
-                };
-                if option.value(value).is_none() {
-                    return Err(AppError::Validation(format!(
-                        "model '{value}' is not available in this session"
-                    )));
-                }
-                let updated = handle
-                    .client
-                    .set_config_option(session, &option.id, value)
-                    .await?;
-                let model = if updated.is_empty() {
-                    Some(value.to_string())
-                } else {
-                    models::effective_model(&updated).or_else(|| Some(value.to_string()))
-                };
-                (model, Some(updated))
-            }
-            None => (models::effective_model(&lock(&handle.options)), None),
-        };
-        if let Some(updated) = updated
-            && !updated.is_empty()
-        {
-            *lock(&handle.options) = updated;
-        }
-        lock(&handle.state).model = model.clone();
-        Ok(model)
+        let options = lock(&handle.options).clone();
+        let applied = models::apply_selection(&handle.client, session, options, value).await?;
+        *lock(&handle.options) = applied.config_options;
+        lock(&handle.state).model = applied.model.clone();
+        Ok(applied.model)
     }
 
     /// Starts the first turn after a model was chosen. Idempotent.

@@ -312,53 +312,23 @@ impl AgentSessions {
             client.shutdown().await;
             return Err(fail_launch(repo.as_ref(), run_id, agent, error));
         }
-        let options = response.config_options;
-        let requested = match models::resolve_requested(&options, profile.model.as_deref()) {
-            Ok(requested) => requested,
+        let initial = match models::resolve_initial(
+            &client,
+            &session,
+            response.config_options,
+            profile.model.as_deref(),
+        )
+        .await
+        {
+            Ok(initial) => initial,
             Err(error) => {
                 client.shutdown().await;
                 return Err(fail_launch(repo.as_ref(), run_id, agent, error));
             }
         };
-        let (options, model, picker) = match requested {
-            Some(value) => {
-                let Some(option) = models::model_option(&options) else {
-                    client.shutdown().await;
-                    return Err(fail_launch(
-                        repo.as_ref(),
-                        run_id,
-                        agent,
-                        AppError::Validation("the agent announced no model selector".to_string()),
-                    ));
-                };
-                match client.set_config_option(&session, &option.id, &value).await {
-                    Ok(updated) => {
-                        if updated.is_empty() {
-                            // The agent applied the value but did not echo the
-                            // new configuration state.
-                            (options, Some(value), None)
-                        } else {
-                            let effective =
-                                models::effective_model(&updated).or_else(|| Some(value.clone()));
-                            (updated, effective, None)
-                        }
-                    }
-                    Err(error) => {
-                        client.shutdown().await;
-                        return Err(fail_launch(repo.as_ref(), run_id, agent, error));
-                    }
-                }
-            }
-            None => {
-                let picker = ModelPicker::from_options(&options);
-                let model = if picker.is_none() {
-                    models::effective_model(&options)
-                } else {
-                    None
-                };
-                (options, model, picker)
-            }
-        };
+        let options = initial.config_options;
+        let model = initial.model;
+        let picker = initial.model_picker;
         if let Err(error) = runs::attach_model(repo.as_ref(), run_id, model.as_deref()) {
             client.shutdown().await;
             return Err(fail_launch(repo.as_ref(), run_id, agent, error));
@@ -406,43 +376,14 @@ impl AgentSessions {
             ));
         };
         let options = lock(&ctx.state).config_options.clone();
-        let (options, model) = match value {
-            Some(value) => {
-                let Some(option) = models::model_option(&options) else {
-                    return Err(AppError::Validation(
-                        "the agent did not announce a model selector".to_string(),
-                    ));
-                };
-                if option.value(value).is_none() {
-                    return Err(AppError::Validation(format!(
-                        "model '{value}' is not available in this session"
-                    )));
-                }
-                let updated = ctx
-                    .client
-                    .set_config_option(session, &option.id, value)
-                    .await?;
-                if updated.is_empty() {
-                    // The agent applied the value but did not echo its state.
-                    (options, Some(value.to_string()))
-                } else {
-                    let effective =
-                        models::effective_model(&updated).or_else(|| Some(value.to_string()));
-                    (updated, effective)
-                }
-            }
-            None => {
-                let model = models::effective_model(&options);
-                (options, model)
-            }
-        };
+        let applied = models::apply_selection(&ctx.client, session, options, value).await?;
         {
             let mut state = lock(&ctx.state);
-            state.config_options = options;
-            state.model = model.clone();
+            state.config_options = applied.config_options;
+            state.model = applied.model.clone();
         }
-        runs::attach_model(ctx.repo.as_ref(), ctx.run_id, model.as_deref())?;
-        Ok(model)
+        runs::attach_model(ctx.repo.as_ref(), ctx.run_id, applied.model.as_deref())?;
+        Ok(applied.model)
     }
 
     /// Starts the first turn after a model was chosen. Idempotent: a session
