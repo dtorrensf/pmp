@@ -1,6 +1,7 @@
 // Copyright (C) 2026 Diego Torréns Farias
 // SPDX-License-Identifier: AGPL-3.0-or-later
 use std::collections::HashSet;
+use std::path::PathBuf;
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
@@ -55,6 +56,8 @@ pub struct PmpServer {
     pub(super) task_id: Option<i64>,
     /// When set, mutating tools are hidden and rejected.
     pub(super) read_only: bool,
+    /// Directory where Markdown exports are written, injected from `Paths`.
+    pub(super) exports_dir: Option<PathBuf>,
     /// Resource URIs the client subscribed to with the legacy `resources/subscribe`
     /// request (protocol versions before 2026-07-28).
     subscriptions: Mutex<HashSet<String>>,
@@ -73,9 +76,18 @@ impl PmpServer {
             run_id: None,
             task_id: None,
             read_only: false,
+            exports_dir: None,
             subscriptions: Mutex::new(HashSet::new()),
             listeners: Mutex::new(Vec::new()),
         }
+    }
+
+    /// Sets the directory where Markdown exports are written. The composition
+    /// root injects the path resolved from `Paths`; the server never reads the
+    /// environment.
+    pub fn with_exports_dir(mut self, dir: PathBuf) -> Self {
+        self.exports_dir = Some(dir);
+        self
     }
 
     /// Uses `timeout` for every repository operation of this server. A zero
@@ -293,7 +305,12 @@ Only change status for tasks you are actually working on. Use create_task only w
     }
 }
 
-pub async fn serve(args: &[String], repo: Arc<dyn Repository>, timeout: Duration) -> Result<()> {
+pub async fn serve(
+    args: &[String],
+    repo: Arc<dyn Repository>,
+    timeout: Duration,
+    exports_dir: PathBuf,
+) -> Result<()> {
     let options = match crate::mcp::cli::parse_args(args) {
         Ok(crate::mcp::cli::Command::Help) => {
             println!("{}", crate::mcp::cli::HELP);
@@ -319,6 +336,7 @@ pub async fn serve(args: &[String], repo: Arc<dyn Repository>, timeout: Duration
 
     let server = PmpServer::new(repo)
         .with_timeout(timeout)
+        .with_exports_dir(exports_dir)
         .with_options(options);
     let service = rmcp::service::serve_server(server, rmcp::transport::io::stdio()).await?;
     eprintln!("[pmp] MCP server listening on stdio");

@@ -389,7 +389,14 @@ async fn partial_then_full_compaction_releases_version() {
 
 #[tokio::test]
 async fn export_version_summary_writes_markdown_with_mermaid() {
-    let (server, repo) = server();
+    let repo = Arc::new(StubRepository::default());
+    let root = tempfile::tempdir().unwrap();
+    let override_dir = root.path().join("custom-pmp");
+    let platform_dir = root.path().join("platform-data");
+    let paths =
+        crate::paths::Paths::from_sources(Some(&override_dir), Some(platform_dir.clone()), None)
+            .unwrap();
+    let server = PmpServer::new(repo.clone()).with_exports_dir(paths.exports_dir.clone());
     let pid = repo.create_project("Alpha", "", None).unwrap().id.unwrap();
     let version = repo.create_version(pid, "v1.0.0", "").unwrap();
     let vid = version.id.unwrap();
@@ -414,18 +421,14 @@ async fn export_version_summary_writes_markdown_with_mermaid() {
         .unwrap();
     let value: serde_json::Value = serde_json::from_str(&tool_text(result)).unwrap();
     let written = std::path::PathBuf::from(value["path"].as_str().unwrap());
-    let exports = dirs::data_dir()
-        .unwrap()
-        .join("pmp")
-        .join("exports")
-        .canonicalize()
-        .unwrap();
+    let exports = override_dir.join("exports").canonicalize().unwrap();
     let written_canonical = written.canonicalize().unwrap();
     assert!(
         written_canonical.starts_with(&exports),
         "{}",
         written.display()
     );
+    assert!(!platform_dir.join("pmp").exists());
 
     let markdown = std::fs::read_to_string(&written).unwrap();
     assert!(markdown.contains("Prose summary"));
@@ -434,7 +437,6 @@ async fn export_version_summary_writes_markdown_with_mermaid() {
     assert!(markdown.contains("pie title Tasks by priority"));
     assert!(markdown.contains("flowchart LR"));
     assert!(markdown.contains("done note"));
-    std::fs::remove_file(written).unwrap();
 }
 
 #[tokio::test]
@@ -519,7 +521,14 @@ async fn list_version_summaries_keeps_the_snapshot_out_of_the_payload() {
 
 #[tokio::test]
 async fn export_release_notes_writes_markdown_for_a_compacted_version() {
-    let (server, repo) = server();
+    let repo = Arc::new(StubRepository::default());
+    let root = tempfile::tempdir().unwrap();
+    let override_dir = root.path().join("custom-pmp");
+    let platform_dir = root.path().join("platform-data");
+    let paths =
+        crate::paths::Paths::from_sources(Some(&override_dir), Some(platform_dir.clone()), None)
+            .unwrap();
+    let server = PmpServer::new(repo.clone()).with_exports_dir(paths.exports_dir.clone());
     let pid = repo.create_project("PMP", "", None).unwrap().id.unwrap();
     let vid = repo.create_version(pid, "1.0.0", "").unwrap().id.unwrap();
     let done = repo
@@ -548,18 +557,14 @@ async fn export_release_notes_writes_markdown_for_a_compacted_version() {
     assert_ne!(result.is_error, Some(true));
     let value: serde_json::Value = serde_json::from_str(&tool_text(result)).unwrap();
     let written = std::path::PathBuf::from(value["path"].as_str().unwrap());
-    let exports = dirs::data_dir()
-        .unwrap()
-        .join("pmp")
-        .join("exports")
-        .canonicalize()
-        .unwrap();
+    let exports = override_dir.join("exports").canonicalize().unwrap();
     let written_canonical = written.canonicalize().unwrap();
     assert!(
         written_canonical.starts_with(&exports),
         "{}",
         written.display()
     );
+    assert!(!platform_dir.join("pmp").exists());
 
     let markdown = std::fs::read_to_string(&written).unwrap();
     assert!(markdown.starts_with("# PMP 1.0.0\n"));
@@ -568,12 +573,13 @@ async fn export_release_notes_writes_markdown_for_a_compacted_version() {
     assert!(markdown.contains("- **ACP client** — high priority, completed "));
     assert!(markdown.contains("- **Pending** — low priority, todo"));
     assert!(markdown.contains("## Changelog entry"));
-    std::fs::remove_file(written).unwrap();
 }
 
 #[tokio::test]
 async fn export_release_notes_reports_missing_version_or_summary() {
     let (server, repo) = server();
+    let exports = tempfile::tempdir().unwrap();
+    let server = server.with_exports_dir(exports.path().to_path_buf());
     let pid = repo.create_project("Alpha", "", None).unwrap().id.unwrap();
     let vid = repo.create_version(pid, "v1.0.0", "").unwrap().id.unwrap();
     let done = repo

@@ -9,6 +9,7 @@ use rmcp::{tool, tool_router};
 
 use crate::application;
 use crate::application::summaries::SummaryPage;
+use crate::domain::error::AppError;
 use crate::domain::snapshot::CompactSnapshot;
 use crate::domain::version_summary::VersionSummary;
 
@@ -169,8 +170,12 @@ impl PmpServer {
         Parameters(params): Parameters<ExportVersionSummaryParams>,
     ) -> Result<CallToolResult, ErrorData> {
         let summary_id = params.summary_id;
+        let exports_dir = self.exports_dir.clone();
         let result = execute_repository(self.repo.clone(), self.timeout, move |repo| {
-            application::summaries::export_markdown(repo.as_ref(), summary_id)
+            let exports_dir = exports_dir.ok_or_else(|| {
+                AppError::Validation("no exports directory configured".to_string())
+            })?;
+            application::summaries::export_markdown(repo.as_ref(), summary_id, &exports_dir)
         })
         .await?;
         tool_result(
@@ -196,8 +201,12 @@ impl PmpServer {
     ) -> Result<CallToolResult, ErrorData> {
         let version_id = params.version_id;
         let summary_id = params.summary_id;
+        let exports_dir = self.exports_dir.clone();
         let result = execute_repository(self.repo.clone(), self.timeout, move |repo| {
-            application::release_notes::export(repo.as_ref(), version_id, summary_id)
+            let exports_dir = exports_dir.ok_or_else(|| {
+                AppError::Validation("no exports directory configured".to_string())
+            })?;
+            application::release_notes::export(repo.as_ref(), version_id, summary_id, &exports_dir)
         })
         .await?;
         tool_result(

@@ -12,6 +12,7 @@ use crate::acp::{Allowlist, SessionId};
 use crate::config::AgentProfile;
 use crate::db::repository::Repository;
 use crate::domain::error::AppError;
+use crate::paths::Paths;
 use crate::screens::components::agent::AgentRunState;
 use crate::screens::components::toast::{Severity, Toasts};
 use crate::screens::{
@@ -124,6 +125,9 @@ pub struct App {
     /// PMP data directory, used to keep the injected MCP server on the same
     /// database. The composition root sets it; tests may leave it unset.
     data_dir: Option<PathBuf>,
+    /// Directory where Markdown exports are written. The composition root
+    /// sets it to the resolved `Paths::exports_dir`; tests may leave it unset.
+    exports_dir: Option<PathBuf>,
     components: Components,
 }
 
@@ -179,6 +183,7 @@ impl App {
             runs_dir: None,
             worktrees_dir: None,
             data_dir: None,
+            exports_dir: None,
             components: Components {
                 project_list: ProjectListScreen::new(repo.clone()),
                 dashboard: ProjectDashboard::new(repo.clone()),
@@ -237,6 +242,25 @@ impl App {
     /// The data directory, when the composition root configured one.
     pub fn data_dir(&self) -> Option<&Path> {
         self.data_dir.as_deref()
+    }
+
+    /// Sets the directory where Markdown exports are written.
+    pub fn set_exports_dir(&mut self, dir: PathBuf) {
+        self.exports_dir = Some(dir);
+    }
+
+    /// The exports directory, when the composition root configured one.
+    pub fn exports_dir(&self) -> Option<&Path> {
+        self.exports_dir.as_deref()
+    }
+
+    /// Applies the resolved filesystem locations in one step, keeping every
+    /// derived directory from `Paths` instead of recomputing it.
+    pub fn set_runtime_paths(&mut self, paths: &Paths) {
+        self.set_runs_dir(paths.data_dir.join("runs"));
+        self.set_worktrees_dir(paths.worktrees_dir.clone());
+        self.set_data_dir(paths.data_dir.clone());
+        self.set_exports_dir(paths.exports_dir.clone());
     }
 
     pub(crate) fn update_check_cancel_handle(&self) -> Option<Arc<AtomicBool>> {
@@ -645,7 +669,11 @@ impl App {
                 None
             }
             Action::ExportVersionSummary { summary_id } => {
-                let result = summary_actions::export(self.repo.as_ref(), summary_id);
+                let Some(exports_dir) = self.exports_dir.clone() else {
+                    self.push_error("no exports directory configured");
+                    return None;
+                };
+                let result = summary_actions::export(self.repo.as_ref(), summary_id, &exports_dir);
                 self.settle(result)
             }
             Action::ReportError { message } => {

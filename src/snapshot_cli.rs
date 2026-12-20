@@ -87,8 +87,7 @@ pub fn run(args: &[String]) -> i32 {
             return 1;
         }
     };
-    let exports = paths.data_dir.join("exports");
-    let outcome = run_with(&repo, &exports, args);
+    let outcome = run_with(&repo, &paths.exports_dir, args);
     print!("{}", outcome.stdout);
     eprint!("{}", outcome.stderr);
     outcome.code

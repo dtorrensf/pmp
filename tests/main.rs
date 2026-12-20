@@ -95,6 +95,14 @@ fn paths_module_owns_the_xdg_layout() {
         source.contains("logs"),
         "paths.rs must own the logs directory"
     );
+    assert!(
+        source.contains("exports_dir"),
+        "paths.rs must own the exports directory"
+    );
+    assert!(
+        source.contains("update_check_file"),
+        "paths.rs must own the update check cache"
+    );
 }
 
 #[test]
@@ -157,6 +165,174 @@ fn binary_mcp_arg_responds_to_initialize_then_exits_cleanly() {
         temp_dir.path().join("pmp/logs/pmp.log").is_file(),
         "pmp mcp must create its log file without touching stdout"
     );
+}
+
+fn mcp_request(
+    writer: &mut impl std::io::Write,
+    reader: &mut impl std::io::BufRead,
+    id: u64,
+    method: &str,
+    params: serde_json::Value,
+) -> serde_json::Value {
+    let request = serde_json::json!({
+        "jsonrpc": "2.0",
+        "id": id,
+        "method": method,
+        "params": params,
+    });
+    writeln!(writer, "{request}").unwrap();
+    writer.flush().unwrap();
+    loop {
+        let mut line = String::new();
+        let read = reader.read_line(&mut line).unwrap();
+        assert!(read > 0, "MCP server closed before answering {method}");
+        let message: serde_json::Value = serde_json::from_str(&line).unwrap();
+        if message.get("id") == Some(&serde_json::json!(id)) {
+            return message;
+        }
+    }
+}
+
+fn mcp_tool_call(
+    writer: &mut impl std::io::Write,
+    reader: &mut impl std::io::BufRead,
+    id: u64,
+    name: &str,
+    arguments: serde_json::Value,
+) -> serde_json::Value {
+    let response = mcp_request(
+        writer,
+        reader,
+        id,
+        "tools/call",
+        serde_json::json!({ "name": name, "arguments": arguments }),
+    );
+    assert_ne!(response["result"]["isError"], true, "{response}");
+    let text = response["result"]["content"][0]["text"]
+        .as_str()
+        .unwrap_or_else(|| panic!("{name} should return a text block: {response}"));
+    serde_json::from_str(text).unwrap_or_else(|error| panic!("{name}: {error}: {text}"))
+}
+
+#[test]
+fn binary_mcp_exports_stay_inside_pmp_data_dir() {
+    use std::io::Write as _;
+
+    let root = tempfile::tempdir().unwrap();
+    let data_dir = root.path().join("custom-pmp");
+    let platform_data = root.path().join("platform-data");
+    let mut child = Command::new(env!("CARGO_BIN_EXE_pmp"))
+        .arg("mcp")
+        .env("PMP_DATA_DIR", &data_dir)
+        .env("XDG_DATA_HOME", &platform_data)
+        .env("XDG_CONFIG_HOME", root.path().join("config"))
+        .env("HOME", root.path())
+        .stdin(std::process::Stdio::piped())
+        .stdout(std::process::Stdio::piped())
+        .stderr(std::process::Stdio::piped())
+        .spawn()
+        .expect("pmp mcp should spawn");
+    let mut writer = child.stdin.take().unwrap();
+    let mut reader = std::io::BufReader::new(child.stdout.take().unwrap());
+    let initialized = mcp_request(
+        &mut writer,
+        &mut reader,
+        1,
+        "initialize",
+        serde_json::json!({
+            "protocolVersion": "2024-11-05",
+            "capabilities": {},
+            "clientInfo": { "name": "test", "version": "1.0" }
+        }),
+    );
+    assert!(initialized.get("error").is_none(), "{initialized}");
+    writeln!(
+        writer,
+        "{}",
+        serde_json::json!({ "jsonrpc": "2.0", "method": "notifications/initialized" })
+    )
+    .unwrap();
+
+    let project = mcp_tool_call(
+        &mut writer,
+        &mut reader,
+        2,
+        "create_project",
+        serde_json::json!({ "name": "Alpha", "description": "" }),
+    );
+    let project_id = project["id"].as_i64().unwrap();
+    let version = mcp_tool_call(
+        &mut writer,
+        &mut reader,
+        3,
+        "create_version",
+        serde_json::json!({ "project_id": project_id, "name": "1.0.0" }),
+    );
+    let version_id = version["id"].as_i64().unwrap();
+    let task = mcp_tool_call(
+        &mut writer,
+        &mut reader,
+        4,
+        "create_task",
+        serde_json::json!({
+            "project_id": project_id,
+            "version_id": version_id,
+            "name": "Done task",
+            "context": "",
+            "requirements": "",
+            "benefits": "",
+            "priority": "High"
+        }),
+    );
+    let task_id = task["id"].as_i64().unwrap();
+    mcp_tool_call(
+        &mut writer,
+        &mut reader,
+        5,
+        "update_task_status",
+        serde_json::json!({ "task_id": task_id, "status": "done" }),
+    );
+    let summary = mcp_tool_call(
+        &mut writer,
+        &mut reader,
+        6,
+        "compact_version",
+        serde_json::json!({ "version_id": version_id, "summary": "Done" }),
+    );
+    let summary_id = summary["id"].as_i64().unwrap();
+
+    let summary_export = mcp_tool_call(
+        &mut writer,
+        &mut reader,
+        7,
+        "export_version_summary",
+        serde_json::json!({ "summary_id": summary_id }),
+    );
+    let release_export = mcp_tool_call(
+        &mut writer,
+        &mut reader,
+        8,
+        "export_release_notes",
+        serde_json::json!({ "version_id": version_id }),
+    );
+    for exported in [summary_export, release_export] {
+        let path = std::path::PathBuf::from(exported["path"].as_str().unwrap());
+        assert!(
+            path.starts_with(&data_dir),
+            "{} should live inside {}",
+            path.display(),
+            data_dir.display()
+        );
+        assert!(path.is_file(), "{} should exist", path.display());
+    }
+    assert!(
+        !platform_data.join("pmp").exists(),
+        "exports must not fall back to the platform data dir"
+    );
+
+    drop(writer);
+    let status = child.wait().expect("pmp mcp should exit");
+    assert!(status.success(), "pmp mcp should exit cleanly");
 }
 
 #[test]

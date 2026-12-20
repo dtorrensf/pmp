@@ -6,6 +6,7 @@ use crate::db::repository::{
 use crate::db::stub::StubRepository;
 use crate::domain::task::{Priority, Status};
 use crate::domain::version::VersionStatus;
+use crate::paths::Paths;
 use crate::screens::components::toast::Severity;
 use crate::screens::test_utils::key_event;
 use crate::screens::{Action, Screen};
@@ -191,6 +192,11 @@ fn delete_version_removes_it_and_navigates_to_project() {
 #[test]
 fn export_version_summary_writes_file_and_sets_notice() {
     let (repo, mut app) = setup_app();
+    let root = tempfile::tempdir().unwrap();
+    let override_dir = root.path().join("custom-pmp");
+    let platform_dir = root.path().join("platform-data");
+    let paths = Paths::from_sources(Some(&override_dir), Some(platform_dir.clone()), None).unwrap();
+    app.set_exports_dir(paths.exports_dir.clone());
     let pid = repo.create_project("Alpha", "", None).unwrap().id.unwrap();
     let v = repo.create_version(pid, "v1.0.0", "").unwrap().id.unwrap();
     let task = repo
@@ -209,6 +215,11 @@ fn export_version_summary_writes_file_and_sets_notice() {
     assert_eq!(app.toasts().current().unwrap().severity, Severity::Success);
     assert!(notice.starts_with("Exported to "));
     let path = notice.trim_start_matches("Exported to ");
-    assert!(std::path::Path::new(path).exists());
-    std::fs::remove_file(path).unwrap();
+    let path = std::path::Path::new(path);
+    assert!(path.exists());
+    assert_eq!(
+        path.parent().unwrap(),
+        override_dir.join("exports").canonicalize().unwrap()
+    );
+    assert!(!platform_dir.join("pmp").exists());
 }

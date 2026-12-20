@@ -7,7 +7,7 @@
 //! next status. Doing it here keeps the TUI, MCP and the future ACP client from
 //! reimplementing that sequence.
 
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 
 use serde::{Deserialize, Serialize};
 
@@ -154,9 +154,13 @@ pub fn delete(repo: &dyn Repository, version_id: i64, summary_id: i64) -> Result
     repo.delete_version_summary(summary_id)
 }
 
-/// Writes the Markdown export of a summary inside the app's exports folder.
-pub fn export_markdown(repo: &dyn Repository, summary_id: i64) -> Result<PathBuf, AppError> {
-    super::export::export_version_summary_markdown(repo, summary_id)
+/// Writes the Markdown export of a summary inside `exports_dir`.
+pub fn export_markdown(
+    repo: &dyn Repository,
+    summary_id: i64,
+    exports_dir: &Path,
+) -> Result<PathBuf, AppError> {
+    super::export::export_version_summary_markdown(repo, summary_id, exports_dir)
 }
 
 #[cfg(test)]

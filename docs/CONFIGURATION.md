@@ -35,7 +35,7 @@ See also: [MCP contract](MCP-1.0.md) · [Migration from 0.6.x](MIGRATION-1.0.md)
 |---|---|
 | `~/.config/pmp/config.toml` | everything below; `$XDG_CONFIG_HOME/pmp/config.toml` when `XDG_CONFIG_HOME` is set on any platform, otherwise the platform config dir (`~/Library/Application Support/pmp/config.toml` on macOS, `%APPDATA%\pmp\config.toml` on Windows). `pmp config path` prints it. |
 | `~/.config/pmp/theme.toml` | legacy palette file, still honored below `config.toml`. |
-| `~/.local/share/pmp/` | data dir: `$PMP_DATA_DIR` when set; otherwise the platform data dir joined with `pmp` (`$XDG_DATA_HOME/pmp` on Linux, `~/Library/Application Support/pmp` on macOS, `%APPDATA%\pmp` on Windows). Holds `pmp.db`, `backups/`, `exports/`, `runs/`, `worktrees/`, `logs/`. |
+| `~/.local/share/pmp/` | data dir: `$PMP_DATA_DIR` when set; otherwise the platform data dir joined with `pmp` (`$XDG_DATA_HOME/pmp` on Linux, `~/Library/Application Support/pmp` on macOS, `%APPDATA%\pmp` on Windows). Holds `pmp.db`, `backups/`, `exports/`, `update-check.json`, `runs/`, `worktrees/`, `logs/`. |
 | `~/.local/share/pmp/pmp.db` | shared SQLite store (WAL). Never edit directly; use MCP/tools. |
 | `~/.local/share/pmp/backups/` | automatic pre-migration backups; snapshot default output is `exports/`. |
 | `~/.local/share/pmp/runs/` | per-session JSONL transcripts (`<run id>.jsonl`, versioned envelopes), restrictive permissions. |

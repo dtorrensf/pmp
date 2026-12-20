@@ -44,19 +44,9 @@ pub fn render(
     Ok(render_markdown(&input))
 }
 
-/// Renders the release notes inside the app's exports folder and returns the
-/// written path.
+/// Renders the release notes inside `exports_dir` and returns the written
+/// path.
 pub fn export(
-    repo: &dyn Repository,
-    version_id: i64,
-    summary_id: Option<i64>,
-) -> Result<PathBuf, AppError> {
-    let base = export::default_exports_dir()?;
-    export_to(repo, version_id, summary_id, &base)
-}
-
-/// Shared by tests: writes under `exports_dir` instead of the data dir.
-pub(crate) fn export_to(
     repo: &dyn Repository,
     version_id: i64,
     summary_id: Option<i64>,
@@ -330,7 +320,7 @@ mod tests {
     use crate::domain::task::{Priority, Status};
     use crate::domain::version::VersionStatus;
 
-    use super::{export_to, render};
+    use super::{export, render};
 
     struct Fixture {
         repo: StubRepository,
@@ -518,7 +508,7 @@ mod tests {
     fn export_writes_a_markdown_file_inside_the_exports_dir() {
         let f = fixture();
         let dir = tempfile::tempdir().unwrap();
-        let path = export_to(&f.repo, f.version_id, None, dir.path()).unwrap();
+        let path = export(&f.repo, f.version_id, None, dir.path()).unwrap();
         assert_eq!(
             path.parent().unwrap().canonicalize().unwrap(),
             dir.path().canonicalize().unwrap()

@@ -20,29 +20,10 @@ const MAX_FLOWCHART_TASKS: usize = 20;
 /// Maximum length of the version-name portion of an export file name.
 const MAX_EXPORT_STEM_LEN: usize = 80;
 
-/// Writes the Markdown export for `summary_id` to the data dir exports folder
-/// and returns the path written. The destination is always chosen by the
-/// server: clients cannot ask for an arbitrary path.
+/// Writes the Markdown export for `summary_id` inside `exports_dir` and returns
+/// the path written. The destination is always chosen by the caller from the
+/// resolved paths: clients cannot ask for an arbitrary path.
 pub fn export_version_summary_markdown(
-    repo: &dyn Repository,
-    summary_id: i64,
-) -> Result<PathBuf, AppError> {
-    let base = default_exports_dir()?;
-    export_version_summary_markdown_to(repo, summary_id, &base)
-}
-
-/// The exports folder under the app's data dir. Shared by the version-summary
-/// and release-notes exporters.
-pub(crate) fn default_exports_dir() -> Result<PathBuf, AppError> {
-    Ok(dirs::data_dir()
-        .ok_or_else(|| AppError::Validation("no data directory available".to_string()))?
-        .join("pmp")
-        .join("exports"))
-}
-
-/// Shared by tests: writes the export under `exports_dir` instead of the data
-/// dir, applying the same sanitization and confinement checks.
-pub(crate) fn export_version_summary_markdown_to(
     repo: &dyn Repository,
     summary_id: i64,
     exports_dir: &Path,
@@ -347,8 +328,7 @@ mod tests {
             .unwrap();
         let summary = compacted(&repo, v);
         let dir = tempfile::tempdir().unwrap();
-        let path =
-            export_version_summary_markdown_to(&repo, summary.id.unwrap(), dir.path()).unwrap();
+        let path = export_version_summary_markdown(&repo, summary.id.unwrap(), dir.path()).unwrap();
         let base = dir.path().canonicalize().unwrap();
         assert_eq!(path.parent().unwrap().canonicalize().unwrap(), base);
         assert!(path.exists());

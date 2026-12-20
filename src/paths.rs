@@ -31,6 +31,12 @@ pub struct Paths {
     pub logs_dir: PathBuf,
     /// `~/.local/share/pmp/pmp.db`, the shared SQLite database.
     pub db_path: PathBuf,
+    /// `~/.local/share/pmp/exports`, where Markdown and snapshot exports are
+    /// written by the TUI, the MCP server and the CLI.
+    pub exports_dir: PathBuf,
+    /// `~/.local/share/pmp/update-check.json`, the cache of the background
+    /// update check.
+    pub update_check_file: PathBuf,
     /// `~/.local/share/pmp/worktrees`, where each agent run gets its own Git
     /// worktree (`run-<run id>`). Outside every project checkout.
     pub worktrees_dir: PathBuf,
@@ -40,14 +46,35 @@ impl Paths {
     /// Resolves the platform directories for this process.
     pub fn discover() -> anyhow::Result<Self> {
         let override_dir = std::env::var_os(PMP_DATA_DIR_ENV);
-        let data_dir = resolve_data_dir(override_dir.as_deref().map(Path::new), dirs::data_dir())?;
-        Ok(Self {
-            config_file: config_dir().map(|dir| dir.join(CONFIG_FILE)),
+        Self::from_sources(
+            override_dir.as_deref().map(Path::new),
+            dirs::data_dir(),
+            config_dir().map(|dir| dir.join(CONFIG_FILE)),
+        )
+    }
+
+    /// Resolves the complete path set from an explicit `PMP_DATA_DIR` override
+    /// and the platform directories. Pure so tests never need to mutate the
+    /// process environment.
+    pub(crate) fn from_sources(
+        override_dir: Option<&Path>,
+        platform_data_dir: Option<PathBuf>,
+        config_file: Option<PathBuf>,
+    ) -> anyhow::Result<Self> {
+        let data_dir = resolve_data_dir(override_dir, platform_data_dir)?;
+        Ok(Self::with_data_dir(data_dir, config_file))
+    }
+
+    fn with_data_dir(data_dir: PathBuf, config_file: Option<PathBuf>) -> Self {
+        Self {
+            config_file,
             logs_dir: data_dir.join("logs"),
             db_path: data_dir.join("pmp.db"),
+            exports_dir: data_dir.join("exports"),
+            update_check_file: data_dir.join("update-check.json"),
             worktrees_dir: data_dir.join("worktrees"),
             data_dir,
-        })
+        }
     }
 
     /// Creates the data directory so the database and the logs can be created.
@@ -58,14 +85,10 @@ impl Paths {
     /// Paths rooted at `root`, for tests and sandboxes.
     #[cfg(test)]
     pub fn in_root(root: &std::path::Path) -> Self {
-        let data_dir = root.join("data").join("pmp");
-        Self {
-            config_file: Some(root.join("config").join(CONFIG_FILE)),
-            logs_dir: data_dir.join("logs"),
-            db_path: data_dir.join("pmp.db"),
-            worktrees_dir: data_dir.join("worktrees"),
-            data_dir,
-        }
+        Self::with_data_dir(
+            root.join("data").join("pmp"),
+            Some(root.join("config").join(CONFIG_FILE)),
+        )
     }
 }
 
@@ -151,5 +174,24 @@ mod tests {
     #[test]
     fn a_missing_override_and_platform_directory_is_an_error() {
         assert!(resolve_data_dir(None, None).is_err());
+    }
+
+    #[test]
+    fn pmp_data_dir_override_roots_exports_and_update_cache() {
+        let root = tempfile::tempdir().unwrap();
+        let override_dir = root.path().join("custom-pmp");
+        let platform_dir = root.path().join("platform-data");
+
+        let paths =
+            Paths::from_sources(Some(&override_dir), Some(platform_dir.clone()), None).unwrap();
+
+        assert_eq!(paths.exports_dir, override_dir.join("exports"));
+        assert_eq!(
+            paths.update_check_file,
+            override_dir.join("update-check.json")
+        );
+        let default_data_dir = platform_dir.join("pmp");
+        assert!(!paths.exports_dir.starts_with(&default_data_dir));
+        assert!(!paths.update_check_file.starts_with(&default_data_dir));
     }
 }

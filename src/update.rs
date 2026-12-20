@@ -114,10 +114,22 @@ fn check_for_update(current: &str) -> Option<String> {
     fetch_latest_version(&latest_release_url(), current)
 }
 
-/// Starts [`run_update_check`] on a background thread and returns its result
-/// slot and cancellation flag.
-pub fn spawn_check(current: &'static str) -> (Arc<OnceLock<String>>, Arc<AtomicBool>) {
-    spawn_with(current, run_update_check)
+/// Starts the update check on a background thread, caching its result at the
+/// resolved `state_file`, and returns its result slot and cancellation flag.
+pub fn spawn_check(
+    current: &'static str,
+    state_file: PathBuf,
+) -> (Arc<OnceLock<String>>, Arc<AtomicBool>) {
+    spawn_with(current, move |current, slot, cancelled| {
+        run_update_check_with_cancel(
+            current,
+            slot,
+            Some(&state_file),
+            now_unix(),
+            cancelled,
+            || check_for_update(current),
+        );
+    })
 }
 
 /// Runs `job` on a background thread with a fresh slot and cancellation flag.
@@ -132,20 +144,6 @@ where
     let thread_cancelled = cancelled.clone();
     std::thread::spawn(move || job(current, &thread_slot, &thread_cancelled));
     (slot, cancelled)
-}
-
-/// Runs the update check against the real clock, data directory and GitHub,
-/// publishing a newer version (if any) into `slot`.
-fn run_update_check(current: &str, slot: &Arc<OnceLock<String>>, cancelled: &AtomicBool) {
-    let state_file = dirs::data_dir().map(|data_dir| state_path(&data_dir));
-    run_update_check_with_cancel(
-        current,
-        slot,
-        state_file.as_deref(),
-        now_unix(),
-        cancelled,
-        || check_for_update(current),
-    );
 }
 
 /// Core of the update check with every external dependency injected:
@@ -225,10 +223,6 @@ fn now_unix() -> u64 {
         .duration_since(UNIX_EPOCH)
         .map(|d| d.as_secs())
         .unwrap_or(0)
-}
-
-fn state_path(data_dir: &Path) -> PathBuf {
-    data_dir.join("pmp").join("update-check.json")
 }
 
 fn load_state(path: &Path) -> Option<UpdateCheckState> {
@@ -485,14 +479,25 @@ mod tests {
     }
 
     #[test]
-    fn state_path_is_inside_pmp_data_dir() {
-        let temp_dir = tempfile::tempdir().unwrap();
-        let data_dir = temp_dir.path().join("data");
+    fn update_cache_stays_inside_the_pmp_data_dir_override() {
+        let root = tempfile::tempdir().unwrap();
+        let override_dir = root.path().join("custom-pmp");
+        let platform_dir = root.path().join("platform-data");
+        let paths = crate::paths::Paths::from_sources(
+            Some(&override_dir),
+            Some(platform_dir.clone()),
+            None,
+        )
+        .unwrap();
+        let slot = empty_slot();
 
-        assert_eq!(
-            state_path(&data_dir),
-            data_dir.join("pmp").join("update-check.json")
-        );
+        run_update_check_with("0.3.0", &slot, Some(&paths.update_check_file), 500, || {
+            Some("0.4.0".to_string())
+        });
+
+        assert!(paths.update_check_file.starts_with(&override_dir));
+        assert!(paths.update_check_file.is_file());
+        assert!(!platform_dir.join("pmp").join("update-check.json").exists());
     }
 
     #[test]

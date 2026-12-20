@@ -26,7 +26,8 @@ async fn main() -> anyhow::Result<()> {
         Some("mcp") => {
             let paths = Paths::discover()?;
             pmp::logging::init(&config.logging, &paths.logs_dir);
-            pmp::mcp::serve(&args[2..], open_repo(&config, &paths)?, config.mcp.timeout).await?
+            let repo = open_repo(&config, &paths)?;
+            pmp::mcp::serve(&args[2..], repo, config.mcp.timeout, paths.exports_dir).await?
         }
         Some(arg) => {
             eprintln!("error: unknown argument '{}'\n\n{}", arg, HELP);
@@ -41,10 +42,10 @@ async fn main() -> anyhow::Result<()> {
                     .ok()
                     .map(|dir| dir.to_string_lossy().into_owned()),
             );
-            app.set_pending_update(pmp::update::spawn_check(env!("CARGO_PKG_VERSION")));
-            app.set_runs_dir(paths.data_dir.join("runs"));
-            app.set_worktrees_dir(paths.worktrees_dir.clone());
-            app.set_data_dir(paths.data_dir.clone());
+            let version = env!("CARGO_PKG_VERSION");
+            let update = pmp::update::spawn_check(version, paths.update_check_file.clone());
+            app.set_pending_update(update);
+            app.set_runtime_paths(&paths);
             pmp::tui::run(app, &config).await?
         }
     }
@@ -53,8 +54,6 @@ async fn main() -> anyhow::Result<()> {
 
 fn open_repo(config: &Config, paths: &Paths) -> anyhow::Result<Arc<SqliteRepository>> {
     paths.ensure_data_dir().context("create data directory")?;
-    Ok(Arc::new(SqliteRepository::open_with(
-        &paths.db_path,
-        config.database.busy,
-    )?))
+    let repo = SqliteRepository::open_with(&paths.db_path, config.database.busy)?;
+    Ok(Arc::new(repo))
 }
