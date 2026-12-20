@@ -109,10 +109,10 @@
 
 ### Build
 
-* Run the test suite on Linux, macOS and Windows (R1) and keep the format,
-  clippy and coverage gates on Linux. A pinned job verifies the declared
-  **Rust 1.92 MSRV**, and a supply-chain job audits advisories plus every
-  dependency license against the AGPL-3.0 allowlist.
+* Run the test suite on Linux and Windows (R1) and keep the format, clippy
+  and coverage gates on Linux. A pinned job verifies the declared **Rust 1.92
+  MSRV**, and a supply-chain job audits advisories plus every dependency
+  license against the AGPL-3.0 allowlist.
 
 ### Performance
 

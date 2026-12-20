@@ -34,9 +34,9 @@ jobs:
         run: cargo clippy --all-targets --all-features -- -D warnings
 
   # ACP launches child processes over pipes and resolves working directories,
-  # so behavior genuinely differs between Linux, macOS and Windows. Run the
-  # whole suite on all three; the Linux gates above stay the single source of
-  # formatting, lint and coverage truth.
+  # so behavior genuinely differs between Linux and Windows. Run the whole
+  # suite on both; the Linux gates above stay the single source of formatting,
+  # lint and coverage truth.
   test:
     name: test (${{ matrix.os }})
     runs-on: ${{ matrix.os }}
