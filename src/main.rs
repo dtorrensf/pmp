@@ -2,10 +2,8 @@
 // SPDX-License-Identifier: AGPL-3.0-or-later
 use std::sync::Arc;
 
-use anyhow::Context;
 use pmp::app::App;
 use pmp::config::Config;
-use pmp::db::sqlite::SqliteRepository;
 use pmp::paths::Paths;
 const HELP: &str = include_str!("../help.txt");
 
@@ -26,7 +24,7 @@ async fn main() -> anyhow::Result<()> {
         Some("mcp") => {
             let paths = Paths::discover()?;
             pmp::logging::init(&config.logging, &paths.logs_dir);
-            let repo = open_repo(&config, &paths)?;
+            let repo = Arc::new(pmp::cli::open_store(&config, &paths)?);
             pmp::mcp::serve(&args[2..], repo, config.mcp.timeout, paths.exports_dir).await?
         }
         Some(arg) => {
@@ -36,7 +34,7 @@ async fn main() -> anyhow::Result<()> {
         None => {
             let paths = Paths::discover()?;
             pmp::logging::init(&config.logging, &paths.logs_dir);
-            let mut app = App::new(open_repo(&config, &paths)?);
+            let mut app = App::new(Arc::new(pmp::cli::open_store(&config, &paths)?));
             app.set_default_working_dir(
                 std::env::current_dir()
                     .ok()
@@ -50,10 +48,4 @@ async fn main() -> anyhow::Result<()> {
         }
     }
     Ok(())
-}
-
-fn open_repo(config: &Config, paths: &Paths) -> anyhow::Result<Arc<SqliteRepository>> {
-    paths.ensure_data_dir().context("create data directory")?;
-    let repo = SqliteRepository::open_with(&paths.db_path, config.database.busy)?;
-    Ok(Arc::new(repo))
 }

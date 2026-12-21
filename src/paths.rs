@@ -49,7 +49,7 @@ impl Paths {
         Self::from_sources(
             override_dir.as_deref().map(Path::new),
             dirs::data_dir(),
-            config_dir().map(|dir| dir.join(CONFIG_FILE)),
+            config_file(),
         )
     }
 
@@ -87,7 +87,7 @@ impl Paths {
     pub fn in_root(root: &std::path::Path) -> Self {
         Self::with_data_dir(
             root.join("data").join("pmp"),
-            Some(root.join("config").join(CONFIG_FILE)),
+            Some(config_file_in(&root.join("config"))),
         )
     }
 }
@@ -98,6 +98,17 @@ impl Paths {
 pub fn config_dir() -> Option<PathBuf> {
     let override_dir = std::env::var_os(XDG_CONFIG_HOME_ENV);
     resolve_config_dir(override_dir.as_deref().map(Path::new), dirs::config_dir())
+}
+
+/// Resolves the user's `config.toml` (`pmp/config.toml` under the config
+/// directory). `None` when no config directory is known.
+pub fn config_file() -> Option<PathBuf> {
+    config_dir().map(|dir| config_file_in(&dir))
+}
+
+/// The `config.toml` path under a base configuration directory.
+pub(crate) fn config_file_in(config_dir: &Path) -> PathBuf {
+    config_dir.join(CONFIG_FILE)
 }
 
 /// Pure helper behind [`config_dir`].
@@ -149,6 +160,15 @@ mod tests {
     #[test]
     fn a_missing_config_override_and_platform_directory_is_none() {
         assert_eq!(resolve_config_dir(None, None), None);
+    }
+
+    #[test]
+    fn config_file_lives_under_the_config_directory() {
+        let base = Path::new("/home/me/.config");
+        assert_eq!(
+            config_file_in(base),
+            PathBuf::from("/home/me/.config/pmp/config.toml")
+        );
     }
 
     #[test]

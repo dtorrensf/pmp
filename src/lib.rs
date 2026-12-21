@@ -4,6 +4,7 @@ pub mod acp;
 pub mod agents_cli;
 pub mod app;
 pub mod application;
+pub mod cli;
 pub mod config;
 pub mod config_cli;
 pub mod config_file;
@@ -41,7 +42,7 @@ mod tests {
     #[allow(unused_imports)]
     fn lib_reexports_public_modules() {
         use crate::{
-            acp, agents_cli, app, application, config_file, db, doctor, domain, logging, mcp,
+            acp, agents_cli, app, application, cli, config_file, db, doctor, domain, logging, mcp,
             paths, release_cli, repository, screens, snapshot_cli, task_cli, tui, workspace,
         };
     }

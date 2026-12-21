@@ -32,9 +32,9 @@ use tokio::sync::mpsc::unbounded_channel;
 use crate::acp::profiles;
 use crate::acp::{Decision, SessionUpdate};
 use crate::application::runs::{self, CleanupOptions, PreparedRun};
+use crate::cli::open_store;
 use crate::config::Config;
 use crate::db::repository::Repository;
-use crate::db::sqlite::SqliteRepository;
 use crate::domain::agent_run::{AgentRun, AgentRunStatus, RunWorkspace};
 use crate::domain::error::AppError;
 use crate::paths::Paths;
@@ -269,15 +269,11 @@ pub async fn run(config: &Config, args: &[String]) -> i32 {
             return 1;
         }
     };
-    if let Err(error) = paths.ensure_data_dir() {
-        eprintln!("pmp task: create data directory: {error}");
-        return 1;
-    }
     crate::logging::init(&config.logging, &paths.logs_dir);
-    let repo = match SqliteRepository::open_with(&paths.db_path, config.database.busy) {
+    let repo = match open_store(config, &paths) {
         Ok(repo) => std::sync::Arc::new(repo),
         Err(error) => {
-            eprintln!("pmp task: {error}");
+            eprintln!("pmp task: {error:#}");
             return 1;
         }
     };

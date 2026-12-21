@@ -26,7 +26,7 @@ use crate::acp::AcpClient;
 use crate::acp::catalog::{self, CatalogEntry, Detection, Platform, State};
 use crate::acp::profiles;
 use crate::acp::protocol::InitializeResponse;
-use crate::config::{self, AgentProfile, Config};
+use crate::config::{AgentProfile, Config};
 use crate::config_file::{self, Change, Existing, Profile};
 use crate::domain::error::{AppError, ErrorCode};
 
@@ -37,38 +37,11 @@ pub const HELP: &str = include_str!("agents_cli/help.txt");
 /// enough that a hung agent does not block the command.
 pub const TEST_TIMEOUT: Duration = Duration::from_secs(15);
 
-/// Exit code and streams of one invocation.
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub struct Outcome {
-    pub code: i32,
-    pub stdout: String,
-    pub stderr: String,
-}
-
-impl Outcome {
-    fn ok(stdout: impl Into<String>) -> Self {
-        Self {
-            code: 0,
-            stdout: stdout.into(),
-            stderr: String::new(),
-        }
-    }
-
-    fn failure(message: impl Into<String>) -> Self {
-        Self {
-            code: 1,
-            stdout: String::new(),
-            stderr: format!("{}\n", message.into()),
-        }
-    }
-}
+pub use crate::cli::Outcome;
 
 /// Production entry point: prints the outcome and returns the exit code.
 pub async fn run(config: &Config, args: &[String]) -> i32 {
-    let outcome = run_with(config, args, TEST_TIMEOUT).await;
-    print!("{}", outcome.stdout);
-    eprint!("{}", outcome.stderr);
-    outcome.code
+    run_with(config, args, TEST_TIMEOUT).await.print()
 }
 
 /// Runs one `pmp agents` invocation with an explicit handshake timeout, so
@@ -293,8 +266,7 @@ const SETUP_USAGE: &str = "usage: pmp agents setup [--agent <id>] [--name <name>
 /// Production `pmp agents setup`: resolves `config.toml` and talks to the
 /// terminal.
 async fn setup_command(config: &Config, args: &[String]) -> Outcome {
-    let Some(config_file) = crate::paths::config_dir().map(|dir| dir.join(config::CONFIG_FILE))
-    else {
+    let Some(config_file) = crate::paths::config_file() else {
         return Outcome::failure(
             "pmp agents setup: no config directory is known; set XDG_CONFIG_HOME or HOME",
         );

@@ -62,8 +62,8 @@ fn main_rs_injects_the_resolved_configuration() {
         "main.rs must resolve the configuration once, in the composition root"
     );
     assert!(
-        source.contains("config.database.busy"),
-        "main.rs must inject the database lock policy"
+        source.contains("pmp::cli::open_store(&config, &paths)"),
+        "main.rs must open the store through the shared composition helper"
     );
     assert!(
         source.contains("config.mcp.timeout"),

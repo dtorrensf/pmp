@@ -9,12 +9,11 @@
 use std::path::PathBuf;
 
 use crate::application::release_notes;
+use crate::cli::{Outcome, open_store, write_atomically};
 use crate::config::Config;
 use crate::db::repository::Repository;
-use crate::db::sqlite::SqliteRepository;
 use crate::domain::error::AppError;
 use crate::paths::Paths;
-use crate::snapshot_cli::{Outcome, write_atomically};
 
 /// Help printed by `pmp release-notes`, `-h` and `--help`.
 pub const HELP: &str = include_str!("release_cli/help.txt");
@@ -38,21 +37,14 @@ pub fn run(args: &[String]) -> i32 {
             return 1;
         }
     };
-    if let Err(error) = paths.ensure_data_dir() {
-        eprintln!("pmp release-notes: create data directory: {error}");
-        return 1;
-    }
-    let repo = match SqliteRepository::open_with(&paths.db_path, config.database.busy) {
+    let repo = match open_store(&config, &paths) {
         Ok(repo) => repo,
         Err(error) => {
-            eprintln!("pmp release-notes: {error}");
+            eprintln!("pmp release-notes: {error:#}");
             return 1;
         }
     };
-    let outcome = run_with(&repo, args);
-    print!("{}", outcome.stdout);
-    eprint!("{}", outcome.stderr);
-    outcome.code
+    run_with(&repo, args).print()
 }
 
 /// Runs one `pmp release-notes` invocation against `repo`.

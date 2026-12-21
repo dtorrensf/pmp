@@ -124,7 +124,7 @@ impl Config {
     /// config directory in production) and applies the environment on top. A
     /// missing file is not an error.
     pub fn from_dir(config_dir: &Path, lookup: impl Fn(&str) -> Option<String>) -> Config {
-        let config_file = read_file(config_dir.join(CONFIG_FILE));
+        let config_file = read_file(crate::paths::config_file_in(config_dir));
         let theme_file = read_file(config_dir.join(theme::THEME_FILE));
         Config::from_sources(config_file.as_deref(), theme_file.as_deref(), lookup)
     }

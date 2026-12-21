@@ -37,45 +37,16 @@ use crate::screens::components::theme::{self, NO_COLOR_ENV, THEME_ENV, ThemeFile
 /// without Rust escaping.
 pub const HELP: &str = include_str!("config_cli/help.txt");
 
-/// Exit code and streams of one invocation. Keeping them in a value makes the
-/// whole command testable without spawning a process.
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub struct Outcome {
-    pub code: i32,
-    pub stdout: String,
-    pub stderr: String,
-}
-
-impl Outcome {
-    fn ok(stdout: impl Into<String>) -> Self {
-        Self {
-            code: 0,
-            stdout: stdout.into(),
-            stderr: String::new(),
-        }
-    }
-
-    fn failure(message: impl Into<String>) -> Self {
-        Self {
-            code: 1,
-            stdout: String::new(),
-            stderr: format!("{}\n", message.into()),
-        }
-    }
-}
+pub use crate::cli::Outcome;
 
 /// Production entry point: resolves `config.toml` and prints the outcome.
 pub fn run(args: &[String]) -> i32 {
-    let Some(config_file) = crate::paths::config_dir().map(|dir| dir.join(config::CONFIG_FILE))
-    else {
+    let Some(config_file) = crate::paths::config_file() else {
         eprintln!("pmp config: no config directory is known; set XDG_CONFIG_HOME or HOME");
         return 2;
     };
     let lookup = |key: &str| std::env::var(key).ok();
-    let outcome = run_with(&config_file, args, &lookup);
-    print!("{}", outcome.stdout);
-    eprint!("{}", outcome.stderr);
-    outcome.code
+    run_with(&config_file, args, &lookup).print()
 }
 
 /// Runs one `pmp config` invocation against `config_file`, reading environment
