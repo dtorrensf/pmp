@@ -54,16 +54,12 @@ pub fn export(
 ) -> Result<PathBuf, AppError> {
     let input = load(repo, version_id, summary_id)?;
     let markdown = render_markdown(&input);
-    let base = export::prepare_exports_dir(exports_dir)?;
-    let stem = export::sanitize_file_component(&input.version.name);
-    let target = base.join(format!(
-        "release-notes-{stem}-{}.md",
-        export::unix_timestamp()
-    ));
-    export::ensure_within_dir(&base, &target)?;
-    std::fs::write(&target, markdown)
-        .map_err(|e| AppError::Validation(format!("cannot write export file: {e}")))?;
-    Ok(export::client_path(target))
+    export::write_markdown_export(
+        exports_dir,
+        &input.version.name,
+        |stem| format!("release-notes-{stem}-{}.md", export::unix_timestamp()),
+        &markdown,
+    )
 }
 
 fn load(
@@ -519,6 +515,30 @@ mod tests {
         assert!(name.ends_with(".md"), "{name}");
         let written = std::fs::read_to_string(&path).unwrap();
         assert_eq!(written, render(&f.repo, f.version_id, None).unwrap());
+    }
+
+    #[test]
+    fn export_with_malicious_version_name_stays_inside_exports_dir() {
+        let f = fixture();
+        f.repo
+            .update_version(
+                f.version_id,
+                "../../../.config/evil notes",
+                "",
+                VersionStatus::Open,
+            )
+            .unwrap();
+        let dir = tempfile::tempdir().unwrap();
+        let path = export(&f.repo, f.version_id, None, dir.path()).unwrap();
+        let base = dir.path().canonicalize().unwrap();
+        assert_eq!(path.parent().unwrap().canonicalize().unwrap(), base);
+        let name = path.file_name().unwrap().to_string_lossy().into_owned();
+        assert!(
+            name.starts_with("release-notes-config-evil-notes-"),
+            "{name}"
+        );
+        assert!(!name.contains(".."), "{name}");
+        assert!(!name.contains('/'), "{name}");
     }
 
     #[test]
