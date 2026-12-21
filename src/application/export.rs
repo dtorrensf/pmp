@@ -35,8 +35,26 @@ pub fn export_version_summary_markdown(
     let project = repo.get_project(version.project_id)?;
 
     let markdown = render_markdown(&project.name, &version.name, &summary, &snapshot);
+    write_markdown_export(
+        exports_dir,
+        &version.name,
+        |stem| summary_file_name(stem, summary_id),
+        &markdown,
+    )
+}
+
+/// Writes a Markdown document inside `exports_dir` and returns its normalized
+/// path. The caller provides only the file-name convention; sanitization,
+/// confinement to the exports directory and writing stay centralized here.
+pub(crate) fn write_markdown_export(
+    exports_dir: &Path,
+    version_name: &str,
+    file_name: impl FnOnce(&str) -> String,
+    markdown: &str,
+) -> Result<PathBuf, AppError> {
     let base = prepare_exports_dir(exports_dir)?;
-    let target = export_path(&base, &version.name, summary_id);
+    let stem = sanitize_file_component(version_name);
+    let target = base.join(file_name(&stem));
     ensure_within_dir(&base, &target)?;
     std::fs::write(&target, markdown)
         .map_err(|e| AppError::Validation(format!("cannot write export file: {e}")))?;
@@ -77,13 +95,10 @@ pub(crate) fn prepare_exports_dir(dir: &Path) -> Result<PathBuf, AppError> {
         .map_err(|e| AppError::Validation(format!("cannot resolve export directory: {e}")))
 }
 
-/// Builds a file name inside `base` from a sanitized version name. The result
-/// never contains separators or `..`, because all non-alphanumeric characters
-/// are collapsed to `-`.
-fn export_path(base: &Path, version_name: &str, summary_id: i64) -> PathBuf {
-    let timestamp = unix_timestamp();
-    let stem = sanitize_file_component(version_name);
-    base.join(format!("{stem}-{summary_id}-{timestamp}.md"))
+/// Builds the version-summary export file name. The stem is already
+/// sanitized, so the result never contains separators or `..`.
+fn summary_file_name(stem: &str, summary_id: i64) -> String {
+    format!("{stem}-{summary_id}-{}.md", unix_timestamp())
 }
 
 /// Seconds since the Unix epoch, used to keep export file names unique.
@@ -289,7 +304,8 @@ mod tests {
     fn export_path_stays_inside_exports_dir() {
         let dir = tempfile::tempdir().unwrap();
         let base = dir.path().canonicalize().unwrap();
-        let path = export_path(&base, "v1.0.0", 42);
+        let stem = sanitize_file_component("v1.0.0");
+        let path = base.join(summary_file_name(&stem, 42));
         assert_eq!(path.parent().unwrap(), base);
         let name = path.file_name().unwrap().to_string_lossy().into_owned();
         assert!(name.starts_with("v1-0-0-42-"), "{name}");
@@ -303,6 +319,32 @@ mod tests {
         assert_eq!(sanitize_file_component("v1.0.0"), "v1-0-0");
         assert_eq!(sanitize_file_component("/"), "version");
         assert_eq!(sanitize_file_component("  "), "version");
+    }
+
+    #[test]
+    fn write_markdown_export_sanitizes_the_stem_and_writes_the_document() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = write_markdown_export(
+            dir.path(),
+            "../../../.config/evil",
+            |stem| format!("notes-{stem}.md"),
+            "# Notes\n",
+        )
+        .unwrap();
+        assert_eq!(
+            path.parent().unwrap().canonicalize().unwrap(),
+            dir.path().canonicalize().unwrap()
+        );
+        assert_eq!(path.file_name().unwrap(), "notes-config-evil.md");
+        assert_eq!(std::fs::read_to_string(&path).unwrap(), "# Notes\n");
+    }
+
+    #[test]
+    fn write_markdown_export_rejects_a_file_name_that_escapes_the_exports_dir() {
+        let dir = tempfile::tempdir().unwrap();
+        let err = write_markdown_export(dir.path(), "v1", |_| "../escape.md".to_string(), "x")
+            .unwrap_err();
+        assert!(matches!(err, AppError::Validation(message) if message.contains("escapes")));
     }
 
     #[test]
