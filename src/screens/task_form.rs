@@ -1447,6 +1447,7 @@ mod tests {
             UiContext::default().status_icon(match label {
                 "Todo" => Status::Todo,
                 "In Progress" => Status::InProgress,
+                "In Review" => Status::InReview,
                 _ => Status::Done,
             })
         );

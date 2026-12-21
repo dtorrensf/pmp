@@ -25,6 +25,7 @@ pub const RECENT_NOTES: usize = 5;
 pub struct TaskCounts {
     pub todo: u32,
     pub in_progress: u32,
+    pub in_review: u32,
     pub done: u32,
 }
 
@@ -35,6 +36,7 @@ impl TaskCounts {
             match task.status {
                 Status::Todo => counts.todo += 1,
                 Status::InProgress => counts.in_progress += 1,
+                Status::InReview => counts.in_review += 1,
                 Status::Done => counts.done += 1,
             }
         }
@@ -43,11 +45,11 @@ impl TaskCounts {
 
     /// Tasks not yet done: the work a deletion would throw away.
     pub fn active(&self) -> u32 {
-        self.todo + self.in_progress
+        self.todo + self.in_progress + self.in_review
     }
 
     fn total(&self) -> u32 {
-        self.todo + self.in_progress + self.done
+        self.todo + self.in_progress + self.in_review + self.done
     }
 }
 
@@ -163,11 +165,12 @@ pub fn delete_project(
         .cloned()
         .collect();
     let message = format!(
-        "project '{}' has {} active task(s) (todo {}, in progress {}). Deleting it removes {} task(s), {} version(s) and {} summary(ies). Retry with confirm=true to delete it anyway.",
+        "project '{}' has {} active task(s) (todo {}, in progress {}, in review {}). Deleting it removes {} task(s), {} version(s) and {} summary(ies). Retry with confirm=true to delete it anyway.",
         project.name,
         counts.active(),
         counts.todo,
         counts.in_progress,
+        counts.in_review,
         counts.total(),
         versions.len(),
         summaries,
@@ -200,11 +203,12 @@ pub fn delete_version(
         .cloned()
         .collect();
     let message = format!(
-        "version '{}' has {} active task(s) (todo {}, in progress {}). Deleting it removes {} task(s) and {} summary(ies). Retry with confirm=true to delete it anyway.",
+        "version '{}' has {} active task(s) (todo {}, in progress {}, in review {}). Deleting it removes {} task(s) and {} summary(ies). Retry with confirm=true to delete it anyway.",
         version.name,
         counts.active(),
         counts.todo,
         counts.in_progress,
+        counts.in_review,
         counts.total(),
         summaries,
     );
@@ -228,9 +232,11 @@ pub fn delete_task(
 ) -> Result<Deleted, AppError> {
     let task = repo.get_task(task_id)?;
     let dependents = repo.get_dependents(task_id)?;
-    let in_progress = task.status == Status::InProgress;
+    let in_progress = matches!(task.status, Status::InProgress | Status::InReview);
     let message = if dependents.is_empty() {
-        format!("task {task_id} is in progress. Retry with confirm=true to delete it anyway.")
+        format!(
+            "task {task_id} is in progress or awaiting review. Retry with confirm=true to delete it anyway."
+        )
     } else {
         format!(
             "task {task_id} is a dependency of {} task(s) ({}). Deleting it removes those links and may unblock them. Retry with confirm=true to delete it anyway.",
@@ -251,7 +257,8 @@ pub fn delete_task(
     repo.delete_task(task_id)?;
     let counts = TaskCounts {
         todo: u32::from(task.status == Status::Todo),
-        in_progress: u32::from(in_progress),
+        in_progress: u32::from(task.status == Status::InProgress),
+        in_review: u32::from(task.status == Status::InReview),
         done: u32::from(task.status == Status::Done),
     };
     Ok(Deleted {
@@ -452,6 +459,29 @@ mod tests {
             delete_task(&repo, free, false).unwrap().removed.tasks.todo,
             1
         );
+    }
+
+    #[test]
+    fn in_review_is_active_for_counts_and_delete_confirmation() {
+        let (repo, pid, vid) = repo_with_project();
+        let review = task(&repo, pid, vid, Status::InReview);
+        let detail = version_detail(&repo, vid).unwrap();
+        assert_eq!(detail.tasks.in_review, 1);
+        assert_eq!(detail.tasks.active(), 1);
+        assert!(matches!(
+            delete_task(&repo, review, false),
+            Err(AppError::ConfirmationRequired { .. })
+        ));
+        assert!(matches!(
+            delete_version(&repo, vid, false),
+            Err(AppError::ConfirmationRequired { blockers, .. }) if blockers == vec![review]
+        ));
+        assert!(matches!(
+            delete_project(&repo, pid, false),
+            Err(AppError::ConfirmationRequired { blockers, .. }) if blockers == vec![review]
+        ));
+        let deleted = delete_task(&repo, review, true).unwrap();
+        assert_eq!(deleted.removed.tasks.in_review, 1);
     }
 
     #[test]

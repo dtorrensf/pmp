@@ -827,6 +827,12 @@ fn start_reserved_turn(ctx: Arc<SessionContext>, prompt: String, actor: Actor, t
         state.active = true;
         state.cancel_requested = false;
     }
+    // A follow-up on an `InReview` task reopens it while the agent works; the
+    // first prompt was already marked when its run opened. Idempotent for an
+    // already `InProgress` task.
+    if let Err(error) = runs::mark_started(ctx.repo.as_ref(), ctx.task_id) {
+        tracing::warn!(%error, task = ctx.task_id, "cannot mark the task in progress for the turn");
+    }
     write_entry(
         &ctx,
         turn,
@@ -909,16 +915,23 @@ async fn run_turn(ctx: Arc<SessionContext>, prompt: String, turn: u32) {
         );
     }
 
-    let (already_closing, queued) = {
+    let (already_closing, queued, move_to_review) = {
         let mut state = lock(&ctx.state);
         let already_closing = state.closing;
+        let move_to_review = !already_closing
+            && !state.cancel_requested
+            && matches!(outcome, RunOutcome::Finished(_))
+            && !outcome.is_cancelled();
         state.active = false;
         state.last_outcome = Some(outcome.clone());
         if session_closed {
             state.closing = true;
         }
-        (already_closing, state.queue.len())
+        (already_closing, state.queue.len(), move_to_review)
     };
+    if move_to_review && let Err(error) = runs::mark_in_review(ctx.repo.as_ref(), ctx.task_id) {
+        tracing::warn!(%error, task = ctx.task_id, "cannot mark the task in review after the turn");
+    }
     if already_closing {
         return;
     }
@@ -1419,7 +1432,7 @@ mod tests {
         }
         assert_eq!(
             repo.get_task(task_id).unwrap().status,
-            crate::domain::task::Status::InProgress
+            crate::domain::task::Status::InReview
         );
         let prompt = agent.prompt_params().expect("session/prompt was sent");
         assert_eq!(prompt["prompt"][0]["text"], "implement it");
@@ -1470,6 +1483,11 @@ mod tests {
         let _ = next_event(&mut events).await; // turn started
         let first = next_finished(&mut events).await;
         assert_eq!(first.turn, 1);
+        assert_eq!(
+            repo.get_task(task_id).unwrap().status,
+            Status::InReview,
+            "a successful turn hands the task over for review"
+        );
 
         assert_eq!(
             sessions
@@ -1477,11 +1495,21 @@ mod tests {
                 .unwrap(),
             FollowUp::Sent
         );
+        assert_eq!(
+            repo.get_task(task_id).unwrap().status,
+            Status::InProgress,
+            "starting a follow-up on an in-review task reopens it"
+        );
         let started = next_event(&mut events).await;
         assert_eq!(turn_of(&started), Some(2), "{started:?}");
         let second = next_finished(&mut events).await;
         assert_eq!(second.turn, 2);
         assert_eq!(second.run_id, first.run_id);
+        assert_eq!(
+            repo.get_task(task_id).unwrap().status,
+            Status::InReview,
+            "the follow-up finishes in review again"
+        );
         assert_eq!(
             agent.prompt_params().unwrap()["prompt"][0]["text"],
             "also run the tests"

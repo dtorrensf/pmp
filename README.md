@@ -16,7 +16,7 @@ and terminal lovers. It has a built-in **MCP (Model Context Protocol) server**
 so AI assistants can read and update your projects and tasks.
 
 - 🗂️ **Projects**: create, edit, and organize all your projects in one place.
-- ✅ **Tasks**: priorities, statuses (Todo, InProgress, Done), dependencies and versions.
+- ✅ **Tasks**: priorities, statuses (Todo, InProgress, InReview, Done), dependencies and versions.
 - 🔗 **AI Integration**: expose your data to AI assistants through `pmp mcp`, or send a task
   directly to an ACP agent from the TUI (`i`) or the CLI (`pmp task run`).
 - 🤖 **ACP agents**: runs happen in isolated Git worktrees with a reviewable transcript.

@@ -85,7 +85,7 @@ server <- notifications/subscriptions/acknowledged
   of the SDK version.
 - `instructions`: a short workflow reminder (find tasks with `list_tasks`,
   check blockers with `get_task_dependencies`, `update_task_status` to
-  `in_progress`/`done`, record progress with `add_task_note`, `claim_next_task`
+  `in_progress`/`in_review`/`done`, record progress with `add_task_note`, `claim_next_task`
   for atomic claiming; `Only change status for tasks you are actually working
   on. Use create_task only when the user asks for a new task.`). A scoped or
   read-only server appends a note describing the restriction.
@@ -213,7 +213,7 @@ violations, …) instead return a JSON-RPC `error` — see
   A task always belongs to exactly one version; dependencies never cross
   versions; `move_task` keeps dependencies within one version.
 - **Task** `{ id, project_id, version_id, name, description, status, priority,
-  created_at, completed_at }`. `status` ∈ `todo | in_progress | done`
+  created_at, completed_at }`. `status` ∈ `todo | in_progress | in_review | done`
   (snake_case on the wire). `priority` is an **integer `1 | 2 | 3`**
   (`1` Low, `2` Medium, `3` High) in output. `completed_at` is set when the
   task is `done`, cleared otherwise. `description` is plain Markdown; PMP
@@ -228,7 +228,7 @@ violations, …) instead return a JSON-RPC `error` — see
   (string, only when `include_description: true`). `PageMeta` adds `total`,
   `limit`, `offset`, `has_more`.
 - **TaskStats** (metrics, `get_project_stats`/`get_version_stats` and the
-  `*/stats` resources): `tasks { todo, in_progress, done }`, `total`,
+  `*/stats` resources): `tasks { todo, in_progress, in_review, done }`, `total`,
   `completion_percent`, `priority { low, medium, high }`, `ready`, `blocked`,
   `bottlenecks[]`, `recent_activity { days, completions[], last_completed_at }`.
   `ready` counts `todo` tasks whose dependencies are all `done`; `blocked`
@@ -256,7 +256,7 @@ violations, …) instead return a JSON-RPC `error` — see
   the snapshot; use `read_version_summary` for the full record. Compaction
   freezes `done` tasks (with notes and dependencies), deletes them, keeps
   `todo` tasks; version becomes `released` when nothing remains unless
-  `mark_released: false`; fails while any task is `in_progress`.
+  `mark_released: false`; fails while any task is `in_progress` or `in_review`.
 - **CompactSnapshot** `{ version, previous_summary, tasks, notes,
   dependencies }` — `preview_compact_version` returns exactly what
   `compact_version` would freeze; `previous_summary` enables recompacting
@@ -276,7 +276,9 @@ violations, …) instead return a JSON-RPC `error` — see
 ### Input enums
 
 - Task `status` (`update_task_status`, `list_tasks` filter): `todo`,
-  `in_progress`, `done`.
+  `in_progress`, `in_review`, `done`. A successfully finished ACP turn moves
+  its task from `in_progress` to `in_review`; failed or cancelled turns leave
+  it `in_progress`.
 - Task `priority` **input** for `create_task`, `update_task_priority`,
   `list_tasks` filter: string `Low | Medium | High` (capitalized; output is
   integer `1|2|3`). `create_task` priority defaults to `Medium`.
@@ -312,17 +314,17 @@ Metrics shared by projects and versions (`get_project_stats`,
 | Tool | Params | Returns | Annotations |
 |---|---|---|---|
 | `list_projects` | — | array of `Project` | read-only, idempotent |
-| `get_project` | `project_id` | `{ project, versions, tasks: { todo, in_progress, done } }` | read-only, idempotent |
+| `get_project` | `project_id` | `{ project, versions, tasks: { todo, in_progress, in_review, done } }` | read-only, idempotent |
 | `create_project` | `name`, `description?`, `working_dir?` | `Project` (starts with default version `v0`) | additive (`readOnly=false, destructive=false, idempotent=false`); **not offered on `--project` servers** |
 | `update_project` | `project_id`, `name`, `description?`, `working_dir?` | `Project`; omitted fields kept; `working_dir: ""` clears; relative rejected | destructive, idempotent |
-| `delete_project` | `project_id`, `confirm?` (default `false`) | `{ kind:"project", id, removed:{ versions, tasks:{todo,in_progress,done}, summaries } }` | destructive, idempotent; **irreversible**; `confirmation_required` while any active (todo/in_progress) task, unless `confirm: true`; `blockers` lists active task ids |
+| `delete_project` | `project_id`, `confirm?` (default `false`) | `{ kind:"project", id, removed:{ versions, tasks:{todo,in_progress,in_review,done}, summaries } }` | destructive, idempotent; **irreversible**; `confirmation_required` while any active (todo/in_progress/in_review) task, unless `confirm: true`; `blockers` lists active task ids |
 
 ### Versions
 
 | Tool | Params | Returns | Annotations |
 |---|---|---|---|
 | `list_versions` | `project_id` | array of `Version`, `open`→`backlog`→`released` | read-only, idempotent |
-| `get_version` | `version_id` | `{ version, tasks:{todo,in_progress,done}, summaries }` | read-only, idempotent |
+| `get_version` | `version_id` | `{ version, tasks:{todo,in_progress,in_review,done}, summaries }` | read-only, idempotent |
 | `create_version` | `project_id`, `name`, `description?`, `status?` (`backlog` default) | `Version`; name unique in project | additive |
 | `update_version` | `version_id`, `name`, `description?`, `status?` | `Version`; omitted kept; `duplicate_name` if name taken | destructive, idempotent |
 | `delete_version` | `version_id`, `confirm?` | `{ kind:"version", id, removed:{ versions, tasks, summaries } }`; tasks/notes/dependencies/summaries cascade | destructive, idempotent; `confirmation_required` while any active task, unless `confirm`; **prefer `compact_version` to keep history** |
@@ -338,10 +340,10 @@ Metrics shared by projects and versions (`get_project_stats`,
 | `create_task` | `project_id`, `version_id`, `name`, `context`, `requirements`, `benefits`, `priority?` (`Low/Medium/High`, default `Medium`) | `Task`, `todo`; project + version checked; `version_id` must belong to `project_id` | additive; **use only when the user asks** |
 | `create_tasks_batch` | `project_id`, `version_id`, `tasks[]` (each: `key`, `name`, `context`, `requirements`, `benefits`, `priority?`, `depends_on?`: strings = keys of tasks in this call, numbers = ids of existing tasks of the version), at most 500 | `{ tasks:[{ key, task }] }`, all `todo`; **atomic**: one transaction, validated as a whole (names, sections, keys, same-version dependencies, no cycles); any failure stores nothing and returns the code plus `index` of the offending task | additive; **not idempotent**; use to plan a whole version in one call |
 | `update_task` | `task_id`, `name?`, `context?`, `requirements?`, `benefits?` | `Task`; omitted kept; section-merge; status/priority/dependencies **not** changed here | destructive, idempotent |
-| `update_task_status` | `task_id`, `status` | `Task`; `todo→in_progress→done`, any transition allowed **except** `done` with incomplete dependencies → `dependency_blocked` + `blockers`; unknown id → `not_found`; an injected ACP run cannot mark its own task done → `completion_requires_user`; an external server gets `task_has_active_run` while PMP runs that task; **mark `in_progress` when you start, `done` only after verification** | destructive, idempotent |
+| `update_task_status` | `task_id`, `status` | `Task`; `todo→in_progress→in_review→done`, any transition allowed **except** `done` with incomplete dependencies → `dependency_blocked` + `blockers`; unknown id → `not_found`; an injected ACP run cannot mark its own task done → `completion_requires_user` (PMP moves it to `in_review` when the turn finishes successfully); an external server gets `task_has_active_run` while PMP runs that task; **mark `in_progress` when you start, `done` only after verification** | destructive, idempotent |
 | `update_task_priority` | `task_id`, `priority` | `Task` | destructive, idempotent |
 | `move_task` | `task_id`, `version_id` (target, same project) | `Task`; only version changes; no-op if already there; fails if any dependency/dependent exists → `invalid_transition`, clear first with `set_task_dependencies []`; cross-project target → `not_found`/`validation` | destructive, idempotent |
-| `delete_task` | `task_id`, `confirm?` | `{ kind:"task", id, removed:{ versions:0, tasks:{…1}, summaries:0 } }`; notes and dependency links cascade | destructive, idempotent; **irreversible**; `confirmation_required` while `in_progress` or other tasks depend on it, unless `confirm`; `blockers` lists dependent ids; **prefer `done` to retire work** |
+| `delete_task` | `task_id`, `confirm?` | `{ kind:"task", id, removed:{ versions:0, tasks:{…1}, summaries:0 } }`; notes and dependency links cascade | destructive, idempotent; **irreversible**; `confirmation_required` while `in_progress` or `in_review` or other tasks depend on it, unless `confirm`; `blockers` lists dependent ids; **prefer `done` to retire work** |
 
 ### Dependencies
 
@@ -372,7 +374,7 @@ Metrics shared by projects and versions (`get_project_stats`,
 | Tool | Params | Returns | Annotations |
 |---|---|---|---|
 | `preview_compact_version` | `version_id` | `CompactSnapshot`, no changes; **review before `compact_version`** | read-only, idempotent |
-| `compact_version` | `version_id`, `summary`, `mark_released?` (default `true`) | `VersionSummary`; freezes `done` tasks, deletes them, atomic; fails `validation` if any `in_progress`, or nothing to freeze; recompacting must preserve `previous_summary`; `mark_released` ignored while `todo` remain; summary text ≤100,000 bytes | destructive, **not idempotent** |
+| `compact_version` | `version_id`, `summary`, `mark_released?` (default `true`) | `VersionSummary`; freezes `done` tasks, deletes them, atomic; fails `validation` if any `in_progress` or `in_review`, or nothing to freeze; recompacting must preserve `previous_summary`; `mark_released` ignored while `todo` remain; summary text ≤100,000 bytes | destructive, **not idempotent** |
 | `list_version_summaries` | `version_id`, `limit?`, `offset?` | `SummaryPage { summaries, total, limit, offset, has_more }` newest first; each item is a light `SummaryInfo` (id, dates, 280-char excerpt) with **no `snapshot_json`**; read the full record with `read_version_summary`; at most one | read-only, idempotent |
 | `read_version_summary` | `version_id`, `summary_id` | `VersionSummary`; version mismatch → `not_found` | read-only, idempotent |
 | `delete_version_summary` | `version_id`, `summary_id` | `{ summary_id }`; frozen tasks are **not** restored; version mismatch → `not_found` | destructive, idempotent |
@@ -502,7 +504,7 @@ PMP code is in `data`. (`data.code` values `not_found`, `db_busy`, `internal`,
 | `confirmation_required` | no | **yes** | tool | Destructive change would remove active work/dependents; `blockers` lists affected ids; **retry with `confirm: true`** (`delete_project`/`delete_version`/`delete_task`). |
 | `invalid_transition` | no | no | tool | State change not allowed (e.g. `move_task` with dependency edges; re-clear them first). |
 | `no_ready_task` | no | no | tool | `claim_next_task`: no `todo` task with all dependencies `done` matches; nothing changed. |
-| `completion_requires_user` | no | no | tool | The MCP server injected into a PMP ACP run tried to mark its own task `done`; the task stays `in_progress`, the session stays open, and the user validates the work. Other tools and statuses keep working. |
+| `completion_requires_user` | no | no | tool | The MCP server injected into a PMP ACP run tried to mark its own task `done`; the task stays `in_progress` (PMP moves it to `in_review` when the turn finishes successfully), the session stays open, and the user validates the work. Other tools and statuses keep working. |
 | `task_has_active_run` | no | no | tool | An external MCP writer tried to mark `done` a task with a PMP-managed ACP run still `running`; nothing changed and the run was not closed. Finish or close it from the TUI first. |
 | `db_busy` | **yes** | no | protocol | Store is locked past the retry budget; **retry later**. See [locking](CONFIGURATION.md#shared-database-and-locking). |
 | `agent_unavailable` | **yes** | no | tool + CLI | Configured agent binary couldn't be started (`pmp task run`, TUI; ACP). Retry later/install agent. (Not produced by pure MCP tools.) |

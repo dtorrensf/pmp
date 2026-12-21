@@ -199,6 +199,9 @@ binary; table `refinery_schema_history`; ordered; applied at startup;
 | `V6__version_backlog_status` | version `backlog` status | **0.6.0 (schema 6)** |
 | `V7__project_working_dir` | `projects.working_dir` (nullable; existing → `NULL`) | **0.6.1 (schema 7)** |
 | `V8__agent_runs` | `agent_runs` table + index | **1.0.0 (schema 8)** |
+| `V9__agent_run_workspaces` | per-run worktree metadata | 1.0.0 |
+| `V10__agent_run_model` | `agent_runs.model` | 1.0.0 |
+| `V11__task_in_review_status` | task `in_review` status | current |
 
 - **From PMP 0.6.0:** schema **6 → 8** (V7 + V8); backup
   `pmp-pre-migration-schema-6-to-8-…`.

@@ -628,8 +628,8 @@ fn task_run_streams_json_and_persists_the_run() {
     );
     assert_eq!(
         sandbox.repo.get_task(sandbox.task_id).unwrap().status,
-        Status::InProgress,
-        "the CLI leaves the final verification to the user"
+        Status::InReview,
+        "a successful headless turn moves the task to in_review for the user"
     );
 }
 

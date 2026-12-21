@@ -285,7 +285,7 @@ Expected workflow for keeping task state in sync with real work:\n\
 2. Check blockers with get_task_dependencies; a task with incomplete dependencies cannot be marked done.\n\
 3. When you start a task, call update_task_status with in_progress.\n\
 4. Record progress, decisions and context as you go with add_task_note.\n\
-5. When the work is finished, call update_task_status with done.\n\n\
+5. When the user asks to finish their work, call update_task_status with done. PMP itself moves ACP-implemented tasks to in_review when an agent turn finishes successfully; an injected server rejects done for its own task with completion_requires_user.\n\n\
 Only change status for tasks you are actually working on. Use create_task only when the user asks for a new task.",
         );
         if let Some(project_id) = self.project_id {

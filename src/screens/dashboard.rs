@@ -47,6 +47,7 @@ pub struct VersionRow {
     pub version: Version,
     pub todo: u64,
     pub in_progress: u64,
+    pub in_review: u64,
     pub done: u64,
     pub total: u64,
     pub percentage: u64,
@@ -59,12 +60,13 @@ impl VersionRow {
     }
 
     /// One list line: name, stacked bar, percentage and counts per status, e.g.
-    /// `v0.1.0 [Open]  ██████████ (100%)  todo(0) in-progress(0) done(1)`.
+    /// `v0.1.0 [Open]  ██████████ (100%)  todo(0) in-progress(0) in-review(0) done(1)`.
     /// `name_width` pads the name column so the bars line up across rows.
     pub fn line(&self, name_width: usize, ui: &UiContext) -> Line<'static> {
         let parts = [
             ("todo", self.todo, Status::Todo),
             ("in-progress", self.in_progress, Status::InProgress),
+            ("in-review", self.in_review, Status::InReview),
             ("done", self.done, Status::Done),
         ];
         let mut spans = vec![
@@ -75,7 +77,7 @@ impl VersionRow {
             Span::raw("  "),
         ];
         spans.extend(stacked_bar_spans(
-            [self.todo, self.in_progress, self.done],
+            [self.todo, self.in_progress, self.in_review, self.done],
             VERSION_BAR_WIDTH,
             ui,
         ));
@@ -143,7 +145,7 @@ impl ProjectDashboard {
 
     /// Fraction of the project's tasks that are done, for the gauge.
     fn gauge_ratio(&self) -> f64 {
-        let [_, _, done] = status_counts(&self.all_tasks);
+        let [_, _, _, done] = status_counts(&self.all_tasks);
         let total = self.all_tasks.len() as u64;
         if total == 0 {
             0.0
@@ -194,12 +196,13 @@ impl ProjectDashboard {
                     .filter(|t| t.version_id == version.id.unwrap_or(-1))
                     .collect();
                 let total = tasks.len() as u64;
-                let [todo, in_progress, done] = status_counts(tasks.iter().copied());
+                let [todo, in_progress, in_review, done] = status_counts(tasks.iter().copied());
                 let percentage = percent(done, total);
                 VersionRow {
                     version,
                     todo,
                     in_progress,
+                    in_review,
                     done,
                     total,
                     percentage,
@@ -360,7 +363,7 @@ impl Component for ProjectDashboard {
             .direction(Direction::Vertical)
             .constraints([
                 Constraint::Length(3),
-                Constraint::Length(5),
+                Constraint::Length(6),
                 Constraint::Length(3),
                 Constraint::Min(0),
             ])
@@ -402,7 +405,7 @@ impl Component for ProjectDashboard {
         );
 
         let total = self.all_tasks.len() as u64;
-        let done = counts[2];
+        let done = counts[3];
         let percentage = completion_percentage(&self.all_tasks);
         let gauge = Gauge::default()
             .block(Block::default().title("Progress").borders(Borders::ALL))
@@ -605,11 +608,11 @@ mod tests {
             .collect();
         assert_eq!(
             lines[0],
-            "v0.1.0 [Open]  ██████████ (100%)  todo(0) in-progress(0) done(1)"
+            "v0.1.0 [Open]  ██████████ (100%)  todo(0) in-progress(0) in-review(0) done(1)"
         );
         assert_eq!(
             lines[1],
-            "v0 [Open]  ██████████ (20%)  todo(3) in-progress(1) done(1)"
+            "v0 [Open]  ██████████ (20%)  todo(3) in-progress(1) in-review(0) done(1)"
         );
     }
 
@@ -622,8 +625,15 @@ mod tests {
             .find(|r| r.version.name == "v0")
             .unwrap();
         assert_eq!(
-            (v0.todo, v0.in_progress, v0.done, v0.total, v0.percentage),
-            (3, 1, 1, 5, 20)
+            (
+                v0.todo,
+                v0.in_progress,
+                v0.in_review,
+                v0.done,
+                v0.total,
+                v0.percentage
+            ),
+            (3, 1, 0, 1, 5, 20)
         );
     }
 
@@ -653,7 +663,7 @@ mod tests {
         dashboard.init().unwrap();
         assert_eq!(
             plain(&dashboard.versions()[0].line(0, &ui())),
-            "v0 [Backlog]  ░░░░░░░░░░ (0%)  todo(0) in-progress(0) done(0)"
+            "v0 [Backlog]  ░░░░░░░░░░ (0%)  todo(0) in-progress(0) in-review(0) done(0)"
         );
     }
 
@@ -678,7 +688,7 @@ mod tests {
     #[test]
     fn status_counts_aggregate_over_all_versions() {
         let (_repo, dashboard, _id) = setup_with_tasks();
-        assert_eq!(status_counts(dashboard.all_tasks()), [3, 1, 2]);
+        assert_eq!(status_counts(dashboard.all_tasks()), [3, 1, 0, 2]);
     }
 
     #[test]
@@ -697,6 +707,10 @@ mod tests {
         );
         assert!(
             text.contains("In Progress") && text.contains("  1  ( 17%)"),
+            "{text}"
+        );
+        assert!(
+            text.contains("In Review") && text.contains("  0  (  0%)"),
             "{text}"
         );
         assert!(
@@ -994,6 +1008,6 @@ mod tests {
 
     #[test]
     fn status_counts_is_empty_for_no_tasks() {
-        assert_eq!(status_counts(&[]), [0, 0, 0]);
+        assert_eq!(status_counts(&[]), [0, 0, 0, 0]);
     }
 }

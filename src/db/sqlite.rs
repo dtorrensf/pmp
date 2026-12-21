@@ -2483,12 +2483,18 @@ mod tests {
     /// compile until it is given a slot, and `ALL_STATUSES` must cover every slot.
     #[test]
     fn every_task_status_is_accepted_by_the_schema() {
-        const ALL_STATUSES: [Status; 3] = [Status::Todo, Status::InProgress, Status::Done];
+        const ALL_STATUSES: [Status; 4] = [
+            Status::Todo,
+            Status::InProgress,
+            Status::InReview,
+            Status::Done,
+        ];
         fn status_slot(status: Status) -> usize {
             match status {
                 Status::Todo => 0,
                 Status::InProgress => 1,
-                Status::Done => 2,
+                Status::InReview => 2,
+                Status::Done => 3,
             }
         }
         for status in ALL_STATUSES {

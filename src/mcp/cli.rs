@@ -23,7 +23,8 @@ Options:
 Without --project the server sees every project. Without --read-only it
 allows every tool. A project-scoped server cannot create new projects.
 --run-id/--task-id mark the server as injected into an ACP run: that
-agent cannot mark its own task done.
+agent cannot mark its own task done (PMP moves it to in_review when the
+turn finishes successfully).
 ";
 
 /// Server access options resolved from the command line.

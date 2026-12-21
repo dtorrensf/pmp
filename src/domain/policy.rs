@@ -72,14 +72,18 @@ impl<'a, Q: CompactionQueries + ?Sized> CompactService<'a, Q> {
     }
 
     /// Validates the preconditions for compacting a version. Compaction is
-    /// rejected while any task is `InProgress`. It also requires something to
-    /// freeze: at least one `Done` task, or an existing previous summary (so a
-    /// version with only `Todo` tasks and no summary is rejected).
+    /// rejected while any task is active (`InProgress` or `InReview`). It also
+    /// requires something to freeze: at least one `Done` task, or an existing
+    /// previous summary (so a version with only `Todo` tasks and no summary is
+    /// rejected).
     pub fn can_compact(&self, version_id: i64) -> Result<(), AppError> {
         let tasks = self.queries.list_tasks_by_version(version_id)?;
-        if tasks.iter().any(|t| t.status == Status::InProgress) {
+        if tasks
+            .iter()
+            .any(|t| matches!(t.status, Status::InProgress | Status::InReview))
+        {
             return Err(AppError::Validation(
-                "version has tasks in progress; finish or pause them before compacting".to_string(),
+                "version has tasks in progress or awaiting review; finish or pause them before compacting".to_string(),
             ));
         }
         let has_done = tasks.iter().any(|t| t.status == Status::Done);

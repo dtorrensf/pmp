@@ -25,7 +25,7 @@ use super::*;
 impl PmpServer {
     #[tool(
         name = "list_tasks",
-        description = "List tasks for a project. Filters, all optional and combinable: version_id (see list_versions), status (todo, in_progress, done), priority (Low, Medium, High), query (case-insensitive text found in the name, description or notes), ids (up to 500 task ids), only_ready (todo with every dependency done) or only_blocked (waiting for an unfinished dependency), and updated_or_created_since (tasks created, completed or noted at or after a UTC time, YYYY-MM-DD or YYYY-MM-DD HH:MM:SS). Each task comes as a light summary (id, names, status, priority, timestamps, depends_on_count and blocks_count); set include_description to true to add the full description, or call get_task for one task. Results are paginated: use limit (default 100, max 500) and offset, and check has_more/total to fetch the next page. Use when the user asks about their tasks, to-dos, pending work or progress, to search for a topic, or to pick the next task to work on.",
+        description = "List tasks for a project. Filters, all optional and combinable: version_id (see list_versions), status (todo, in_progress, in_review, done), priority (Low, Medium, High), query (case-insensitive text found in the name, description or notes), ids (up to 500 task ids), only_ready (todo with every dependency done) or only_blocked (waiting for an unfinished dependency), and updated_or_created_since (tasks created, completed or noted at or after a UTC time, YYYY-MM-DD or YYYY-MM-DD HH:MM:SS). Each task comes as a light summary (id, names, status, priority, timestamps, depends_on_count and blocks_count); set include_description to true to add the full description, or call get_task for one task. Results are paginated: use limit (default 100, max 500) and offset, and check has_more/total to fetch the next page. Use when the user asks about their tasks, to-dos, pending work or progress, to search for a topic, or to pick the next task to work on.",
         annotations(
             read_only_hint = true,
             destructive_hint = false,
@@ -308,7 +308,7 @@ impl PmpServer {
 
     #[tool(
         name = "update_task_status",
-        description = "Change the status of a task to todo, in_progress or done. Call with in_progress when you start working on a task and with done when it is finished. Marking a task done fails with a validation error while it has incomplete dependencies; finish those first. An MCP server injected into a PMP ACP run rejects done for the task it is implementing with completion_requires_user, so the user validates the work; an external server gets task_has_active_run instead while PMP manages that task. Unknown task ids return task not found.",
+        description = "Change the status of a task to todo, in_progress, in_review or done. Call with in_progress when you start working on a task and with done when it is finished and verified. PMP moves an ACP-implemented task from in_progress to in_review automatically when the agent turn finishes successfully, so the user can review and validate it. Marking a task done fails with a validation error while it has incomplete dependencies; finish those first. An MCP server injected into a PMP ACP run rejects done for the task it is implementing with completion_requires_user, so the user validates the work; an external server gets task_has_active_run instead while PMP manages that task. Unknown task ids return task not found.",
         annotations(
             read_only_hint = false,
             destructive_hint = true,
@@ -383,7 +383,7 @@ impl PmpServer {
 
     #[tool(
         name = "delete_task",
-        description = "Delete a task with its notes and dependency links. Irreversible. Refused with error code confirmation_required while the task is in_progress or other tasks depend on it, unless confirm is true; the refusal lists the dependent task ids. Only delete when the user explicitly asks, for example a task created by mistake. To retire finished work, use the done status instead.",
+        description = "Delete a task with its notes and dependency links. Irreversible. Refused with error code confirmation_required while the task is in_progress or in_review or other tasks depend on it, unless confirm is true; the refusal lists the dependent task ids. Only delete when the user explicitly asks, for example a task created by mistake. To retire finished work, use the done status instead.",
         annotations(
             read_only_hint = false,
             destructive_hint = true,
@@ -411,7 +411,8 @@ fn completion_requires_user(task_id: i64) -> Result<CallToolResult, ErrorData> {
         COMPLETION_REQUIRES_USER,
         &format!(
             "task #{task_id} is being implemented by an ACP agent; the agent cannot mark its \
-             own task done. Leave it in_progress and let the user validate the work."
+             own task done. PMP moves it to in_review when the turn finishes successfully; \
+             leave it in_progress and let the user review and validate the work."
         ),
     )
 }

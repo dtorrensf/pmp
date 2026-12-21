@@ -65,7 +65,7 @@ reduced_motion = false   # no animations
 # accent = "#7aa2f7"
 # bg = "dark gray"
 # muted = "..."
-# success / warning / danger / selection_bg / status_done / priority_high ...
+# success / warning / danger / selection_bg / status_done / status_in_review / priority_high ...
 # unknown token names and invalid colors are ignored (previous layer kept)
 
 [database]
@@ -100,7 +100,7 @@ model = "sonnet-4.5"             # optional default model
 | `appearance.colors` | bool | `true` | `NO_COLOR` (non-empty) forces off. |
 | `appearance.ascii` | bool | `false` | `PMP_ASCII` wins. |
 | `appearance.reduced_motion` | bool | `false` | `PMP_REDUCED_MOTION` wins (`0` = off). |
-| `appearance.tokens.<token>` | string | — | semantic tokens: `bg text muted accent success warning danger selection_bg status_done priority_high …`; color names or `#rrggbb`. |
+| `appearance.tokens.<token>` | string | — | semantic tokens: `bg text muted accent success warning danger selection_bg status_todo status_in_progress status_in_review status_done priority_high …`; color names or `#rrggbb`. |
 | `database.busy_timeout_ms` | u64 | `2000` | `0` → default. `PMP_DB_BUSY_TIMEOUT_MS`. |
 | `database.retry_attempts` | u32 | `5` | `1..=100`, else default. `PMP_DB_RETRY_ATTEMPTS`. |
 | `database.retry_base_delay_ms` | u64 | `10` | `0` → default. `PMP_DB_RETRY_BASE_DELAY_MS`. |
@@ -324,9 +324,11 @@ PATH" test; `pmp agents test` is the real handshake.
   naming `project_id`/`version_id`/`task_id`, task + `Context`/`Requirements`/
   `Benefits`, dependencies, recent notes, `pmp` MCP usage, and a workflow:
   work only this task; mark `in_progress`; read code/tests; keep change
-  focused; run tests/lint; `add_task_note` progress+verification; mark `done`
-  only after verification; never bypass MCP/tests/review; PMP adds its own
-  closing note and doesn't re-mark done. `pmp mcp` inside the agent is
+  focused; run tests/lint; `add_task_note` progress+verification; never mark
+  `done` yourself (PMP moves a successfully finished turn to `in_review` for
+  the user to review and validate; failed or cancelled turns stay in
+  progress); never bypass MCP/tests/review; PMP adds its own closing note and
+  doesn't re-mark done. `pmp mcp` inside the agent is
   project-scoped.
 - **Model selection (C21):** PMP keeps the `configOptions` announced in the
   `session/new` response, offers the option with `category: "model"` (or the
@@ -378,8 +380,11 @@ summary, transcript_path`), cascade-deleted with its task. A row covers one
 once (**Ctrl+d** anywhere, the **120 s idle timeout**, a failed connection or
 leaving the TUI) with a single **closing note** on the task in the same
 transaction;
-**closing a run never changes task status**; the agent's injected MCP server
-rejects `done` for its own task (`completion_requires_user`), so an external
+each successful agent turn moves the task `in_progress -> in_review` and a
+follow-up reopens it `in_review -> in_progress` until it finishes successfully
+again; failed or cancelled turns leave it `in_progress` and closing a session
+never introduces another status. The agent's injected MCP server rejects `done`
+for its own task (`completion_requires_user`), so an external
 `update_task_status(done)` gets `task_has_active_run` while PMP still runs it,
 and the user marking the task done from the TUI closes the session first
 (orderly close when idle; a confirmation that cancels the turn when it is still

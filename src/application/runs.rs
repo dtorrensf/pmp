@@ -256,20 +256,33 @@ pub fn cleanup(
     repo.get_agent_run(run_id)
 }
 
-/// Moves the task to `InProgress` right before the prompt is sent.
+/// Moves the task to `InProgress` right before a prompt is sent.
 ///
-/// Already working tasks are left untouched, so re-sending a task to another
-/// agent does not rewrite its start state. A done task is refused: `prepare`
-/// rejects it, and doing it here too keeps the rule true even if a caller
-/// skipped the preparation.
+/// Todos, tasks already working and tasks awaiting review all start working,
+/// so a follow-up on an `InReview` task reopens it while the agent runs. A
+/// done task is refused: `prepare` rejects it, and doing it here too keeps the
+/// rule true even if a caller skipped the preparation.
 pub fn mark_started(repo: &dyn Repository, task_id: i64) -> Result<Task, AppError> {
     let task = repo.get_task(task_id)?;
     match task.status {
         Status::InProgress => Ok(task),
+        Status::Todo | Status::InReview => tasks::set_status(repo, task_id, Status::InProgress),
         Status::Done => Err(AppError::Validation(format!(
             "task #{task_id} is already done; reopen it before sending it to an agent"
         ))),
-        Status::Todo => tasks::set_status(repo, task_id, Status::InProgress),
+    }
+}
+
+/// Moves a task from `InProgress` to `InReview` after a successful agent turn.
+///
+/// A failed or cancelled turn never calls this, and other task states are
+/// left untouched: the agent's turn only advances work it was implementing.
+pub fn mark_in_review(repo: &dyn Repository, task_id: i64) -> Result<Task, AppError> {
+    let task = repo.get_task(task_id)?;
+    if task.status == Status::InProgress {
+        tasks::set_status(repo, task_id, Status::InReview)
+    } else {
+        Ok(task)
     }
 }
 
@@ -304,7 +317,14 @@ pub fn finish(
     summary: &str,
     note: &str,
 ) -> Result<AgentRun, AppError> {
-    repo.finish_agent_run(run_id, status, stop_reason, summary, note)
+    let run = repo.finish_agent_run(run_id, status, stop_reason, summary, note)?;
+    // A successfully finished run leaves its task awaiting user review. Failed
+    // and cancelled runs keep the task in progress. Calling this twice is
+    // harmless because `mark_in_review` only moves `InProgress`.
+    if run.status == AgentRunStatus::Finished {
+        mark_in_review(repo, run.task_id)?;
+    }
+    Ok(run)
 }
 
 /// Every run of a task, newest first. The task must exist, so a typo returns
@@ -608,9 +628,8 @@ pub fn record_launch_failure(
 
 /// Records the outcome of a run as a task note.
 ///
-/// The final verification stays with the user, so this never changes the task
-/// status: a successful turn leaves it `InProgress` until the user marks it
-/// done.
+/// The final verification stays with the user, so this never marks the task
+/// done: the turn itself moves it to `InReview`.
 pub fn record_result(
     repo: &dyn Repository,
     task_id: i64,
@@ -813,6 +832,20 @@ mod tests {
     }
 
     #[test]
+    fn prepare_accepts_an_in_review_task_and_mark_started_reopens_it() {
+        let (repo, _workspace, project_id, version_id) = project_with_working_dir();
+        let task_id = task(&repo, project_id, version_id);
+        repo.update_task_status(task_id, Status::InReview).unwrap();
+
+        let prepared = prepare(&repo, task_id).expect("in_review can be launched again");
+        assert_eq!(prepared.task_id, task_id);
+        assert_eq!(
+            mark_started(&repo, task_id).unwrap().status,
+            Status::InProgress
+        );
+    }
+
+    #[test]
     fn prepare_refuses_a_done_task() {
         let (repo, _workspace, project_id, version_id) = project_with_working_dir();
         let task_id = task(&repo, project_id, version_id);
@@ -863,6 +896,82 @@ mod tests {
             Status::InProgress
         );
         assert_eq!(repo.get_task(task_id).unwrap().status, Status::InProgress);
+    }
+
+    #[test]
+    fn mark_started_reopens_an_in_review_task_and_mark_in_review_moves_it() {
+        let (repo, _workspace, project_id, version_id) = project_with_working_dir();
+        let task_id = task(&repo, project_id, version_id);
+
+        assert_eq!(
+            mark_started(&repo, task_id).unwrap().status,
+            Status::InProgress
+        );
+        assert_eq!(
+            super::mark_in_review(&repo, task_id).unwrap().status,
+            Status::InReview
+        );
+        assert_eq!(
+            mark_started(&repo, task_id).unwrap().status,
+            Status::InProgress
+        );
+    }
+
+    #[test]
+    fn mark_started_refuses_a_done_task() {
+        let (repo, _workspace, project_id, version_id) = project_with_working_dir();
+        let task_id = task(&repo, project_id, version_id);
+        repo.update_task_status(task_id, Status::Done).unwrap();
+        assert!(matches!(
+            mark_started(&repo, task_id),
+            Err(AppError::Validation(_))
+        ));
+    }
+
+    #[test]
+    fn finishing_a_successful_run_moves_the_task_to_in_review_once() {
+        let (repo, _workspace, project_id, version_id) = project_with_working_dir();
+        let task_id = task(&repo, project_id, version_id);
+        mark_started(&repo, task_id).unwrap();
+        let run = super::begin(&repo, task_id, "claude", "sess-1").unwrap();
+        let run_id = run.id.unwrap();
+
+        super::finish(
+            &repo,
+            run_id,
+            AgentRunStatus::Finished,
+            Some("end_turn"),
+            "summary",
+            "closing note",
+        )
+        .unwrap();
+        assert_eq!(repo.get_task(task_id).unwrap().status, Status::InReview);
+        // Retrying finish is harmless and keeps the status.
+        super::finish(
+            &repo,
+            run_id,
+            AgentRunStatus::Finished,
+            Some("end_turn"),
+            "summary",
+            "ignored",
+        )
+        .unwrap();
+        assert_eq!(repo.get_task(task_id).unwrap().status, Status::InReview);
+
+        // A failed or cancelled run never moves an in-progress task to review.
+        let other = task(&repo, project_id, version_id);
+        mark_started(&repo, other).unwrap();
+        let failed = super::begin(&repo, other, "claude", "sess-2").unwrap();
+        super::finish(
+            &repo,
+            failed.id.unwrap(),
+            AgentRunStatus::Failed,
+            None,
+            "failed",
+            "failed note",
+        )
+        .unwrap();
+        assert_eq!(repo.get_task(other).unwrap().status, Status::InProgress);
     }
 
     #[test]

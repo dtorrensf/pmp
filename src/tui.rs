@@ -1679,7 +1679,7 @@ mod tests {
         assert_eq!(closed.status, AgentRunStatus::Finished);
         assert_eq!(
             repo.get_task(task_id).unwrap().status,
-            Status::InProgress,
+            Status::InReview,
             "the user keeps the final verification"
         );
         let notes = repo.list_task_notes(task_id).unwrap();

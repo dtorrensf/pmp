@@ -1665,11 +1665,10 @@ impl App {
         }
     }
 
-    /// Closes the run: records the agent's text as a note and leaves the task
-    /// `in_progress`. The user decides when the verification is complete.
-    /// One turn ended. The session stays open for a follow-up unless the
-    /// connection is gone, in which case the run is already finished by the
-    /// session registry.
+    /// One turn ended. A successful, non-cancelled turn moves the task from
+    /// `in_progress` to `in_review`; failures and cancellations leave it in
+    /// progress. The session stays open for a follow-up unless the connection
+    /// is gone, in which case the run is already finished by the registry.
     pub fn finish_agent_turn(&mut self, finished: &AgentTurnFinished) {
         self.drop_permissions_for(&finished.session);
         // A late event from a run that is no longer active must not clear the
@@ -1680,6 +1679,21 @@ impl App {
             .is_none_or(|run| run.session.as_ref() != Some(&finished.session))
         {
             return;
+        }
+        // A successful, non-cancelled turn hands the task over for review;
+        // failures and cancellations leave it in progress.
+        let cancelled = self
+            .active_run
+            .as_ref()
+            .is_some_and(|run| run.cancel_requested)
+            || finished.outcome.is_cancelled();
+        if matches!(
+            finished.outcome,
+            crate::tui::events::AgentRunOutcome::Finished(_)
+        ) && !cancelled
+            && let Err(error) = runs::mark_in_review(self.repo.as_ref(), finished.task_id)
+        {
+            tracing::warn!(%error, task = finished.task_id, "cannot mark the task in review");
         }
         if finished.session_closed {
             self.active_run = None;

@@ -142,6 +142,7 @@ expression: tools
           "enum": [
             "todo",
             "in_progress",
+            "in_review",
             "done"
           ],
           "type": "string"
@@ -216,7 +217,7 @@ expression: tools
   },
   {
     "name": "compact_version",
-    "description": "Compact a version into a frozen summary. Freezes only its done tasks (with their notes/dependencies) and deletes them; todo tasks stay in the version. Fails if any task is in_progress, or if there is nothing to freeze (no done tasks and no previous summary). If todo tasks remain, the version stays open; otherwise it is marked released by default. When recompacting, the new summary must preserve the relevant knowledge from the previous summary (available in the preview as previous_summary) while incorporating the new tasks, notes and dependencies with their completed_at.",
+    "description": "Compact a version into a frozen summary. Freezes only its done tasks (with their notes/dependencies) and deletes them; todo tasks stay in the version. Fails if any task is in_progress or in_review, or if there is nothing to freeze (no done tasks and no previous summary). If todo tasks remain, the version stays open; otherwise it is marked released by default. When recompacting, the new summary must preserve the relevant knowledge from the previous summary (available in the preview as previous_summary) while incorporating the new tasks, notes and dependencies with their completed_at.",
     "inputSchema": {
       "$schema": "https://json-schema.org/draft/2020-12/schema",
       "properties": {
@@ -414,6 +415,7 @@ expression: tools
           "enum": [
             "todo",
             "in_progress",
+            "in_review",
             "done"
           ],
           "type": "string"
@@ -602,6 +604,7 @@ expression: tools
           "enum": [
             "todo",
             "in_progress",
+            "in_review",
             "done"
           ],
           "type": "string"
@@ -791,7 +794,7 @@ expression: tools
   },
   {
     "name": "delete_project",
-    "description": "Delete a project with all its versions, tasks, notes and summaries. Irreversible. Refused with error code confirmation_required while it has active (todo or in_progress) tasks, unless confirm is true; the refusal lists the blocking task ids. Only delete when the user explicitly asks; the response reports everything removed.",
+    "description": "Delete a project with all its versions, tasks, notes and summaries. Irreversible. Refused with error code confirmation_required while it has active (todo, in_progress or in_review) tasks, unless confirm is true; the refusal lists the blocking task ids. Only delete when the user explicitly asks; the response reports everything removed.",
     "inputSchema": {
       "$schema": "https://json-schema.org/draft/2020-12/schema",
       "properties": {
@@ -848,6 +851,11 @@ expression: tools
               "minimum": 0,
               "type": "integer"
             },
+            "in_review": {
+              "format": "uint32",
+              "minimum": 0,
+              "type": "integer"
+            },
             "todo": {
               "format": "uint32",
               "minimum": 0,
@@ -857,6 +865,7 @@ expression: tools
           "required": [
             "todo",
             "in_progress",
+            "in_review",
             "done"
           ],
           "type": "object"
@@ -891,7 +900,7 @@ expression: tools
   },
   {
     "name": "delete_task",
-    "description": "Delete a task with its notes and dependency links. Irreversible. Refused with error code confirmation_required while the task is in_progress or other tasks depend on it, unless confirm is true; the refusal lists the dependent task ids. Only delete when the user explicitly asks, for example a task created by mistake. To retire finished work, use the done status instead.",
+    "description": "Delete a task with its notes and dependency links. Irreversible. Refused with error code confirmation_required while the task is in_progress or in_review or other tasks depend on it, unless confirm is true; the refusal lists the dependent task ids. Only delete when the user explicitly asks, for example a task created by mistake. To retire finished work, use the done status instead.",
     "inputSchema": {
       "$schema": "https://json-schema.org/draft/2020-12/schema",
       "properties": {
@@ -948,6 +957,11 @@ expression: tools
               "minimum": 0,
               "type": "integer"
             },
+            "in_review": {
+              "format": "uint32",
+              "minimum": 0,
+              "type": "integer"
+            },
             "todo": {
               "format": "uint32",
               "minimum": 0,
@@ -957,6 +971,7 @@ expression: tools
           "required": [
             "todo",
             "in_progress",
+            "in_review",
             "done"
           ],
           "type": "object"
@@ -1027,7 +1042,7 @@ expression: tools
   },
   {
     "name": "delete_version",
-    "description": "Delete a version with its tasks, notes and summaries. Irreversible. Refused with error code confirmation_required while it has active (todo or in_progress) tasks, unless confirm is true; the refusal lists the blocking task ids. Done tasks are removed without confirmation, so prefer compact_version to keep history. Only delete when the user explicitly asks.",
+    "description": "Delete a version with its tasks, notes and summaries. Irreversible. Refused with error code confirmation_required while it has active (todo, in_progress or in_review) tasks, unless confirm is true; the refusal lists the blocking task ids. Done tasks are removed without confirmation, so prefer compact_version to keep history. Only delete when the user explicitly asks.",
     "inputSchema": {
       "$schema": "https://json-schema.org/draft/2020-12/schema",
       "properties": {
@@ -1084,6 +1099,11 @@ expression: tools
               "minimum": 0,
               "type": "integer"
             },
+            "in_review": {
+              "format": "uint32",
+              "minimum": 0,
+              "type": "integer"
+            },
             "todo": {
               "format": "uint32",
               "minimum": 0,
@@ -1093,6 +1113,7 @@ expression: tools
           "required": [
             "todo",
             "in_progress",
+            "in_review",
             "done"
           ],
           "type": "object"
@@ -1310,6 +1331,11 @@ expression: tools
               "minimum": 0,
               "type": "integer"
             },
+            "in_review": {
+              "format": "uint32",
+              "minimum": 0,
+              "type": "integer"
+            },
             "todo": {
               "format": "uint32",
               "minimum": 0,
@@ -1319,6 +1345,7 @@ expression: tools
           "required": [
             "todo",
             "in_progress",
+            "in_review",
             "done"
           ],
           "type": "object"
@@ -1471,6 +1498,7 @@ expression: tools
           "enum": [
             "todo",
             "in_progress",
+            "in_review",
             "done"
           ],
           "type": "string"
@@ -1488,6 +1516,11 @@ expression: tools
               "minimum": 0,
               "type": "integer"
             },
+            "in_review": {
+              "format": "uint32",
+              "minimum": 0,
+              "type": "integer"
+            },
             "todo": {
               "format": "uint32",
               "minimum": 0,
@@ -1497,6 +1530,7 @@ expression: tools
           "required": [
             "todo",
             "in_progress",
+            "in_review",
             "done"
           ],
           "type": "object"
@@ -1609,6 +1643,7 @@ expression: tools
           "enum": [
             "todo",
             "in_progress",
+            "in_review",
             "done"
           ],
           "type": "string"
@@ -1789,6 +1824,7 @@ expression: tools
           "enum": [
             "todo",
             "in_progress",
+            "in_review",
             "done"
           ],
           "type": "string"
@@ -1889,6 +1925,7 @@ expression: tools
           "enum": [
             "todo",
             "in_progress",
+            "in_review",
             "done"
           ],
           "type": "string"
@@ -1998,6 +2035,11 @@ expression: tools
               "minimum": 0,
               "type": "integer"
             },
+            "in_review": {
+              "format": "uint32",
+              "minimum": 0,
+              "type": "integer"
+            },
             "todo": {
               "format": "uint32",
               "minimum": 0,
@@ -2007,6 +2049,7 @@ expression: tools
           "required": [
             "todo",
             "in_progress",
+            "in_review",
             "done"
           ],
           "type": "object"
@@ -2203,6 +2246,7 @@ expression: tools
           "enum": [
             "todo",
             "in_progress",
+            "in_review",
             "done"
           ],
           "type": "string"
@@ -2220,6 +2264,11 @@ expression: tools
               "minimum": 0,
               "type": "integer"
             },
+            "in_review": {
+              "format": "uint32",
+              "minimum": 0,
+              "type": "integer"
+            },
             "todo": {
               "format": "uint32",
               "minimum": 0,
@@ -2229,6 +2278,7 @@ expression: tools
           "required": [
             "todo",
             "in_progress",
+            "in_review",
             "done"
           ],
           "type": "object"
@@ -2650,6 +2700,7 @@ expression: tools
           "enum": [
             "todo",
             "in_progress",
+            "in_review",
             "done"
           ],
           "type": "string"
@@ -2885,7 +2936,7 @@ expression: tools
   },
   {
     "name": "list_tasks",
-    "description": "List tasks for a project. Filters, all optional and combinable: version_id (see list_versions), status (todo, in_progress, done), priority (Low, Medium, High), query (case-insensitive text found in the name, description or notes), ids (up to 500 task ids), only_ready (todo with every dependency done) or only_blocked (waiting for an unfinished dependency), and updated_or_created_since (tasks created, completed or noted at or after a UTC time, YYYY-MM-DD or YYYY-MM-DD HH:MM:SS). Each task comes as a light summary (id, names, status, priority, timestamps, depends_on_count and blocks_count); set include_description to true to add the full description, or call get_task for one task. Results are paginated: use limit (default 100, max 500) and offset, and check has_more/total to fetch the next page. Use when the user asks about their tasks, to-dos, pending work or progress, to search for a topic, or to pick the next task to work on.",
+    "description": "List tasks for a project. Filters, all optional and combinable: version_id (see list_versions), status (todo, in_progress, in_review, done), priority (Low, Medium, High), query (case-insensitive text found in the name, description or notes), ids (up to 500 task ids), only_ready (todo with every dependency done) or only_blocked (waiting for an unfinished dependency), and updated_or_created_since (tasks created, completed or noted at or after a UTC time, YYYY-MM-DD or YYYY-MM-DD HH:MM:SS). Each task comes as a light summary (id, names, status, priority, timestamps, depends_on_count and blocks_count); set include_description to true to add the full description, or call get_task for one task. Results are paginated: use limit (default 100, max 500) and offset, and check has_more/total to fetch the next page. Use when the user asks about their tasks, to-dos, pending work or progress, to search for a topic, or to pick the next task to work on.",
     "inputSchema": {
       "$defs": {
         "PriorityParam": {
@@ -2901,6 +2952,7 @@ expression: tools
           "enum": [
             "todo",
             "in_progress",
+            "in_review",
             "done"
           ],
           "type": "string"
@@ -3016,6 +3068,7 @@ expression: tools
           "enum": [
             "todo",
             "in_progress",
+            "in_review",
             "done"
           ],
           "type": "string"
@@ -3372,6 +3425,7 @@ expression: tools
           "enum": [
             "todo",
             "in_progress",
+            "in_review",
             "done"
           ],
           "type": "string"
@@ -3466,6 +3520,7 @@ expression: tools
           "enum": [
             "todo",
             "in_progress",
+            "in_review",
             "done"
           ],
           "type": "string"
@@ -3997,6 +4052,7 @@ expression: tools
           "enum": [
             "todo",
             "in_progress",
+            "in_review",
             "done"
           ],
           "type": "string"
@@ -4106,6 +4162,7 @@ expression: tools
           "enum": [
             "todo",
             "in_progress",
+            "in_review",
             "done"
           ],
           "type": "string"
@@ -4180,13 +4237,14 @@ expression: tools
   },
   {
     "name": "update_task_status",
-    "description": "Change the status of a task to todo, in_progress or done. Call with in_progress when you start working on a task and with done when it is finished. Marking a task done fails with a validation error while it has incomplete dependencies; finish those first. An MCP server injected into a PMP ACP run rejects done for the task it is implementing with completion_requires_user, so the user validates the work; an external server gets task_has_active_run instead while PMP manages that task. Unknown task ids return task not found.",
+    "description": "Change the status of a task to todo, in_progress, in_review or done. Call with in_progress when you start working on a task and with done when it is finished and verified. PMP moves an ACP-implemented task from in_progress to in_review automatically when the agent turn finishes successfully, so the user can review and validate it. Marking a task done fails with a validation error while it has incomplete dependencies; finish those first. An MCP server injected into a PMP ACP run rejects done for the task it is implementing with completion_requires_user, so the user validates the work; an external server gets task_has_active_run instead while PMP manages that task. Unknown task ids return task not found.",
     "inputSchema": {
       "$defs": {
         "Status": {
           "enum": [
             "todo",
             "in_progress",
+            "in_review",
             "done"
           ],
           "type": "string"
@@ -4214,6 +4272,7 @@ expression: tools
           "enum": [
             "todo",
             "in_progress",
+            "in_review",
             "done"
           ],
           "type": "string"

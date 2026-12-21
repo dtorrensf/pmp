@@ -67,7 +67,7 @@ pub fn implement_task(detail: &TaskDetail, dependencies: &DependencyView) -> Str
          - `get_task`, `list_tasks`, `list_versions` and `get_task_dependencies` for context.\n\
          - `add_task_note` only for milestones, decisions and verification evidence; never repeat progress chatter or the closing summary.\n\
          - `update_task_status` for status changes; `list_agent_runs` for previous attempts.\n\
-         Do not mark this task done: the injected server rejects it with `completion_requires_user`; leave it in_progress so the user can review and validate the work.\n\
+         Do not mark this task done: the injected server rejects it with `completion_requires_user`. PMP moves the task to in_review automatically when a turn finishes successfully, and the user reviews, validates and marks it done.\n\
          Never edit `pmp.db` or call the SQLite file directly. The TUI watches the same store and refreshes as you write.\n\
          PMP records the closing summary when this turn ends, so do not duplicate that summary as a note.\n\n",
         task.project_id
@@ -90,12 +90,12 @@ pub fn implement_task(detail: &TaskDetail, dependencies: &DependencyView) -> Str
     text.push_str(
         "## Workflow\n\n\
          1. Work only on this task; do not use claim_next_task for a different task.\n\
-         2. PMP marks the task in_progress before sending this prompt; if it is still todo, mark it through the MCP server.\n\
+         2. PMP marks the task in_progress before sending this prompt (including follow-ups on an in_review task); if it is still todo, mark it through the MCP server.\n\
          3. Read the relevant code and tests before changing anything.\n\
          4. Keep the change focused on the Context, Requirements and Benefits above.\n\
          5. Run the relevant tests and checks, including formatting and linting when available.\n\
          6. Record only milestones, decisions and verification evidence with `add_task_note`.\n\
-         7. Mark the task done only after the verification passes; otherwise leave it in progress and explain what remains.\n\
+         7. Never mark the task done yourself. End the turn successfully when the work is ready and PMP moves it to in_review for the user to review and validate; explain what remains when it is not ready.\n\
          8. End the final message with the `pmp-summary` block described above.\n\n\
          Never bypass the PMP MCP server, the repository and its tests, or the user's review.",
     );
@@ -225,7 +225,9 @@ mod tests {
             "#3 Shared use case",
             "claim_next_task",
             "in_progress",
-            "task done only after",
+            "Never mark the task done yourself",
+            "in_review",
+            "completion_requires_user",
         ] {
             assert!(text.contains(needle), "missing {needle:?} in:\n{text}");
         }

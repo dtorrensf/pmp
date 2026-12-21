@@ -136,7 +136,7 @@ impl PmpServer {
 
     #[tool(
         name = "delete_version",
-        description = "Delete a version with its tasks, notes and summaries. Irreversible. Refused with error code confirmation_required while it has active (todo or in_progress) tasks, unless confirm is true; the refusal lists the blocking task ids. Done tasks are removed without confirmation, so prefer compact_version to keep history. Only delete when the user explicitly asks.",
+        description = "Delete a version with its tasks, notes and summaries. Irreversible. Refused with error code confirmation_required while it has active (todo, in_progress or in_review) tasks, unless confirm is true; the refusal lists the blocking task ids. Done tasks are removed without confirmation, so prefer compact_version to keep history. Only delete when the user explicitly asks.",
         annotations(
             read_only_hint = false,
             destructive_hint = true,

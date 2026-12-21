@@ -470,7 +470,7 @@ fn a_finished_turn_keeps_the_session_open_and_defers_the_note() {
     let active = app.agent_run().expect("the session stays open");
     assert_eq!(active.state, AgentRunState::WaitingReply);
     assert_eq!(active.turn, 1);
-    assert_eq!(repo.get_task(task_id).unwrap().status, Status::InProgress);
+    assert_eq!(repo.get_task(task_id).unwrap().status, Status::InReview);
     assert!(
         repo.list_task_notes(task_id).unwrap().is_empty(),
         "the note is written when the session closes, not per turn"
@@ -1491,7 +1491,7 @@ fn the_user_marking_done_closes_a_waiting_session_first() {
     assert_eq!(app.take_session_close(), Some(session.clone()));
     assert_eq!(
         repo.get_task(task_id).unwrap().status,
-        Status::InProgress,
+        Status::InReview,
         "the status waits for the orderly close"
     );
 
@@ -1528,7 +1528,7 @@ fn the_user_marking_done_while_the_agent_works_asks_first() {
         .agent_confirmation()
         .expect("the turn must be confirmed");
     assert!(question.contains("cancels the turn"), "{question}");
-    assert_eq!(repo.get_task(task_id).unwrap().status, Status::InProgress);
+    assert_eq!(repo.get_task(task_id).unwrap().status, Status::InReview);
     assert_eq!(app.agent_run().unwrap().state, AgentRunState::Running);
 
     assert!(app.handle_agent_key(KeyCode::Char('n'), KeyModifiers::NONE));
@@ -1538,7 +1538,7 @@ fn the_user_marking_done_while_the_agent_works_asks_first() {
         None,
         "rejecting does not interrupt"
     );
-    assert_eq!(repo.get_task(task_id).unwrap().status, Status::InProgress);
+    assert_eq!(repo.get_task(task_id).unwrap().status, Status::InReview);
 
     app.dispatch(Action::UpdateTaskStatus {
         task_id,
@@ -1548,7 +1548,7 @@ fn the_user_marking_done_while_the_agent_works_asks_first() {
 
     assert_eq!(app.take_session_close(), Some(session.clone()));
     assert!(!app.can_reply(), "queued follow-ups are blocked");
-    assert_eq!(repo.get_task(task_id).unwrap().status, Status::InProgress);
+    assert_eq!(repo.get_task(task_id).unwrap().status, Status::InReview);
 
     app.agent_session_closed(&crate::tui::events::AgentSessionClosed {
         session,
@@ -1584,7 +1584,7 @@ fn a_failed_run_finish_does_not_apply_a_deferred_done_or_claim_success() {
         finish_error: Some("database is busy".to_string()),
     });
 
-    assert_eq!(repo.get_task(task_id).unwrap().status, Status::InProgress);
+    assert_eq!(repo.get_task(task_id).unwrap().status, Status::InReview);
     assert!(
         app.error()
             .is_some_and(|error| error.contains("could not be finished")),

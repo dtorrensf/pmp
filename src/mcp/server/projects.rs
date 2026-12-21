@@ -135,7 +135,7 @@ impl PmpServer {
 
     #[tool(
         name = "delete_project",
-        description = "Delete a project with all its versions, tasks, notes and summaries. Irreversible. Refused with error code confirmation_required while it has active (todo or in_progress) tasks, unless confirm is true; the refusal lists the blocking task ids. Only delete when the user explicitly asks; the response reports everything removed.",
+        description = "Delete a project with all its versions, tasks, notes and summaries. Irreversible. Refused with error code confirmation_required while it has active (todo, in_progress or in_review) tasks, unless confirm is true; the refusal lists the blocking task ids. Only delete when the user explicitly asks; the response reports everything removed.",
         annotations(
             read_only_hint = false,
             destructive_hint = true,

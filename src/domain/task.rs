@@ -11,6 +11,7 @@ use crate::domain::validation;
 pub enum Status {
     Todo,
     InProgress,
+    InReview,
     Done,
 }
 
@@ -19,6 +20,7 @@ impl Status {
         match self {
             Status::Todo => "todo",
             Status::InProgress => "in_progress",
+            Status::InReview => "in_review",
             Status::Done => "done",
         }
     }
@@ -26,7 +28,8 @@ impl Status {
     pub fn next(self) -> Status {
         match self {
             Status::Todo => Status::InProgress,
-            Status::InProgress => Status::Done,
+            Status::InProgress => Status::InReview,
+            Status::InReview => Status::Done,
             Status::Done => Status::Todo,
         }
     }
@@ -35,14 +38,16 @@ impl Status {
         match self {
             Status::Todo => Status::Done,
             Status::InProgress => Status::Todo,
-            Status::Done => Status::InProgress,
+            Status::InReview => Status::InProgress,
+            Status::Done => Status::InReview,
         }
     }
 
     pub fn cycle_next(self) -> Option<Status> {
         match self {
             Status::Todo => Some(Status::InProgress),
-            Status::InProgress => Some(Status::Done),
+            Status::InProgress => Some(Status::InReview),
+            Status::InReview => Some(Status::Done),
             Status::Done => None,
         }
     }
@@ -51,18 +56,25 @@ impl Status {
         match self {
             Status::Todo => None,
             Status::InProgress => Some(Status::Todo),
-            Status::Done => Some(Status::InProgress),
+            Status::InReview => Some(Status::InProgress),
+            Status::Done => Some(Status::InReview),
         }
     }
 
-    pub fn all() -> [Status; 3] {
-        [Status::Todo, Status::InProgress, Status::Done]
+    pub fn all() -> [Status; 4] {
+        [
+            Status::Todo,
+            Status::InProgress,
+            Status::InReview,
+            Status::Done,
+        ]
     }
 
     pub fn label(&self) -> &'static str {
         match self {
             Status::Todo => "Todo",
             Status::InProgress => "In Progress",
+            Status::InReview => "In Review",
             Status::Done => "Done",
         }
     }
@@ -135,6 +147,7 @@ impl TryFrom<&str> for Status {
         match value {
             "todo" => Ok(Status::Todo),
             "in_progress" => Ok(Status::InProgress),
+            "in_review" => Ok(Status::InReview),
             "done" => Ok(Status::Done),
             _ => Err(AppError::Validation(format!("invalid status: {value}"))),
         }
@@ -263,12 +276,16 @@ mod tests {
             serde_json::to_string(&Status::InProgress).unwrap(),
             "\"in_progress\""
         );
+        assert_eq!(
+            serde_json::to_string(&Status::InReview).unwrap(),
+            "\"in_review\""
+        );
         assert_eq!(serde_json::to_string(&Status::Done).unwrap(), "\"done\"");
     }
 
     #[test]
     fn status_round_trips_all_variants() {
-        for status in [Status::Todo, Status::InProgress, Status::Done] {
+        for status in Status::all() {
             let json = serde_json::to_string(&status).unwrap();
             let parsed: Status = serde_json::from_str(&json).unwrap();
             assert_eq!(parsed, status);
@@ -329,7 +346,8 @@ mod tests {
     #[test]
     fn status_cycles_to_next_status() {
         assert_eq!(Status::Todo.next(), Status::InProgress);
-        assert_eq!(Status::InProgress.next(), Status::Done);
+        assert_eq!(Status::InProgress.next(), Status::InReview);
+        assert_eq!(Status::InReview.next(), Status::Done);
         assert_eq!(Status::Done.next(), Status::Todo);
     }
 
@@ -337,14 +355,16 @@ mod tests {
     fn status_cycles_to_previous_status() {
         assert_eq!(Status::Todo.previous(), Status::Done);
         assert_eq!(Status::InProgress.previous(), Status::Todo);
-        assert_eq!(Status::Done.previous(), Status::InProgress);
+        assert_eq!(Status::InReview.previous(), Status::InProgress);
+        assert_eq!(Status::Done.previous(), Status::InReview);
     }
 
     #[test]
     fn status_all_contains_all_variants() {
-        assert_eq!(Status::all().len(), 3);
+        assert_eq!(Status::all().len(), 4);
         assert!(Status::all().contains(&Status::Todo));
         assert!(Status::all().contains(&Status::InProgress));
+        assert!(Status::all().contains(&Status::InReview));
         assert!(Status::all().contains(&Status::Done));
     }
 
@@ -451,6 +471,7 @@ mod tests {
     fn status_label_returns_human_readable_name() {
         assert_eq!(Status::Todo.label(), "Todo");
         assert_eq!(Status::InProgress.label(), "In Progress");
+        assert_eq!(Status::InReview.label(), "In Review");
         assert_eq!(Status::Done.label(), "Done");
     }
 

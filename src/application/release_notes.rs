@@ -204,6 +204,7 @@ fn render_markdown(input: &NotesInput) -> String {
         ("Tasks", stats.total.to_string()),
         ("Completed", stats.tasks.done.to_string()),
         ("In progress", stats.tasks.in_progress.to_string()),
+        ("In review", stats.tasks.in_review.to_string()),
         ("Todo", stats.tasks.todo.to_string()),
         ("Completion", format!("{}%", stats.completion_percent)),
         ("Ready to start", stats.ready.to_string()),

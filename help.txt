@@ -53,7 +53,9 @@ Sending a task to an agent:
        starting another task then asks before closing it. The session stays
        open between turns; PMP
        writes one brief closing note (result/changes/verification/next, 1-2
-       KiB, run + transcript reference) and does NOT mark the task done. Full
+       KiB, run + transcript reference), moves a successfully finished turn
+       to in_review and does NOT mark the task done (failed or cancelled turns
+       stay in_progress). Full
        detail and permission decisions stay in the JSONL transcript. Each run works in its own Git worktree (branch pmp/task-N-run-M)
        created from HEAD; the project must be a clean Git repository with a
        commit. The History tab shows the worktree; c cleans up a finished run.
@@ -83,9 +85,10 @@ MCP 1.0 contract (pmp mcp):
   implement-task, plan-version, review-version, release-notes; stable error
   codes; --project scoping; --read-only; change notifications.
   An ACP run gets --run-id/--task-id and cannot mark its own task done
-  (completion_requires_user); external writers get task_has_active_run while
-  PMP runs that task. Full catalog: docs/MCP-1.0.md. `pmp mcp --help` lists
-  flags.
+  (completion_requires_user): PMP moves it to in_review when the turn finishes
+  successfully. External writers get task_has_active_run while PMP runs that
+  task. Task statuses: todo, in_progress, in_review, done. Full catalog:
+  docs/MCP-1.0.md. `pmp mcp --help` lists flags.
 
 Configuration:
   ~/.config/pmp/config.toml   Theme, timeouts, logging, database, MCP and

@@ -19,8 +19,9 @@ because each worktree starts from the last commit. PMP creates a branch
 HEAD, and the agent runs there. Your checkout is never written to, and the
 project's working_dir does not change.
 
-When the run ends, fails or is cancelled, its worktree and branch are kept for
-review. Nothing is merged or deleted automatically. Review the commits with
+A successful turn moves the task to in_review; failed or cancelled turns leave
+it in_progress. PMP never marks the task done. When the run ends, fails or is
+cancelled, its worktree and branch are kept for review. Nothing is merged or deleted automatically. Review the commits with
 `git -C <repository> log <base>..<branch>` (both are printed at the end of the
 run), merge them yourself if you want them, then clean up.
 

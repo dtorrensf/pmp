@@ -343,8 +343,8 @@ async fn an_acp_agent_uses_the_injected_scoped_pmp_mcp_server() {
     let task = repo.get_task(task_id).unwrap();
     assert_eq!(
         task.status,
-        Status::InProgress,
-        "the agent cannot validate its own work; the user keeps the decision"
+        Status::InReview,
+        "PMP moves the successfully finished turn to in_review; the agent cannot mark it done"
     );
     let notes = repo.list_task_notes(task_id).unwrap();
     assert!(

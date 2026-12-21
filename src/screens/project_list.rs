@@ -33,7 +33,7 @@ pub struct ProjectListScreen {
     repo: Arc<dyn Repository>,
     projects: Vec<crate::domain::project::Project>,
     /// Tasks per status for each project, see `status_counts`.
-    task_counts: Vec<[u64; 3]>,
+    task_counts: Vec<[u64; 4]>,
     version_counts: Vec<usize>,
     /// Eased fill of each project's progress bar, indexed like `projects`.
     bars: Vec<Tween>,
@@ -79,7 +79,7 @@ impl Component for ProjectListScreen {
             .iter()
             .map(|counts| {
                 let tasks: u64 = counts.iter().sum();
-                percent(counts[2], tasks) as f64 / 100.0
+                percent(counts[3], tasks) as f64 / 100.0
             })
             .collect();
         for (i, target) in targets.iter().enumerate() {
@@ -226,9 +226,9 @@ fn render_list(screen: &ProjectListScreen, frame: &mut Frame, area: Rect, ui: &U
             } else {
                 (Style::default(), " ")
             };
-            let counts = screen.task_counts.get(i).copied().unwrap_or([0; 3]);
+            let counts = screen.task_counts.get(i).copied().unwrap_or([0; 4]);
             let tasks: u64 = counts.iter().sum();
-            let percentage = percent(counts[2], tasks);
+            let percentage = percent(counts[3], tasks);
             let versions = screen.version_counts.get(i).copied().unwrap_or(0);
             // The label shows the real percentage; the bar eases toward it.
             let ratio = screen

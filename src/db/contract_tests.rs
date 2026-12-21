@@ -1003,6 +1003,58 @@ fn can_compact_rejects_in_progress_tasks() {
 }
 
 #[test]
+fn can_compact_rejects_in_review_tasks() {
+    for_each_repo(|name, repo| {
+        let pid = repo.create_project("P", "", None).unwrap().id.unwrap();
+        let v = repo.create_version(pid, "v1.0.0", "").unwrap().id.unwrap();
+        let done = task_in_version(repo, pid, v, "Done");
+        let review = task_in_version(repo, pid, v, "Review");
+        repo.update_task_status(done, Status::Done).unwrap();
+        repo.update_task_status(review, Status::InReview).unwrap();
+        assert!(
+            matches!(repo.can_compact(v), Err(AppError::Validation(_))),
+            "{name}: in_review must block compaction"
+        );
+    });
+}
+
+#[test]
+fn in_review_is_not_ready_claimable_or_done_for_dependencies() {
+    for_each_repo(|name, repo| {
+        let pid = repo.create_project("P", "", None).unwrap().id.unwrap();
+        let v = repo.default_version_id(pid).unwrap();
+        let blocker = task_in_version(repo, pid, v, "Blocker");
+        let dependent = task_in_version(repo, pid, v, "Dependent");
+        repo.add_dependency(dependent, blocker).unwrap();
+        repo.update_task_status(blocker, Status::InReview).unwrap();
+
+        assert!(
+            repo.list_ready_tasks(pid, Some(v)).unwrap().is_empty(),
+            "{name}: an in_review blocker is not done and itself is not todo"
+        );
+        assert!(
+            matches!(
+                repo.claim_next_ready_task(pid, Some(v), None),
+                Err(AppError::NoReadyTask(_))
+            ),
+            "{name}: in_review cannot be claimed"
+        );
+        assert!(
+            matches!(
+                repo.update_task_status(dependent, Status::Done),
+                Err(AppError::DependencyBlocked { .. })
+            ),
+            "{name}: in_review does not satisfy a dependency"
+        );
+        assert_eq!(
+            repo.get_task(blocker).unwrap().status,
+            Status::InReview,
+            "{name}"
+        );
+    });
+}
+
+#[test]
 fn can_compact_rejects_only_todo_without_previous_summary() {
     for_each_repo(|name, repo| {
         let pid = repo.create_project("P", "", None).unwrap().id.unwrap();

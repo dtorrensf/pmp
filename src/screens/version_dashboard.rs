@@ -1141,7 +1141,7 @@ mod tests {
     fn filter_right_cycles_status_to_any() {
         let (_repo, mut screen, _id) = setup_with_tasks();
         screen.handle_event(&key_event(KeyCode::Char('f')));
-        for _ in 0..4 {
+        for _ in 0..5 {
             screen.handle_event(&key_event(KeyCode::Right));
         }
         match screen.view.mode() {

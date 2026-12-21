@@ -66,7 +66,7 @@ pub const BRIGHT_PALETTE: &str = "bright";
 
 /// Every semantic color token accepted in `[appearance.tokens]` and the
 /// legacy theme file, in a stable order.
-pub const TOKEN_NAMES: [&str; 21] = [
+pub const TOKEN_NAMES: [&str; 22] = [
     "bg",
     "surface",
     "border",
@@ -81,6 +81,7 @@ pub const TOKEN_NAMES: [&str; 21] = [
     "selection_fg",
     "status_todo",
     "status_in_progress",
+    "status_in_review",
     "status_done",
     "priority_high",
     "priority_medium",
@@ -143,6 +144,8 @@ pub struct Theme {
     pub status_todo: Color,
     /// Color of `Status::InProgress`.
     pub status_in_progress: Color,
+    /// Color of `Status::InReview`.
+    pub status_in_review: Color,
     /// Color of `Status::Done`.
     pub status_done: Color,
     /// Color of `Priority::High`.
@@ -178,6 +181,7 @@ impl Theme {
             selection_fg: Color::Reset,
             status_todo: Color::Cyan,
             status_in_progress: Color::Yellow,
+            status_in_review: Color::White,
             status_done: Color::Green,
             priority_high: Color::Red,
             priority_medium: Color::Magenta,
@@ -195,6 +199,7 @@ impl Theme {
             colors_enabled: true,
             status_todo: Color::LightCyan,
             status_in_progress: Color::LightYellow,
+            status_in_review: Color::White,
             status_done: Color::LightGreen,
             priority_high: Color::LightRed,
             priority_medium: Color::LightMagenta,
@@ -288,6 +293,7 @@ impl Theme {
             "selection_fg" => &mut self.selection_fg,
             "status_todo" => &mut self.status_todo,
             "status_in_progress" => &mut self.status_in_progress,
+            "status_in_review" => &mut self.status_in_review,
             "status_done" => &mut self.status_done,
             "priority_high" => &mut self.priority_high,
             "priority_medium" => &mut self.priority_medium,
@@ -404,6 +410,7 @@ impl Theme {
         let color = match status {
             Status::Todo => self.status_todo,
             Status::InProgress => self.status_in_progress,
+            Status::InReview => self.status_in_review,
             Status::Done => self.status_done,
         };
         self.fg(color)
@@ -503,6 +510,9 @@ mod tests {
         assert_ne!(theme.status_todo, theme.priority_medium);
         assert_ne!(theme.status_done, theme.priority_low);
         assert_ne!(theme.status_in_progress, theme.priority_high);
+        assert_ne!(theme.status_in_review, theme.priority_medium);
+        assert_ne!(theme.status_in_review, theme.priority_high);
+        assert_ne!(theme.status_in_review, theme.priority_low);
     }
 
     #[test]
@@ -514,6 +524,10 @@ mod tests {
             theme.status_style(Status::InProgress).fg,
             Some(theme.status_in_progress)
         );
+        assert_eq!(
+            theme.status_style(Status::InReview).fg,
+            Some(theme.status_in_review)
+        );
         assert_eq!(theme.status_style(Status::Done).fg, Some(theme.status_done));
     }
 
@@ -524,6 +538,7 @@ mod tests {
         assert_eq!(theme.status_row_style(Status::Done).fg, Some(theme.muted));
         assert_eq!(theme.status_row_style(Status::Todo).fg, None);
         assert_eq!(theme.status_row_style(Status::InProgress).fg, None);
+        assert_eq!(theme.status_row_style(Status::InReview).fg, None);
     }
 
     #[test]

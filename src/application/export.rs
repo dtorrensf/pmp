@@ -163,6 +163,10 @@ fn render_markdown(
         count_status(snapshot, Status::InProgress)
     ));
     out.push_str(&format!(
+        "    \"in_review\" : {}\n",
+        count_status(snapshot, Status::InReview)
+    ));
+    out.push_str(&format!(
         "    \"done\" : {}\n",
         count_status(snapshot, Status::Done)
     ));

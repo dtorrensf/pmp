@@ -103,19 +103,21 @@ pub fn completions_per_day(tasks: &[Task], today: i64) -> [u64; ACTIVITY_DAYS] {
 pub struct StatusCounts {
     pub todo: u32,
     pub in_progress: u32,
+    pub in_review: u32,
     pub done: u32,
 }
 
 impl StatusCounts {
     /// Every task, whatever its status.
     pub fn total(self) -> u32 {
-        self.todo + self.in_progress + self.done
+        self.todo + self.in_progress + self.in_review + self.done
     }
 
     fn add(&mut self, status: Status) {
         match status {
             Status::Todo => self.todo += 1,
             Status::InProgress => self.in_progress += 1,
+            Status::InReview => self.in_review += 1,
             Status::Done => self.done += 1,
         }
     }
@@ -456,6 +458,7 @@ mod tests {
             StatusCounts {
                 todo: 1,
                 in_progress: 1,
+                in_review: 0,
                 done: 2
             }
         );

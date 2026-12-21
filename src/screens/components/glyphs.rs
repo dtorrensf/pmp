@@ -27,6 +27,8 @@ pub struct Glyphs {
     pub status_todo: &'static str,
     /// Icon of `Status::InProgress`.
     pub status_in_progress: &'static str,
+    /// Icon of `Status::InReview`.
+    pub status_in_review: &'static str,
     /// Icon of `Status::Done`.
     pub status_done: &'static str,
     /// Icon of `Priority::High`.
@@ -74,6 +76,7 @@ impl Glyphs {
         Glyphs {
             status_todo: "○",
             status_in_progress: "◐",
+            status_in_review: "◑",
             status_done: "✔",
             priority_high: "▲",
             priority_medium: "●",
@@ -101,6 +104,7 @@ impl Glyphs {
         Glyphs {
             status_todo: "o",
             status_in_progress: "*",
+            status_in_review: "~",
             status_done: "x",
             priority_high: "^",
             priority_medium: "-",
@@ -140,10 +144,11 @@ impl Glyphs {
 
     /// Every glyph of the set, in a fixed order.
     #[cfg(test)]
-    fn all(&self) -> [&'static str; 20] {
+    fn all(&self) -> [&'static str; 21] {
         [
             self.status_todo,
             self.status_in_progress,
+            self.status_in_review,
             self.status_done,
             self.priority_high,
             self.priority_medium,
@@ -170,6 +175,7 @@ impl Glyphs {
         match status {
             Status::Todo => self.status_todo,
             Status::InProgress => self.status_in_progress,
+            Status::InReview => self.status_in_review,
             Status::Done => self.status_done,
         }
     }
@@ -252,6 +258,7 @@ mod tests {
 
         assert_eq!(glyphs.status(Status::Todo), "○");
         assert_eq!(glyphs.status(Status::InProgress), "◐");
+        assert_eq!(glyphs.status(Status::InReview), "◑");
         assert_eq!(glyphs.status(Status::Done), "✔");
     }
 

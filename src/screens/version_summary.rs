@@ -177,8 +177,13 @@ impl Component for VersionSummaryScreen {
 
 fn render_chart(snapshot: &CompactSnapshot, ui: &UiContext) -> Vec<Line<'static>> {
     let total = snapshot.tasks.len();
-    let counts = [Status::Todo, Status::InProgress, Status::Done]
-        .map(|status| count_status(snapshot, status));
+    let counts = [
+        Status::Todo,
+        Status::InProgress,
+        Status::InReview,
+        Status::Done,
+    ]
+    .map(|status| count_status(snapshot, status));
 
     // Status rows and priority rows share one scale and one layout: a full
     // bar is every task of the version.
@@ -258,7 +263,7 @@ mod tests {
         );
         let ui = UiContext::default();
         let chart = render_chart(screen.snapshot.as_ref().unwrap(), &ui);
-        assert_eq!(chart.len(), 6);
+        assert_eq!(chart.len(), 7);
     }
 
     #[test]
