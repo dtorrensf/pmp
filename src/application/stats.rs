@@ -15,7 +15,8 @@ use serde::Serialize;
 
 use crate::db::repository::Repository;
 use crate::domain::error::AppError;
-use crate::domain::task::{Priority, Status, Task};
+pub use crate::domain::task::PriorityCounts;
+use crate::domain::task::{Priority, Status, Task, TaskCounts};
 
 /// Number of days covered by [`RecentActivity`] and the dashboard sparkline.
 pub const ACTIVITY_DAYS: usize = 14;
@@ -99,6 +100,8 @@ pub fn completions_per_day(tasks: &[Task], today: i64) -> [u64; ACTIVITY_DAYS] {
 }
 
 /// Tasks per status, the same shape the MCP tools already use.
+// Wire shape of the stats tools; the calculation itself lives in the canonical
+// `TaskCounts` in the domain layer.
 #[derive(Debug, Default, Clone, Copy, PartialEq, Eq, Serialize, schemars::JsonSchema)]
 pub struct StatusCounts {
     pub todo: u32,
@@ -113,30 +116,19 @@ impl StatusCounts {
         self.todo + self.in_progress + self.in_review + self.done
     }
 
-    fn add(&mut self, status: Status) {
-        match status {
-            Status::Todo => self.todo += 1,
-            Status::InProgress => self.in_progress += 1,
-            Status::InReview => self.in_review += 1,
-            Status::Done => self.done += 1,
-        }
+    /// Tasks not yet done.
+    pub fn active(&self) -> u32 {
+        self.todo + self.in_progress + self.in_review
     }
 }
 
-/// Tasks per priority.
-#[derive(Debug, Default, Clone, Copy, PartialEq, Eq, Serialize, schemars::JsonSchema)]
-pub struct PriorityCounts {
-    pub low: u32,
-    pub medium: u32,
-    pub high: u32,
-}
-
-impl PriorityCounts {
-    fn add(&mut self, priority: Priority) {
-        match priority {
-            Priority::Low => self.low += 1,
-            Priority::Medium => self.medium += 1,
-            Priority::High => self.high += 1,
+impl From<TaskCounts> for StatusCounts {
+    fn from(counts: TaskCounts) -> Self {
+        Self {
+            todo: counts.todo,
+            in_progress: counts.in_progress,
+            in_review: counts.in_review,
+            done: counts.done,
         }
     }
 }
@@ -259,14 +251,12 @@ fn compute(
         .filter_map(|task| task.id.map(|id| (id, task.status)))
         .collect();
 
-    let mut counts = StatusCounts::default();
-    let mut priority = PriorityCounts::default();
+    let counts = TaskCounts::of(tasks);
+    let priority = PriorityCounts::of(tasks);
     let mut dependents: HashMap<i64, Vec<i64>> = HashMap::new();
     let mut blocked: HashSet<i64> = HashSet::new();
 
     for task in tasks {
-        counts.add(task.status);
-        priority.add(task.priority);
         let Some(id) = task.id else { continue };
         for dependency in edges.get(&id).into_iter().flatten() {
             dependents.entry(*dependency).or_default().push(id);
@@ -286,7 +276,7 @@ fn compute(
         .count() as u32;
 
     TaskStats {
-        tasks: counts,
+        tasks: counts.into(),
         total: counts.total(),
         completion_percent: percent(counts.done as u64, counts.total() as u64),
         priority,

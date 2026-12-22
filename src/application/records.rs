@@ -12,6 +12,7 @@ use serde::Serialize;
 use crate::db::repository::Repository;
 use crate::domain::error::AppError;
 use crate::domain::project::Project;
+pub use crate::domain::task::TaskCounts;
 use crate::domain::task::{Status, Task, TaskNote};
 use crate::domain::task_description::{TaskSections, split_description};
 use crate::domain::version::Version;
@@ -19,39 +20,6 @@ use crate::domain::version::Version;
 /// Notes included in a task view. The full history stays behind
 /// `list_task_notes`.
 pub const RECENT_NOTES: usize = 5;
-
-/// Task counts by status.
-#[derive(Debug, Default, Clone, Copy, PartialEq, Eq, Serialize, schemars::JsonSchema)]
-pub struct TaskCounts {
-    pub todo: u32,
-    pub in_progress: u32,
-    pub in_review: u32,
-    pub done: u32,
-}
-
-impl TaskCounts {
-    fn of(tasks: &[Task]) -> Self {
-        let mut counts = Self::default();
-        for task in tasks {
-            match task.status {
-                Status::Todo => counts.todo += 1,
-                Status::InProgress => counts.in_progress += 1,
-                Status::InReview => counts.in_review += 1,
-                Status::Done => counts.done += 1,
-            }
-        }
-        counts
-    }
-
-    /// Tasks not yet done: the work a deletion would throw away.
-    pub fn active(&self) -> u32 {
-        self.todo + self.in_progress + self.in_review
-    }
-
-    fn total(&self) -> u32 {
-        self.todo + self.in_progress + self.in_review + self.done
-    }
-}
 
 #[derive(Debug, Clone, PartialEq, Serialize, schemars::JsonSchema)]
 pub struct ProjectDetail {
@@ -255,12 +223,7 @@ pub fn delete_task(
         confirm,
     )?;
     repo.delete_task(task_id)?;
-    let counts = TaskCounts {
-        todo: u32::from(task.status == Status::Todo),
-        in_progress: u32::from(task.status == Status::InProgress),
-        in_review: u32::from(task.status == Status::InReview),
-        done: u32::from(task.status == Status::Done),
-    };
+    let counts = TaskCounts::of(std::slice::from_ref(&task));
     Ok(Deleted {
         kind: "task",
         id: task_id,

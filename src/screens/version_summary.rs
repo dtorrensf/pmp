@@ -183,7 +183,7 @@ fn render_chart(snapshot: &CompactSnapshot, ui: &UiContext) -> Vec<Line<'static>
         Status::InReview,
         Status::Done,
     ]
-    .map(|status| count_status(snapshot, status));
+    .map(|status| snapshot.count_status(status));
 
     // Status rows and priority rows share one scale and one layout: a full
     // bar is every task of the version.
@@ -196,7 +196,7 @@ fn render_chart(snapshot: &CompactSnapshot, ui: &UiContext) -> Vec<Line<'static>
         lines.push(share_row(
             Some((ui.priority_icon(priority), ui.priority_style(priority))),
             label,
-            count_priority(snapshot, priority) as u64,
+            snapshot.count_priority(priority) as u64,
             total as u64,
             ui.priority_style(priority),
             CHART_BAR_WIDTH,
@@ -206,25 +206,13 @@ fn render_chart(snapshot: &CompactSnapshot, ui: &UiContext) -> Vec<Line<'static>
     lines
 }
 
-fn count_status(snapshot: &CompactSnapshot, status: Status) -> usize {
-    snapshot.tasks.iter().filter(|t| t.status == status).count()
-}
-
-fn count_priority(snapshot: &CompactSnapshot, priority: Priority) -> usize {
-    snapshot
-        .tasks
-        .iter()
-        .filter(|t| t.priority == priority)
-        .count()
-}
-
 #[cfg(test)]
 mod tests {
     use crate::db::repository::*;
     use crossterm::event::KeyCode;
 
     use crate::db::stub::StubRepository;
-    use crate::domain::task::{Priority, Status};
+    use crate::domain::task::{Priority, Status, Task};
     use crate::screens::test_utils::{key_event, render_to_string};
 
     use super::*;
@@ -298,6 +286,43 @@ mod tests {
         assert!(text.contains("Distribution"));
         assert!(text.contains("Done"));
         assert!(text.contains("high"));
+    }
+
+    #[test]
+    fn distribution_uses_snapshot_status_and_priority_counts() {
+        let repo = StubRepository::default();
+        let pid = repo.create_project("Alpha", "", None).unwrap().id.unwrap();
+        let vid = repo.create_version(pid, "v1.0.0", "").unwrap().id.unwrap();
+        repo.create_task(pid, vid, "A", "", Status::Done, Priority::High)
+            .unwrap();
+        let json = repo.build_compact_snapshot(vid).unwrap();
+        let mut snapshot: CompactSnapshot = serde_json::from_str(&json).unwrap();
+        // Compaction freezes only Done tasks; build a mixed snapshot to
+        // exercise every status and priority row of the chart.
+        let base = snapshot.tasks[0].clone();
+        let task = |id: i64, name: &str, status: Status, priority: Priority| Task {
+            id: Some(id),
+            name: name.to_string(),
+            status,
+            priority,
+            ..base.clone()
+        };
+        snapshot.tasks = vec![
+            task(1, "A", Status::Todo, Priority::High),
+            task(2, "B", Status::InProgress, Priority::Low),
+            task(3, "C", Status::InReview, Priority::Medium),
+            task(4, "D", Status::Done, Priority::High),
+        ];
+        assert_eq!(snapshot.count_status(Status::Done), 1);
+        assert_eq!(snapshot.count_priority(Priority::High), 2);
+        let ui = UiContext::default();
+        let chart = render_chart(&snapshot, &ui);
+        let text: Vec<String> = chart
+            .iter()
+            .map(|line| line.spans.iter().map(|s| s.content.as_ref()).collect())
+            .collect();
+        assert!(text[0].contains("    1  ( 25%)"), "{text:?}");
+        assert!(text[4].contains("    2  ( 50%)"), "{text:?}");
     }
 
     #[test]

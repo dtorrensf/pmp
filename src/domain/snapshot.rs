@@ -6,7 +6,9 @@ use serde::{Deserialize, Serialize};
 
 use crate::domain::error::AppError;
 use crate::domain::project::Project;
-use crate::domain::task::{Task, TaskDependency, TaskNote};
+use crate::domain::task::{
+    Priority, PriorityCounts, Status, Task, TaskCounts, TaskDependency, TaskNote,
+};
 use crate::domain::timestamp::now_utc;
 use crate::domain::version::Version;
 use crate::domain::version_summary::VersionSummary;
@@ -28,6 +30,28 @@ pub struct CompactSnapshot {
     pub tasks: Vec<Task>,
     pub notes: Vec<TaskNote>,
     pub dependencies: Vec<TaskDependency>,
+}
+
+impl CompactSnapshot {
+    /// Tasks of the frozen snapshot per status.
+    pub fn status_counts(&self) -> TaskCounts {
+        TaskCounts::of(&self.tasks)
+    }
+
+    /// Tasks of the frozen snapshot per priority.
+    pub fn priority_counts(&self) -> PriorityCounts {
+        PriorityCounts::of(&self.tasks)
+    }
+
+    /// Number of tasks of the frozen snapshot with `status`.
+    pub fn count_status(&self, status: Status) -> usize {
+        self.status_counts().count(status) as usize
+    }
+
+    /// Number of tasks of the frozen snapshot with `priority`.
+    pub fn count_priority(&self, priority: Priority) -> usize {
+        self.priority_counts().count(priority) as usize
+    }
 }
 
 /// Portable, versioned dump of the whole store: every project, version, task,
@@ -361,5 +385,60 @@ mod tests {
         let json = serde_json::to_string(&snapshot).unwrap();
         let parsed: CompactSnapshot = serde_json::from_str(&json).unwrap();
         assert_eq!(parsed, snapshot);
+    }
+
+    #[test]
+    fn compact_snapshot_counts_statuses_and_priorities() {
+        let task = |status, priority| Task {
+            id: None,
+            project_id: 1,
+            version_id: 1,
+            name: "T".to_string(),
+            description: String::new(),
+            status,
+            priority,
+            created_at: "now".to_string(),
+            completed_at: None,
+        };
+        let snapshot = CompactSnapshot {
+            version: Version {
+                id: Some(1),
+                project_id: 1,
+                name: "v1.0.0".to_string(),
+                description: String::new(),
+                status: VersionStatus::Released,
+                created_at: "now".to_string(),
+            },
+            previous_summary: None,
+            tasks: vec![
+                task(Status::Todo, Priority::High),
+                task(Status::InProgress, Priority::Low),
+                task(Status::InReview, Priority::Medium),
+                task(Status::Done, Priority::High),
+            ],
+            notes: vec![],
+            dependencies: vec![],
+        };
+        assert_eq!(
+            snapshot.status_counts(),
+            TaskCounts {
+                todo: 1,
+                in_progress: 1,
+                in_review: 1,
+                done: 1,
+            }
+        );
+        assert_eq!(
+            snapshot.priority_counts(),
+            PriorityCounts {
+                low: 1,
+                medium: 1,
+                high: 2,
+            }
+        );
+        assert_eq!(snapshot.count_status(Status::Done), 1);
+        assert_eq!(snapshot.count_status(Status::Todo), 1);
+        assert_eq!(snapshot.count_priority(Priority::High), 2);
+        assert_eq!(snapshot.count_priority(Priority::Medium), 1);
     }
 }

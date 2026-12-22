@@ -171,34 +171,34 @@ fn render_markdown(
     out.push_str("```mermaid\npie title Tasks by status\n");
     out.push_str(&format!(
         "    \"todo\" : {}\n",
-        count_status(snapshot, Status::Todo)
+        snapshot.count_status(Status::Todo)
     ));
     out.push_str(&format!(
         "    \"in_progress\" : {}\n",
-        count_status(snapshot, Status::InProgress)
+        snapshot.count_status(Status::InProgress)
     ));
     out.push_str(&format!(
         "    \"in_review\" : {}\n",
-        count_status(snapshot, Status::InReview)
+        snapshot.count_status(Status::InReview)
     ));
     out.push_str(&format!(
         "    \"done\" : {}\n",
-        count_status(snapshot, Status::Done)
+        snapshot.count_status(Status::Done)
     ));
     out.push_str("```\n\n");
 
     out.push_str("```mermaid\npie title Tasks by priority\n");
     out.push_str(&format!(
         "    \"Low\" : {}\n",
-        count_priority(snapshot, Priority::Low)
+        snapshot.count_priority(Priority::Low)
     ));
     out.push_str(&format!(
         "    \"Medium\" : {}\n",
-        count_priority(snapshot, Priority::Medium)
+        snapshot.count_priority(Priority::Medium)
     ));
     out.push_str(&format!(
         "    \"High\" : {}\n",
-        count_priority(snapshot, Priority::High)
+        snapshot.count_priority(Priority::High)
     ));
     out.push_str("```\n\n");
 
@@ -258,18 +258,6 @@ fn render_markdown(
     out
 }
 
-fn count_status(snapshot: &CompactSnapshot, status: Status) -> usize {
-    snapshot.tasks.iter().filter(|t| t.status == status).count()
-}
-
-fn count_priority(snapshot: &CompactSnapshot, priority: Priority) -> usize {
-    snapshot
-        .tasks
-        .iter()
-        .filter(|t| t.priority == priority)
-        .count()
-}
-
 fn escape_mermaid(value: &str) -> String {
     value.replace('"', "'")
 }
@@ -279,7 +267,7 @@ mod tests {
     use super::*;
     use crate::db::repository::*;
     use crate::db::stub::StubRepository;
-    use crate::domain::task::{Priority, Status};
+    use crate::domain::task::{Priority, Status, Task};
 
     fn compacted(repo: &StubRepository, version_id: i64) -> VersionSummary {
         let snapshot = repo.build_compact_snapshot(version_id).unwrap();
@@ -423,5 +411,42 @@ mod tests {
 
         assert!(!markdown.contains("flowchart LR"));
         assert!(markdown.contains("Dependency flowchart omitted"));
+    }
+
+    #[test]
+    fn render_markdown_pie_counts_match_the_snapshot() {
+        let repo = StubRepository::default();
+        let pid = repo.create_project("P", "", None).unwrap().id.unwrap();
+        let v = repo.create_version(pid, "v1.0.0", "").unwrap().id.unwrap();
+        repo.create_task(pid, v, "A", "", Status::Done, Priority::High)
+            .unwrap();
+        let summary = compacted(&repo, v);
+        let mut snapshot: CompactSnapshot = serde_json::from_str(&summary.snapshot_json).unwrap();
+        // Compaction freezes only Done tasks; build a mixed snapshot to
+        // exercise every status and priority slice of the pie charts.
+        let base = snapshot.tasks[0].clone();
+        let task = |id: i64, name: &str, status: Status, priority: Priority| Task {
+            id: Some(id),
+            name: name.to_string(),
+            status,
+            priority,
+            ..base.clone()
+        };
+        snapshot.tasks = vec![
+            task(1, "A", Status::Todo, Priority::High),
+            task(2, "B", Status::InProgress, Priority::Low),
+            task(3, "C", Status::InReview, Priority::Medium),
+            task(4, "D", Status::Done, Priority::High),
+            task(5, "E", Status::Done, Priority::High),
+        ];
+        let markdown = render_markdown("P", "v1.0.0", &summary, &snapshot);
+
+        assert!(markdown.contains("\"todo\" : 1"), "{markdown}");
+        assert!(markdown.contains("\"in_progress\" : 1"), "{markdown}");
+        assert!(markdown.contains("\"in_review\" : 1"), "{markdown}");
+        assert!(markdown.contains("\"done\" : 2"), "{markdown}");
+        assert!(markdown.contains("\"Low\" : 1"), "{markdown}");
+        assert!(markdown.contains("\"Medium\" : 1"), "{markdown}");
+        assert!(markdown.contains("\"High\" : 3"), "{markdown}");
     }
 }

@@ -18,7 +18,7 @@ use crate::application::stats::{
 };
 use crate::db::repository::Repository;
 use crate::domain::project::Project;
-use crate::domain::task::{Status, Task};
+use crate::domain::task::{Status, Task, TaskCounts};
 use crate::domain::version::Version;
 use crate::screens::UiContext;
 use crate::screens::components::confirm_dialog::{ConfirmDialog, ConfirmState};
@@ -31,7 +31,7 @@ use crate::screens::components::scroll::{
     ListScroll, TextScroll, list_rows, render_list_scrollbar, wrapped_line_count,
 };
 use crate::screens::components::stacked_bar::{
-    STATUS_ROW_OVERHEAD, stacked_bar_spans, status_counts, status_rows,
+    STATUS_ROW_OVERHEAD, stacked_bar_spans, status_rows,
 };
 use crate::screens::{AUTO_REFRESH_INTERVAL, Action, Component, Screen};
 
@@ -145,12 +145,12 @@ impl ProjectDashboard {
 
     /// Fraction of the project's tasks that are done, for the gauge.
     fn gauge_ratio(&self) -> f64 {
-        let [_, _, _, done] = status_counts(&self.all_tasks);
-        let total = self.all_tasks.len() as u64;
+        let counts = TaskCounts::of(&self.all_tasks);
+        let total = counts.total();
         if total == 0 {
             0.0
         } else {
-            done as f64 / total as f64
+            counts.done as f64 / total as f64
         }
     }
 
@@ -190,19 +190,18 @@ impl ProjectDashboard {
         self.versions = versions
             .into_iter()
             .map(|version| {
-                let tasks: Vec<&Task> = self
-                    .all_tasks
-                    .iter()
-                    .filter(|t| t.version_id == version.id.unwrap_or(-1))
-                    .collect();
-                let total = tasks.len() as u64;
-                let [todo, in_progress, in_review, done] = status_counts(tasks.iter().copied());
+                let version_id = version.id.unwrap_or(-1);
+                let counts = TaskCounts::from_tasks(
+                    self.all_tasks.iter().filter(|t| t.version_id == version_id),
+                );
+                let total = u64::from(counts.total());
+                let done = u64::from(counts.done);
                 let percentage = percent(done, total);
                 VersionRow {
                     version,
-                    todo,
-                    in_progress,
-                    in_review,
+                    todo: counts.todo.into(),
+                    in_progress: counts.in_progress.into(),
+                    in_review: counts.in_review.into(),
                     done,
                     total,
                     percentage,
@@ -392,7 +391,7 @@ impl Component for ProjectDashboard {
             .scroll((desc_offset, 0));
         frame.render_widget(desc, chunks[0]);
 
-        let counts = status_counts(&self.all_tasks);
+        let counts = TaskCounts::of(&self.all_tasks);
         let status_block = Block::default().title("Status").borders(Borders::ALL);
         let status_inner = status_block.inner(chunks[1]);
         frame.render_widget(status_block, chunks[1]);
@@ -404,8 +403,8 @@ impl Component for ProjectDashboard {
             status_inner,
         );
 
-        let total = self.all_tasks.len() as u64;
-        let done = counts[3];
+        let total = u64::from(counts.total());
+        let done = u64::from(counts.done);
         let percentage = completion_percentage(&self.all_tasks);
         let gauge = Gauge::default()
             .block(Block::default().title("Progress").borders(Borders::ALL))
@@ -686,9 +685,17 @@ mod tests {
     }
 
     #[test]
-    fn status_counts_aggregate_over_all_versions() {
+    fn task_counts_aggregate_over_all_versions() {
         let (_repo, dashboard, _id) = setup_with_tasks();
-        assert_eq!(status_counts(dashboard.all_tasks()), [3, 1, 0, 2]);
+        assert_eq!(
+            TaskCounts::of(dashboard.all_tasks()),
+            TaskCounts {
+                todo: 3,
+                in_progress: 1,
+                in_review: 0,
+                done: 2,
+            }
+        );
     }
 
     #[test]
@@ -1007,7 +1014,7 @@ mod tests {
     }
 
     #[test]
-    fn status_counts_is_empty_for_no_tasks() {
-        assert_eq!(status_counts(&[]), [0, 0, 0, 0]);
+    fn task_counts_is_empty_for_no_tasks() {
+        assert_eq!(TaskCounts::of(&[]), TaskCounts::default());
     }
 }

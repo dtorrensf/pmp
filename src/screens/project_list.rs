@@ -17,7 +17,7 @@ use crate::application;
 use crate::application::stats::percent;
 use crate::db::repository::Repository;
 use crate::domain::error::AppError;
-use crate::domain::task::Status;
+use crate::domain::task::{Status, TaskCounts};
 use crate::screens::components::confirm_dialog::{ConfirmDialog, ConfirmState};
 use crate::screens::components::empty_state::EmptyState;
 use crate::screens::components::help::{self, HelpSection};
@@ -26,14 +26,13 @@ use crate::screens::components::list_navigation::move_selection;
 use crate::screens::components::motion::Tween;
 use crate::screens::components::progress_bar::ProgressBar;
 use crate::screens::components::scroll::{ListScroll, list_rows, render_list_scrollbar};
-use crate::screens::components::stacked_bar::status_counts;
 use crate::screens::{AUTO_REFRESH_INTERVAL, Action, Component, Screen, UiContext};
 
 pub struct ProjectListScreen {
     repo: Arc<dyn Repository>,
     projects: Vec<crate::domain::project::Project>,
-    /// Tasks per status for each project, see `status_counts`.
-    task_counts: Vec<[u64; 4]>,
+    /// Tasks per status for each project, from the canonical `TaskCounts`.
+    task_counts: Vec<TaskCounts>,
     version_counts: Vec<usize>,
     /// Eased fill of each project's progress bar, indexed like `projects`.
     bars: Vec<Tween>,
@@ -77,10 +76,7 @@ impl Component for ProjectListScreen {
         let targets: Vec<f64> = self
             .task_counts
             .iter()
-            .map(|counts| {
-                let tasks: u64 = counts.iter().sum();
-                percent(counts[3], tasks) as f64 / 100.0
-            })
+            .map(|counts| percent(counts.done.into(), counts.total().into()) as f64 / 100.0)
             .collect();
         for (i, target) in targets.iter().enumerate() {
             match self.bars.get_mut(i) {
@@ -99,7 +95,7 @@ impl Component for ProjectListScreen {
             .map(|project| {
                 let project_id = project.id.unwrap_or(0);
                 let tasks = application::tasks::list_by_project(self.repo.as_ref(), project_id)?;
-                Ok(status_counts(&tasks))
+                Ok(TaskCounts::of(&tasks))
             })
             .collect::<anyhow::Result<Vec<_>>>()?;
         self.version_counts = self
@@ -226,9 +222,9 @@ fn render_list(screen: &ProjectListScreen, frame: &mut Frame, area: Rect, ui: &U
             } else {
                 (Style::default(), " ")
             };
-            let counts = screen.task_counts.get(i).copied().unwrap_or([0; 4]);
-            let tasks: u64 = counts.iter().sum();
-            let percentage = percent(counts[3], tasks);
+            let counts = screen.task_counts.get(i).copied().unwrap_or_default();
+            let tasks = u64::from(counts.total());
+            let percentage = percent(counts.done.into(), tasks);
             let versions = screen.version_counts.get(i).copied().unwrap_or(0);
             // The label shows the real percentage; the bar eases toward it.
             let ratio = screen

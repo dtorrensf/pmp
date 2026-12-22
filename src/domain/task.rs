@@ -226,6 +226,113 @@ pub struct Task {
     pub completed_at: Option<String>,
 }
 
+/// Task counts by status.
+#[derive(Debug, Default, Clone, Copy, PartialEq, Eq, Serialize, schemars::JsonSchema)]
+pub struct TaskCounts {
+    pub todo: u32,
+    pub in_progress: u32,
+    pub in_review: u32,
+    pub done: u32,
+}
+
+impl TaskCounts {
+    /// Counts every task in `tasks` by its status.
+    pub fn of(tasks: &[Task]) -> Self {
+        let mut counts = Self::default();
+        for task in tasks {
+            counts.add(task.status);
+        }
+        counts
+    }
+
+    /// Counts every task yielded by `tasks` by its status.
+    pub fn from_tasks<'a>(tasks: impl IntoIterator<Item = &'a Task>) -> Self {
+        let mut counts = Self::default();
+        for task in tasks {
+            counts.add(task.status);
+        }
+        counts
+    }
+
+    /// Adds one task with `status` to these counts.
+    pub fn add(&mut self, status: Status) {
+        match status {
+            Status::Todo => self.todo += 1,
+            Status::InProgress => self.in_progress += 1,
+            Status::InReview => self.in_review += 1,
+            Status::Done => self.done += 1,
+        }
+    }
+
+    /// Number of tasks with `status`.
+    pub fn count(&self, status: Status) -> u32 {
+        match status {
+            Status::Todo => self.todo,
+            Status::InProgress => self.in_progress,
+            Status::InReview => self.in_review,
+            Status::Done => self.done,
+        }
+    }
+
+    /// Every task, whatever its status.
+    pub fn total(&self) -> u32 {
+        self.todo + self.in_progress + self.in_review + self.done
+    }
+
+    /// Tasks not yet done: the work still in flight.
+    pub fn active(&self) -> u32 {
+        self.todo + self.in_progress + self.in_review
+    }
+}
+
+impl From<&[Task]> for TaskCounts {
+    fn from(tasks: &[Task]) -> Self {
+        Self::of(tasks)
+    }
+}
+
+/// Tasks per priority.
+#[derive(Debug, Default, Clone, Copy, PartialEq, Eq, Serialize, schemars::JsonSchema)]
+pub struct PriorityCounts {
+    pub low: u32,
+    pub medium: u32,
+    pub high: u32,
+}
+
+impl PriorityCounts {
+    /// Counts every task in `tasks` by its priority.
+    pub fn of(tasks: &[Task]) -> Self {
+        let mut counts = Self::default();
+        for task in tasks {
+            counts.add(task.priority);
+        }
+        counts
+    }
+
+    /// Adds one task with `priority` to these counts.
+    pub fn add(&mut self, priority: Priority) {
+        match priority {
+            Priority::Low => self.low += 1,
+            Priority::Medium => self.medium += 1,
+            Priority::High => self.high += 1,
+        }
+    }
+
+    /// Number of tasks with `priority`.
+    pub fn count(&self, priority: Priority) -> u32 {
+        match priority {
+            Priority::Low => self.low,
+            Priority::Medium => self.medium,
+            Priority::High => self.high,
+        }
+    }
+
+    /// Every task, whatever its priority.
+    pub fn total(&self) -> u32 {
+        self.low + self.medium + self.high
+    }
+}
+
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize, schemars::JsonSchema)]
 pub struct TaskDependency {
     pub task_id: i64,
@@ -480,5 +587,123 @@ mod tests {
         assert_eq!(Priority::Low.label(), "Low");
         assert_eq!(Priority::Medium.label(), "Medium");
         assert_eq!(Priority::High.label(), "High");
+    }
+
+    #[test]
+    fn task_counts_count_each_status_and_totals() {
+        let tasks = [
+            Task {
+                id: Some(1),
+                project_id: 1,
+                version_id: 1,
+                name: "A".into(),
+                description: String::new(),
+                status: Status::Todo,
+                priority: Priority::High,
+                created_at: String::new(),
+                completed_at: None,
+            },
+            Task {
+                id: Some(2),
+                project_id: 1,
+                version_id: 1,
+                name: "B".into(),
+                description: String::new(),
+                status: Status::InProgress,
+                priority: Priority::Medium,
+                created_at: String::new(),
+                completed_at: None,
+            },
+            Task {
+                id: Some(3),
+                project_id: 1,
+                version_id: 1,
+                name: "C".into(),
+                description: String::new(),
+                status: Status::InReview,
+                priority: Priority::Low,
+                created_at: String::new(),
+                completed_at: None,
+            },
+            Task {
+                id: Some(4),
+                project_id: 1,
+                version_id: 1,
+                name: "D".into(),
+                description: String::new(),
+                status: Status::Done,
+                priority: Priority::High,
+                created_at: String::new(),
+                completed_at: None,
+            },
+        ];
+        let counts = TaskCounts::of(&tasks);
+        assert_eq!(
+            counts,
+            TaskCounts {
+                todo: 1,
+                in_progress: 1,
+                in_review: 1,
+                done: 1,
+            }
+        );
+        assert_eq!(counts.total(), 4);
+        assert_eq!(counts.active(), 3);
+        assert_eq!(counts.count(Status::InReview), 1);
+        assert_eq!(TaskCounts::from(&tasks[..]), counts);
+        assert_eq!(TaskCounts::from_tasks(tasks.iter()), counts);
+        assert_eq!(TaskCounts::default().total(), 0);
+        assert_eq!(TaskCounts::default().active(), 0);
+    }
+
+    #[test]
+    fn priority_counts_count_each_level_and_total() {
+        let task = |priority| Task {
+            id: None,
+            project_id: 1,
+            version_id: 1,
+            name: String::new(),
+            description: String::new(),
+            status: Status::Todo,
+            priority,
+            created_at: String::new(),
+            completed_at: None,
+        };
+        let tasks = [
+            task(Priority::Low),
+            task(Priority::High),
+            task(Priority::High),
+        ];
+        let counts = PriorityCounts::of(&tasks);
+        assert_eq!(
+            counts,
+            PriorityCounts {
+                low: 1,
+                medium: 0,
+                high: 2,
+            }
+        );
+        assert_eq!(counts.total(), 3);
+        assert_eq!(counts.count(Priority::High), 2);
+    }
+
+    #[test]
+    fn task_counts_serialize_with_the_wire_field_names() {
+        let counts = TaskCounts {
+            todo: 1,
+            in_progress: 2,
+            in_review: 3,
+            done: 4,
+        };
+        let json = serde_json::to_value(counts).unwrap();
+        assert_eq!(
+            json,
+            serde_json::json!({
+                "todo": 1,
+                "in_progress": 2,
+                "in_review": 3,
+                "done": 4,
+            })
+        );
     }
 }

@@ -10,7 +10,7 @@ use ratatui::style::Style;
 use ratatui::text::{Line, Span};
 
 use crate::application::stats::percent;
-use crate::domain::task::{Status, Task};
+use crate::domain::task::{Status, TaskCounts};
 use crate::screens::UiContext;
 use crate::screens::components::progress_bar::ProgressBar;
 use unicode_width::UnicodeWidthStr;
@@ -23,24 +23,22 @@ pub const STATUS_ORDER: [Status; 4] = [
     Status::Done,
 ];
 
-/// Tasks per status, in `STATUS_ORDER`: `[todo, in_progress, in_review, done]`.
-pub fn status_counts<'a>(tasks: impl IntoIterator<Item = &'a Task>) -> [u64; 4] {
-    let mut counts = [0u64; 4];
-    for task in tasks {
-        match task.status {
-            Status::Todo => counts[0] += 1,
-            Status::InProgress => counts[1] += 1,
-            Status::InReview => counts[2] += 1,
-            Status::Done => counts[3] += 1,
-        }
+impl From<TaskCounts> for [u64; 4] {
+    fn from(counts: TaskCounts) -> Self {
+        [
+            counts.todo.into(),
+            counts.in_progress.into(),
+            counts.in_review.into(),
+            counts.done.into(),
+        ]
     }
-    counts
 }
 
 /// Splits `width` cells among the four status counts, proportionally, using
 /// the largest-remainder method so the segments always add up to `width`.
 /// Returns zeros when there are no tasks.
-pub fn bar_segments(counts: [u64; 4], width: usize) -> [usize; 4] {
+pub fn bar_segments(counts: impl Into<[u64; 4]>, width: usize) -> [usize; 4] {
+    let counts = counts.into();
     let total: u64 = counts.iter().sum();
     if total == 0 || width == 0 {
         return [0; 4];
@@ -64,7 +62,12 @@ pub fn bar_segments(counts: [u64; 4], width: usize) -> [usize; 4] {
 
 /// The bar as styled spans, exactly `width` cells long. Without tasks the
 /// whole bar is muted empty cells.
-pub fn stacked_bar_spans(counts: [u64; 4], width: usize, ui: &UiContext) -> Vec<Span<'static>> {
+pub fn stacked_bar_spans(
+    counts: impl Into<[u64; 4]>,
+    width: usize,
+    ui: &UiContext,
+) -> Vec<Span<'static>> {
+    let counts = counts.into();
     let glyphs = ui.glyphs();
     if counts.iter().sum::<u64>() == 0 {
         return vec![Span::styled(
@@ -86,7 +89,12 @@ pub fn stacked_bar_spans(counts: [u64; 4], width: usize, ui: &UiContext) -> Vec<
 /// same scale (the total of tasks), so the rows compare at a glance.
 /// `bar_width` is the width of the bar in cells, without the label and the
 /// count; see `STATUS_ROW_OVERHEAD`.
-pub fn status_rows(counts: [u64; 4], bar_width: usize, ui: &UiContext) -> Vec<Line<'static>> {
+pub fn status_rows(
+    counts: impl Into<[u64; 4]>,
+    bar_width: usize,
+    ui: &UiContext,
+) -> Vec<Line<'static>> {
+    let counts = counts.into();
     let total: u64 = counts.iter().sum();
     STATUS_ORDER
         .iter()
@@ -222,5 +230,30 @@ mod tests {
         assert_eq!(rows.len(), 4);
         let first: String = rows[0].spans.iter().map(|s| s.content.as_ref()).collect();
         assert_eq!(first, "Todo        ░░░░    0  (  0%)");
+    }
+
+    #[test]
+    fn canonical_task_counts_feed_the_same_segments_and_rows() {
+        let counts = TaskCounts {
+            todo: 3,
+            in_progress: 1,
+            in_review: 1,
+            done: 2,
+        };
+        assert_eq!(counts_to_array(counts), [3, 1, 1, 2]);
+        assert_eq!(bar_segments(counts, 10), bar_segments([3, 1, 1, 2], 10));
+        let from_counts: Vec<String> = status_rows(counts, 10, &ui())
+            .iter()
+            .map(|line| line.spans.iter().map(|s| s.content.as_ref()).collect())
+            .collect();
+        let from_array: Vec<String> = status_rows([3, 1, 1, 2], 10, &ui())
+            .iter()
+            .map(|line| line.spans.iter().map(|s| s.content.as_ref()).collect())
+            .collect();
+        assert_eq!(from_counts, from_array);
+    }
+
+    fn counts_to_array(counts: TaskCounts) -> [u64; 4] {
+        counts.into()
     }
 }
