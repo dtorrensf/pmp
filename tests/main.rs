@@ -446,9 +446,10 @@ fn binary_mcp_read_only_hides_mutations_and_advertises_subscriptions() {
 fn binary_doctor_reports_the_environment() {
     let data = tempfile::tempdir().unwrap();
     let config = tempfile::tempdir().unwrap();
+    let data_dir = data.path().join("pmp");
     let output = Command::new(env!("CARGO_BIN_EXE_pmp"))
         .arg("doctor")
-        .env("PMP_DATA_DIR", data.path().join("pmp"))
+        .env("PMP_DATA_DIR", &data_dir)
         .env("XDG_CONFIG_HOME", config.path())
         .output()
         .expect("pmp doctor should spawn");
@@ -461,6 +462,20 @@ fn binary_doctor_reports_the_environment() {
     assert!(stdout.starts_with("pmp doctor "), "{stdout}");
     assert!(stdout.contains("version: "), "{stdout}");
     assert!(stdout.contains("pmp.db: "), "{stdout}");
+    assert!(
+        stdout.contains(&format!(
+            "ok    exports: {}",
+            data_dir.join("exports").display()
+        )),
+        "{stdout}"
+    );
+    assert!(
+        stdout.contains(&format!(
+            "ok    update cache: {}",
+            data_dir.join("update-check.json").display()
+        )),
+        "{stdout}"
+    );
     assert!(stdout.contains("summary: "), "{stdout}");
 }
 

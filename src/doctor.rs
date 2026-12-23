@@ -205,6 +205,14 @@ fn configuration(paths: &Paths) -> Section {
         .with(path_check("data", &paths.data_dir))
         .with(path_check("logs", &paths.logs_dir))
         .with(Check::ok("database", paths.db_path.display().to_string()))
+        .with(Check::ok(
+            "exports",
+            paths.exports_dir.display().to_string(),
+        ))
+        .with(Check::ok(
+            "update cache",
+            paths.update_check_file.display().to_string(),
+        ))
 }
 
 fn path_check(label: &str, path: &Path) -> Check {
@@ -652,6 +660,34 @@ mod tests {
             "{:?}",
             section.checks[0]
         );
+    }
+
+    #[test]
+    fn configuration_reports_exports_and_update_cache_paths_from_paths() {
+        let dir = tempfile::tempdir().unwrap();
+        let paths = Paths::in_root(dir.path());
+        let section = configuration(&paths);
+
+        let exports = section
+            .checks
+            .iter()
+            .find(|check| check.label == "exports")
+            .expect("exports check");
+        assert_eq!(exports.status, Status::Ok);
+        assert_eq!(exports.detail, paths.exports_dir.display().to_string());
+
+        let update_cache = section
+            .checks
+            .iter()
+            .find(|check| check.label == "update cache")
+            .expect("update cache check");
+        assert_eq!(update_cache.status, Status::Ok);
+        assert_eq!(
+            update_cache.detail,
+            paths.update_check_file.display().to_string()
+        );
+        assert!(paths.exports_dir.starts_with(&paths.data_dir));
+        assert!(paths.update_check_file.starts_with(&paths.data_dir));
     }
 
     #[test]

@@ -448,7 +448,8 @@ dirs; creates missing dirs; checks agent binaries in `PATH`).
 ```text
 pmp doctor 1.0.0
 environment      version / platform / executable
-configuration    config.toml path, data dir, logs dir, database path
+configuration    config.toml path, data dir, logs dir, database path,
+                 exports dir, update cache path
 database         pmp.db (+size), journal mode wal, schema version (migration
                  count), busy timeout + retry policy
 permissions      data dir / logs dir / config dir writable
