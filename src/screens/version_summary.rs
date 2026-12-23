@@ -5,7 +5,7 @@
 use std::cell::Cell;
 use std::sync::Arc;
 
-use crossterm::event::{Event, KeyCode, KeyEvent, KeyEventKind};
+use crossterm::event::{Event, KeyCode, KeyEvent};
 use ratatui::{
     Frame,
     layout::{Constraint, Direction, Layout, Rect},
@@ -20,7 +20,7 @@ use crate::domain::task::{Priority, Status};
 use crate::domain::version::Version;
 use crate::domain::version_summary::VersionSummary;
 use crate::screens::components::help::{self, HelpSection};
-use crate::screens::components::keys::key;
+use crate::screens::components::keys::{key, key_press};
 use crate::screens::components::scroll::{clamp_text_scroll, wrapped_line_count};
 use crate::screens::components::stacked_bar::{share_row, status_rows};
 use crate::screens::{Action, Component, Screen, UiContext};
@@ -103,14 +103,7 @@ impl Component for VersionSummaryScreen {
     }
 
     fn handle_event(&mut self, event: &Event) -> Option<Action> {
-        let Event::Key(KeyEvent {
-            code,
-            kind: KeyEventKind::Press,
-            ..
-        }) = event
-        else {
-            return None;
-        };
+        let code = key_press(event)?.0;
         match code {
             KeyCode::Char('q') => Some(Action::Quit),
             KeyCode::Esc => Some(Action::Navigate(Screen::VersionDashboard {

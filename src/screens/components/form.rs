@@ -5,7 +5,7 @@
 //! in common: unwrapping key presses, Ctrl+S submit, Tab field cycling, and
 //! editing a single-line or multi-line text field.
 
-use crossterm::event::{Event, KeyCode, KeyEventKind, KeyModifiers};
+use crossterm::event::{KeyCode, KeyModifiers};
 use ratatui::{
     Frame,
     layout::Rect,
@@ -14,14 +14,6 @@ use ratatui::{
 use ratatui_textarea::{CursorMove, TextArea};
 
 use crate::screens::UiContext;
-
-/// The code and modifiers of a key press, or `None` for any other event.
-pub fn key_press(event: &Event) -> Option<(KeyCode, KeyModifiers)> {
-    match event {
-        Event::Key(key) if key.kind == KeyEventKind::Press => Some((key.code, key.modifiers)),
-        _ => None,
-    }
-}
 
 /// Ctrl+S, the save shortcut shared by every form.
 pub fn is_submit(code: KeyCode, modifiers: KeyModifiers) -> bool {
@@ -102,35 +94,9 @@ pub fn render_form_frame(frame: &mut Frame, area: Rect, title: &str, ui: &UiCont
 
 #[cfg(test)]
 mod tests {
-    use crossterm::event::{KeyEvent, KeyEventState};
     use ratatui_textarea::TextArea;
 
     use super::*;
-
-    fn press(code: KeyCode, modifiers: KeyModifiers) -> Event {
-        Event::Key(KeyEvent {
-            code,
-            modifiers,
-            kind: KeyEventKind::Press,
-            state: KeyEventState::empty(),
-        })
-    }
-
-    #[test]
-    fn key_press_ignores_release_and_non_key_events() {
-        let release = Event::Key(KeyEvent {
-            code: KeyCode::Char('a'),
-            modifiers: KeyModifiers::empty(),
-            kind: KeyEventKind::Release,
-            state: KeyEventState::empty(),
-        });
-        assert_eq!(key_press(&release), None);
-        assert_eq!(key_press(&Event::FocusGained), None);
-        assert_eq!(
-            key_press(&press(KeyCode::Tab, KeyModifiers::empty())),
-            Some((KeyCode::Tab, KeyModifiers::empty()))
-        );
-    }
 
     #[test]
     fn submit_requires_ctrl_s() {

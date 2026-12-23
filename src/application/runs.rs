@@ -20,6 +20,7 @@ use crate::domain::task::{Status, Task, TaskNote};
 use crate::workspace::{self, Workspace};
 
 use super::dependencies;
+use super::fenced::last_fenced_block;
 use super::notes;
 use super::prompts;
 use super::records;
@@ -433,11 +434,7 @@ fn summarize_output(transcript: &str) -> Option<String> {
 /// malformed block returns `None` so the caller falls back to the last
 /// paragraph; parsing never fails the run.
 fn parse_summary(text: &str) -> Option<Summary> {
-    let start = text.rfind(SUMMARY_OPEN)? + SUMMARY_OPEN.len();
-    let after = text[start..].strip_prefix("\r\n").unwrap_or(&text[start..]);
-    let after = after.strip_prefix('\n').unwrap_or(after);
-    let end = after.find("```")?;
-    let block = &after[..end];
+    let block = last_fenced_block(text, SUMMARY_FENCE)?;
 
     let mut summary = Summary::default();
     let mut field: Option<Field> = None;

@@ -17,6 +17,7 @@ use ratatui::{
 use crate::screens::UiContext;
 use crate::screens::components::popup::{centered_rect, render_popup_scaffold};
 use crate::screens::components::scroll::wrapped_line_count;
+use crate::screens::components::text::chars_before;
 use crate::tui::transcript::{self, Actor, Message, MessageKind};
 
 /// Lifecycle of the run as the strip shows it.
@@ -566,14 +567,6 @@ fn render_follow_up(frame: &mut Frame, area: Rect, input: &FollowUpView<'_>, ui:
         ..area
     };
     frame.render_widget(Paragraph::new(hint).style(ui.muted_style()), hint_area);
-}
-
-fn chars_before(text: &str, cursor: usize) -> &str {
-    let end = text
-        .char_indices()
-        .nth(cursor)
-        .map_or(text.len(), |(index, _)| index);
-    &text[..end]
 }
 
 fn render_plan(frame: &mut Frame, area: Rect, panel: &AgentPanelView<'_>, ui: &UiContext) {

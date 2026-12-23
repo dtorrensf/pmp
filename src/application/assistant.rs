@@ -15,6 +15,7 @@ use std::path::{Path, PathBuf};
 
 use serde::{Deserialize, Serialize};
 
+use super::fenced::last_fenced_block;
 use crate::db::repository::Repository;
 use crate::domain::error::AppError;
 use crate::domain::task::Priority;
@@ -290,29 +291,10 @@ pub struct PreparedAssistant {
 /// answered conversationally (a question, for example); malformed JSON is an
 /// error the user can correct with a follow-up.
 pub fn parse_proposal(text: &str) -> Result<Option<Proposal>, String> {
-    let mut blocks: Vec<String> = Vec::new();
-    let mut current: Option<Vec<&str>> = None;
-    for line in text.lines() {
-        let trimmed = line.trim();
-        if current.is_none()
-            && trimmed.trim_start_matches('`') == PROPOSAL_FENCE.trim_start_matches('`')
-        {
-            current = Some(Vec::new());
-            continue;
-        }
-        if let Some(lines) = current.as_mut() {
-            if trimmed == "```" {
-                blocks.push(lines.join("\n"));
-                current = None;
-            } else {
-                lines.push(line);
-            }
-        }
-    }
-    let Some(block) = blocks.last() else {
+    let Some(block) = last_fenced_block(text, PROPOSAL_FENCE) else {
         return Ok(None);
     };
-    serde_json::from_str(block)
+    serde_json::from_str(&block)
         .map(Some)
         .map_err(|error| format!("the pmp-proposal block is not valid JSON: {error}"))
 }

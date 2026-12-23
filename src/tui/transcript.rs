@@ -19,6 +19,7 @@ use serde::{Deserialize, Serialize};
 use serde_json::Value;
 
 use crate::acp::SessionUpdateNotification;
+use crate::domain::redaction::redact_secrets;
 use crate::domain::timestamp;
 
 /// Version written by this build. Lines without it are legacy updates.
@@ -173,7 +174,7 @@ impl Writer {
         Ok(Self {
             file: BufWriter::new(options.open(path)?),
             run_id,
-            secrets: secrets.into_iter().filter(|s| s.len() >= 4).collect(),
+            secrets,
         })
     }
 
@@ -182,14 +183,10 @@ impl Writer {
     /// ever did, the turn continues without that line.
     pub fn append(&mut self, turn: u32, actor: Actor, entry_type: EntryType, payload: Value) {
         let entry = Entry::new(self.run_id, turn, actor, entry_type, payload);
-        let Ok(mut line) = serde_json::to_string(&entry) else {
+        let Ok(line) = serde_json::to_string(&entry) else {
             return;
         };
-        for secret in &self.secrets {
-            if line.contains(secret.as_str()) {
-                line = line.replace(secret.as_str(), "***");
-            }
-        }
+        let line = redact_secrets(&line, self.secrets.iter().map(String::as_str));
         if self.file.write_all(line.as_bytes()).is_ok() {
             let _ = self.file.write_all(b"\n");
             let _ = self.file.flush();

@@ -16,6 +16,7 @@ pub mod popup;
 pub mod progress_bar;
 pub mod scroll;
 pub mod stacked_bar;
+pub mod text;
 pub mod theme;
 pub mod toast;
 pub mod top_bar;

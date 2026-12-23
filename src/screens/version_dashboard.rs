@@ -5,7 +5,7 @@
 use std::sync::Arc;
 use std::time::Duration;
 
-use crossterm::event::{Event, KeyCode, KeyEvent, KeyEventKind};
+use crossterm::event::{Event, KeyCode, KeyEvent};
 use ratatui::{
     Frame,
     layout::Rect,
@@ -20,7 +20,7 @@ use crate::domain::task::{Priority, Status, Task};
 use crate::domain::version::{Version, VersionStatus};
 use crate::domain::version_summary::VersionSummary;
 use crate::screens::components::help::{self, HelpSection};
-use crate::screens::components::keys::key;
+use crate::screens::components::keys::{key, key_press};
 use crate::screens::task_list_view::{DependencySummary, TaskListView};
 pub use crate::screens::task_list_view::{FilterField, FilterState, TaskListMode};
 use crate::screens::{AUTO_REFRESH_INTERVAL, Action, Component, Screen, UiContext};
@@ -249,70 +249,61 @@ impl Component for VersionDashboard {
     }
 
     fn handle_event(&mut self, event: &Event) -> Option<Action> {
-        if let Event::Key(KeyEvent {
-            code,
-            kind: KeyEventKind::Press,
-            ..
-        }) = event
-        {
-            let code = *code;
-            if code == KeyCode::Char('q') {
-                return Some(Action::Quit);
-            }
-            if self.view.is_browsing() {
-                match code {
-                    KeyCode::Char('r') => return Some(Action::Refresh),
-                    KeyCode::Char('m') => return self.open_move_popup(),
-                    KeyCode::Char('i') => {
-                        return self
-                            .view
-                            .tasks()
-                            .get(self.view.selected())
-                            .and_then(|task| task.id)
-                            .map(|task_id| Action::ImplementTask { task_id });
-                    }
-                    KeyCode::Char('a') => {
-                        return self
-                            .view
-                            .tasks()
-                            .get(self.view.selected())
-                            .and_then(|task| task.id)
-                            .map(|task_id| Action::OpenAgentPanel { task_id });
-                    }
-                    KeyCode::Char('c') => {
-                        return Some(Action::Navigate(Screen::TaskForm {
-                            version_id: self.version_id,
-                            task_id: None,
-                        }));
-                    }
-                    KeyCode::Char('s') => {
-                        if let Some(summary_id) = self.latest_summary_id() {
-                            return Some(Action::Navigate(Screen::VersionSummary {
-                                project_id: self.project_id,
-                                version_id: self.version_id,
-                                summary_id,
-                            }));
-                        }
-                        return None;
-                    }
-                    KeyCode::Char('e') => {
-                        if let Some(summary_id) = self.latest_summary_id() {
-                            return Some(Action::ExportVersionSummary { summary_id });
-                        }
-                        return None;
-                    }
-                    KeyCode::Esc | KeyCode::Backspace => {
-                        return Some(Action::Navigate(Screen::ProjectDashboard {
-                            project_id: self.project_id,
-                        }));
-                    }
-                    _ => {}
-                }
-            }
-            self.view.handle_key(code, &*self.repo)
-        } else {
-            None
+        let code = key_press(event)?.0;
+        if code == KeyCode::Char('q') {
+            return Some(Action::Quit);
         }
+        if self.view.is_browsing() {
+            match code {
+                KeyCode::Char('r') => return Some(Action::Refresh),
+                KeyCode::Char('m') => return self.open_move_popup(),
+                KeyCode::Char('i') => {
+                    return self
+                        .view
+                        .tasks()
+                        .get(self.view.selected())
+                        .and_then(|task| task.id)
+                        .map(|task_id| Action::ImplementTask { task_id });
+                }
+                KeyCode::Char('a') => {
+                    return self
+                        .view
+                        .tasks()
+                        .get(self.view.selected())
+                        .and_then(|task| task.id)
+                        .map(|task_id| Action::OpenAgentPanel { task_id });
+                }
+                KeyCode::Char('c') => {
+                    return Some(Action::Navigate(Screen::TaskForm {
+                        version_id: self.version_id,
+                        task_id: None,
+                    }));
+                }
+                KeyCode::Char('s') => {
+                    if let Some(summary_id) = self.latest_summary_id() {
+                        return Some(Action::Navigate(Screen::VersionSummary {
+                            project_id: self.project_id,
+                            version_id: self.version_id,
+                            summary_id,
+                        }));
+                    }
+                    return None;
+                }
+                KeyCode::Char('e') => {
+                    if let Some(summary_id) = self.latest_summary_id() {
+                        return Some(Action::ExportVersionSummary { summary_id });
+                    }
+                    return None;
+                }
+                KeyCode::Esc | KeyCode::Backspace => {
+                    return Some(Action::Navigate(Screen::ProjectDashboard {
+                        project_id: self.project_id,
+                    }));
+                }
+                _ => {}
+            }
+        }
+        self.view.handle_key(code, &*self.repo)
     }
 
     fn render(&self, frame: &mut Frame, area: Rect, ui: &UiContext) {

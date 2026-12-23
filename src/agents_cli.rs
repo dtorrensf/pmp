@@ -29,6 +29,7 @@ use crate::acp::protocol::InitializeResponse;
 use crate::config::{AgentProfile, Config};
 use crate::config_file::{self, Change, Existing, Profile};
 use crate::domain::error::{AppError, ErrorCode};
+use crate::domain::redaction::redact_secrets;
 
 /// Help printed by `pmp agents`, `pmp agents -h` and unknown subcommands.
 pub const HELP: &str = include_str!("agents_cli/help.txt");
@@ -228,14 +229,8 @@ fn looks_like_authentication(lowercase: &str) -> bool {
 /// Removes terminal escapes and any profile `env` value from the text before
 /// it is printed: the env table is where credentials live.
 fn sanitize(text: &str, profile: &AgentProfile) -> String {
-    let mut cleaned = strip_ansi(text);
-    for value in profile.env.values() {
-        // Short values would redact ordinary words; credentials are longer.
-        if value.len() >= 4 {
-            cleaned = cleaned.replace(value, "***");
-        }
-    }
-    cleaned
+    let cleaned = strip_ansi(text);
+    redact_secrets(&cleaned, profile.env.values().map(String::as_str))
 }
 
 /// Drops CSI escapes (`ESC [ ... final byte`), enough for agent output.

@@ -18,6 +18,7 @@ use ratatui::{
 use crate::screens::UiContext;
 use crate::screens::components::popup::{centered_rect, render_popup_scaffold};
 use crate::screens::components::scroll::wrapped_line_count;
+use crate::screens::components::text::chars_before;
 
 /// Lifecycle shown in the header.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -292,14 +293,6 @@ fn render_input(frame: &mut Frame, area: Rect, view: &AssistantView<'_>, ui: &Ui
     if x < area.right() {
         frame.set_cursor_position((x, y));
     }
-}
-
-fn chars_before(text: &str, cursor: usize) -> &str {
-    let end = text
-        .char_indices()
-        .nth(cursor)
-        .map_or(text.len(), |(index, _)| index);
-    &text[..end]
 }
 
 /// Style helper kept local so the modal does not need to grow [`UiContext`].

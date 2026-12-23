@@ -4,6 +4,7 @@ pub mod agent_run;
 pub mod error;
 pub mod policy;
 pub mod project;
+pub mod redaction;
 pub mod snapshot;
 pub mod task;
 pub mod task_batch;

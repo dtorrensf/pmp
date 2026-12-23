@@ -1,11 +1,20 @@
 // Copyright (C) 2026 Diego Torréns Farias
 // SPDX-License-Identifier: AGPL-3.0-or-later
 //! `KeyEvent` constructors for declaring `KEYBINDINGS` tables without the
-//! modifiers/kind/state boilerplate. The produced events are bit-identical to
-//! the literals the screens used to write by hand: `kind` is
-//! [`KeyEventKind::Press`] and `state` is [`KeyEventState::empty`].
+//! modifiers/kind/state boilerplate, plus the shared extraction of key presses
+//! from terminal events. The produced events are bit-identical to the literals
+//! the screens used to write by hand: `kind` is [`KeyEventKind::Press`] and
+//! `state` is [`KeyEventState::empty`].
 
-use crossterm::event::{KeyCode, KeyEvent, KeyEventKind, KeyEventState, KeyModifiers};
+use crossterm::event::{Event, KeyCode, KeyEvent, KeyEventKind, KeyEventState, KeyModifiers};
+
+/// The code and modifiers of a key press, or `None` for any other event.
+pub fn key_press(event: &Event) -> Option<(KeyCode, KeyModifiers)> {
+    match event {
+        Event::Key(key) if key.kind == KeyEventKind::Press => Some((key.code, key.modifiers)),
+        _ => None,
+    }
+}
 
 /// A [`KeyEventKind::Press`] event for `code` with no modifiers.
 pub const fn key(code: KeyCode) -> KeyEvent {
@@ -29,9 +38,51 @@ pub const fn ctrl(c: char) -> KeyEvent {
 
 #[cfg(test)]
 mod tests {
-    use crossterm::event::{KeyCode, KeyEvent, KeyEventKind, KeyEventState, KeyModifiers};
+    use crossterm::event::{Event, KeyCode, KeyEvent, KeyEventKind, KeyEventState, KeyModifiers};
 
-    use super::{ctrl, key};
+    use super::{ctrl, key, key_press};
+
+    fn event(code: KeyCode, modifiers: KeyModifiers, kind: KeyEventKind) -> Event {
+        Event::Key(KeyEvent {
+            code,
+            modifiers,
+            kind,
+            state: KeyEventState::empty(),
+        })
+    }
+
+    #[test]
+    fn key_press_ignores_release_and_non_key_events() {
+        let release = event(
+            KeyCode::Char('a'),
+            KeyModifiers::empty(),
+            KeyEventKind::Release,
+        );
+        assert_eq!(key_press(&release), None);
+        assert_eq!(key_press(&Event::FocusGained), None);
+        assert_eq!(key_press(&Event::FocusLost), None);
+        assert_eq!(
+            key_press(&event(
+                KeyCode::Tab,
+                KeyModifiers::empty(),
+                KeyEventKind::Press
+            )),
+            Some((KeyCode::Tab, KeyModifiers::empty()))
+        );
+    }
+
+    #[test]
+    fn key_press_preserves_modifiers() {
+        let press = event(
+            KeyCode::Char('s'),
+            KeyModifiers::CONTROL,
+            KeyEventKind::Press,
+        );
+        assert_eq!(
+            key_press(&press),
+            Some((KeyCode::Char('s'), KeyModifiers::CONTROL))
+        );
+    }
 
     #[test]
     fn key_builds_press_event_with_empty_modifiers_and_state() {

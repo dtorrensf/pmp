@@ -3,7 +3,7 @@
 use std::sync::Arc;
 use std::time::Duration;
 
-use crossterm::event::{Event, KeyCode, KeyEvent, KeyEventKind};
+use crossterm::event::{Event, KeyCode, KeyEvent};
 use ratatui::{
     Frame,
     layout::{Constraint, Direction, Layout, Rect},
@@ -24,7 +24,7 @@ use crate::screens::UiContext;
 use crate::screens::components::confirm_dialog::{ConfirmDialog, ConfirmState};
 use crate::screens::components::empty_state::EmptyState;
 use crate::screens::components::help::{self, HelpSection};
-use crate::screens::components::keys::key;
+use crate::screens::components::keys::{key, key_press};
 use crate::screens::components::list_navigation::move_selection;
 use crate::screens::components::motion::Tween;
 use crate::screens::components::scroll::{
@@ -254,15 +254,7 @@ impl Component for ProjectDashboard {
     }
 
     fn handle_event(&mut self, event: &Event) -> Option<Action> {
-        let Event::Key(KeyEvent {
-            code,
-            kind: KeyEventKind::Press,
-            ..
-        }) = event
-        else {
-            return None;
-        };
-        let code = *code;
+        let code = key_press(event)?.0;
 
         if self.confirm_delete.is_open() {
             return self.confirm_delete.answer(code);

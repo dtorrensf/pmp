@@ -3,7 +3,7 @@
 use std::sync::Arc;
 use std::time::Duration;
 
-use crossterm::event::{Event, KeyCode, KeyEvent, KeyEventKind};
+use crossterm::event::{Event, KeyCode, KeyEvent};
 use ratatui::{
     Frame,
     layout::Rect,
@@ -21,7 +21,7 @@ use crate::domain::task::{Status, TaskCounts};
 use crate::screens::components::confirm_dialog::{ConfirmDialog, ConfirmState};
 use crate::screens::components::empty_state::EmptyState;
 use crate::screens::components::help::{self, HelpSection};
-use crate::screens::components::keys::key;
+use crate::screens::components::keys::{key, key_press};
 use crate::screens::components::list_navigation::move_selection;
 use crate::screens::components::motion::Tween;
 use crate::screens::components::progress_bar::ProgressBar;
@@ -128,52 +128,42 @@ impl Component for ProjectListScreen {
     }
 
     fn handle_event(&mut self, event: &Event) -> Option<Action> {
-        if let Event::Key(KeyEvent {
-            code,
-            kind: KeyEventKind::Press,
-            ..
-        }) = event
-        {
-            if self.confirm.is_open() {
-                return self.confirm.answer(*code);
+        let code = key_press(event)?.0;
+        if self.confirm.is_open() {
+            return self.confirm.answer(code);
+        }
+        match code {
+            KeyCode::Char('q') => Some(Action::Quit),
+            KeyCode::Char('r') => Some(Action::Refresh),
+            KeyCode::Char('c') => Some(Action::Navigate(Screen::ProjectForm { project_id: None })),
+            KeyCode::Char('d') => {
+                if let Some(project) = self.projects.get(self.selected) {
+                    let project_id = project.id.unwrap_or(0);
+                    let message = format!(
+                        "Delete project {}? This will remove all its tasks.",
+                        project.name
+                    );
+                    self.confirm.open(
+                        ConfirmDialog::new(message, Action::DeleteProject { project_id })
+                            .with_title("Delete project"),
+                    );
+                }
+                None
             }
-            match code {
-                KeyCode::Char('q') => Some(Action::Quit),
-                KeyCode::Char('r') => Some(Action::Refresh),
-                KeyCode::Char('c') => {
-                    Some(Action::Navigate(Screen::ProjectForm { project_id: None }))
-                }
-                KeyCode::Char('d') => {
-                    if let Some(project) = self.projects.get(self.selected) {
-                        let project_id = project.id.unwrap_or(0);
-                        let message = format!(
-                            "Delete project {}? This will remove all its tasks.",
-                            project.name
-                        );
-                        self.confirm.open(
-                            ConfirmDialog::new(message, Action::DeleteProject { project_id })
-                                .with_title("Delete project"),
-                        );
-                    }
-                    None
-                }
-                KeyCode::Char('e') => self
-                    .projects
-                    .get(self.selected)
-                    .map(|p| Action::Navigate(Screen::ProjectForm { project_id: p.id })),
-                KeyCode::Enter => self.projects.get(self.selected).map(|p| {
-                    Action::Navigate(Screen::ProjectDashboard {
-                        project_id: p.id.unwrap_or(0),
-                    })
-                }),
-                KeyCode::Up | KeyCode::Down | KeyCode::Char('j' | 'k') => {
-                    move_selection(&mut self.selected, self.projects.len(), *code);
-                    None
-                }
-                _ => None,
+            KeyCode::Char('e') => self
+                .projects
+                .get(self.selected)
+                .map(|p| Action::Navigate(Screen::ProjectForm { project_id: p.id })),
+            KeyCode::Enter => self.projects.get(self.selected).map(|p| {
+                Action::Navigate(Screen::ProjectDashboard {
+                    project_id: p.id.unwrap_or(0),
+                })
+            }),
+            KeyCode::Up | KeyCode::Down | KeyCode::Char('j' | 'k') => {
+                move_selection(&mut self.selected, self.projects.len(), code);
+                None
             }
-        } else {
-            None
+            _ => None,
         }
     }
 

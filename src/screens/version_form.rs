@@ -17,9 +17,9 @@ use crate::screens::components::fields::{
     field_cursor_x, render_description_field, render_field, render_readonly_field,
 };
 use crate::screens::components::form::{
-    TextTarget, handle_text_keys, is_submit, key_press, next_field, render_form_frame,
+    TextTarget, handle_text_keys, is_submit, next_field, render_form_frame,
 };
-use crate::screens::components::keys::{ctrl, key};
+use crate::screens::components::keys::{ctrl, key, key_press};
 use crate::screens::{Action, Component, Screen, UiContext};
 
 /// Fields in tab order.
