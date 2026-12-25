@@ -951,8 +951,12 @@ mod tests {
 
         let activity = app.agent_activity().get(&session).expect("the session");
         assert_eq!(activity.agent, "claude");
-        assert_eq!(activity.updates, 1);
-        assert_eq!(activity.last_text.as_deref(), Some("almost there"));
+        assert!(
+            activity.output.contains("almost there"),
+            "{}",
+            activity.output
+        );
+        assert!(activity.usage.is_none());
     }
 
     #[tokio::test]

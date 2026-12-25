@@ -1,0 +1,28 @@
+---
+source: src/screens/components/agent.rs
+expression: "render_panel_text(&panel, 90, 24, &UiContext::default())"
+---
+run #1 · codex · failed · pmp/task-208-run-1 (retained)
+Persistir historial de ejecuciones · started 2026-11-29 10:00:00 → 2026-11-29 10:01:00
+▸ AGENT  ┌Run history───────────────────────────────────────────────────────────┐
+  partial│ ✓ claude · finished · 2026-11-29 10:00:00 · sonnet · no worktree     │
+         │   Agent run finished with claude (end_turn).                         │
+         │ ✗ codex · failed · 2026-11-29 10:00:00 · sonnet · worktree retained  │
+         │   Agent run failed with codex: the agent exited.                     │
+         │                                                                      │
+         │                                                                      │
+         │                                                                      │
+         │                                                                      │
+         │                                                                      │
+         │                                                                      │
+         │                                                                      │
+         │                                                                      │
+         │                                                                      │
+         │                                                                      │
+         │                                                                      │
+         │                                                                      │
+         │            ↑↓ select · Enter open · c clean up · Esc close           │
+         └──────────────────────────────────────────────────────────────────────┘
+
+
+                        h history  Esc back  ↑↓ scroll  t thinking

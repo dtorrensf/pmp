@@ -38,10 +38,10 @@ pub use mcp::{PMP_DATA_DIR_ENV, PMP_MCP_NAME, pmp_mcp_server};
 pub use models::{ModelChoice, ModelPicker, effective_model, resolve_requested};
 pub use permissions::{Allowlist, Decision, PermissionRequest, Rule};
 pub use protocol::{
-    AgentCapabilities, AuthMethod, CancelNotification, ContentBlock, Implementation,
+    AgentCapabilities, AuthMethod, CancelNotification, ContentBlock, Cost, Implementation,
     InitializeResponse, McpCapabilities, McpServer, NewSessionRequest, PROTOCOL_VERSION, PlanEntry,
     PromptCapabilities, PromptRequest, PromptResponse, SessionConfigOption, SessionId,
-    SessionUpdate, SessionUpdateNotification, StopReason, ToolCallStatus, ToolKind,
+    SessionUpdate, SessionUpdateNotification, StopReason, ToolCallStatus, ToolKind, Usage,
 };
 pub use tasks::send_implement_task;
 pub use transport::{Incoming, RequestId, RpcError, TransportError};

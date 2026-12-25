@@ -3,8 +3,8 @@
 //! Live agent activity and the TUI state of one implementation run.
 //!
 //! The loop is the only place that sees agent events, so it records them here:
-//! the status strip shows a compact summary and the agent panel adds the plan,
-//! tool calls, scrollable output and persisted history.
+//! the status strip shows a compact summary and the agent panel shows the live
+//! chat conversation or a saved transcript, with an overlay for run history.
 //!
 //! Recording an update never touches the repository: an agent writes to PMP
 //! through the MCP tools, not through the TUI. Only the end of a turn writes
@@ -18,7 +18,9 @@ use std::time::{Duration, Instant};
 
 use crossterm::event::{KeyCode, KeyModifiers};
 
-use crate::acp::{AcpEvent, Decision, ModelChoice, ModelPicker, Rule, SessionId, SessionUpdate};
+use crate::acp::{
+    AcpEvent, Decision, ModelChoice, ModelPicker, Rule, SessionId, SessionUpdate, Usage,
+};
 use crate::app::App;
 use crate::application::assistant::{FormDraft, PreparedAssistant};
 use crate::application::runs::{self, CleanupOptions, PreparedRun};
@@ -26,8 +28,8 @@ use crate::config::AgentProfile;
 use crate::domain::agent_run::{AgentRun as RunRecord, AgentRunStatus, CleanupState};
 use crate::domain::error::AppError;
 use crate::screens::components::agent::{
-    ActiveSession, AgentPanelTab, AgentPanelView, AgentRunState, AgentStatus, FollowUpView,
-    IdleCountdown, PERMISSION_CHOICES, PermissionDialog, PlanStep, ToolCallView,
+    ActiveSession, AgentPanelView, AgentRunState, AgentStatus, FollowUpView, IdleCountdown,
+    PERMISSION_CHOICES, PermissionDialog, PlanStep, ToolCallView,
 };
 use crate::tui::events::{
     AgentEvent, AgentSessionClosed, AgentTurnFinished, AgentTurnStarted, PermissionAsk,
@@ -40,14 +42,12 @@ const PERMISSION_DECISIONS: [Decision; 3] =
     [Decision::AllowOnce, Decision::AllowAlways, Decision::Deny];
 
 /// What the TUI knows about one agent session.
-#[derive(Debug, Clone, Default, PartialEq, Eq)]
+#[derive(Debug, Clone, Default, PartialEq)]
 pub struct AgentActivity {
     /// Profile the session was launched with.
     pub agent: String,
-    /// Number of events received: chunks, tool calls, plans and requests.
-    pub updates: usize,
-    /// Text of the most recent streamed chunk.
-    pub last_text: Option<String>,
+    /// Latest context-window usage reported by the agent, when it sent one.
+    pub usage: Option<Usage>,
     /// Every streamed text chunk, capped so a long turn stays bounded.
     pub output: String,
     /// The conversation so far, attributed per participant.
@@ -60,15 +60,16 @@ pub struct AgentActivity {
     pub closed: bool,
 }
 
-/// The modal session panel: which task it shows, the selected tab and run, how
-/// far the output is scrolled up and the persisted runs loaded when it opened.
+/// The modal session panel: which task it shows, the selected run, how far the
+/// chat is scrolled up and the persisted runs loaded when it opened.
 #[derive(Debug, Clone, PartialEq)]
 pub struct AgentPanel {
     pub task_id: i64,
     pub task_name: String,
-    pub tab: AgentPanelTab,
     /// Lines scrolled up from the newest output; `0` follows the tail.
     pub scroll: usize,
+    /// Whether the history overlay is open.
+    pub history_open: bool,
     /// Whether the Output tab shows the agent's thinking; `t` toggles it and
     /// it starts hidden. View-only: the transcript keeps every block.
     pub show_thinking: bool,
@@ -231,9 +232,8 @@ impl App {
             task_id: run.task_id,
             task_name: &run.task_name,
             state: run.state,
-            updates: activity.map_or(0, |activity| activity.updates),
-            last_text: activity.and_then(|activity| activity.last_text.as_deref()),
             model: run.model.as_deref(),
+            usage: activity.and_then(|activity| activity.usage.as_ref()),
             idle: self.idle_countdown(run),
         })
     }
@@ -264,8 +264,8 @@ impl App {
         self.agent_panel = Some(AgentPanel {
             task_id,
             task_name: task.name,
-            tab: AgentPanelTab::Output,
             scroll: 0,
+            history_open: false,
             show_thinking: false,
             history,
             selected_run: 0,
@@ -331,16 +331,22 @@ impl App {
                     .session
                     .as_ref()
                     .and_then(|session| self.agents.get(session));
+                let record = run.session.as_ref().and_then(|session| {
+                    panel
+                        .history
+                        .iter()
+                        .find(|record| record.session_id == session.as_str())
+                });
                 ActiveSession {
                     agent: &run.agent,
                     state: run.state,
+                    run_id: run.run_id.or_else(|| record.and_then(|record| record.id)),
+                    workspace: record.and_then(|record| record.workspace.as_ref()),
                     model: run.model.as_deref(),
-                    updates: activity.map_or(0, |activity| activity.updates),
+                    usage: activity.and_then(|activity| activity.usage.as_ref()),
                     closed: activity.is_some_and(|activity| activity.closed),
                     turn: run.turn,
                     queued: run.queued,
-                    plan: activity.map_or(&[], |activity| activity.plan.as_slice()),
-                    tools: activity.map_or(&[], |activity| activity.tools.as_slice()),
                     output: activity.map_or("", |activity| activity.output.as_str()),
                     messages: activity.map_or(&[], |activity| activity.messages.as_slice()),
                     idle: self.idle_countdown(run),
@@ -362,7 +368,7 @@ impl App {
             selected_run: panel.selected_run,
             transcript: panel.transcript.as_deref(),
             show_live: panel.show_live,
-            tab: panel.tab,
+            history_open: panel.history_open,
             scroll: panel.scroll,
             show_thinking: panel.show_thinking,
             follow_up,
@@ -662,12 +668,16 @@ impl App {
         }
         let prompt = run.prompt.clone();
         let agent = run.agent.clone();
+        let task_id = run.task_id;
         let activity = self.agents.entry(session).or_insert_with(|| AgentActivity {
             agent,
             output: "[agent] ".to_string(),
             ..AgentActivity::default()
         });
         push_message(activity, Actor::Pmp, MessageKind::Message, &prompt);
+        // The run row exists now: reload the panel history so the header can
+        // show the run id and its worktree while the session is live.
+        self.refresh_agent_panel(task_id);
     }
 
     /// Opens the model picker for a session that has not sent its prompt yet.
@@ -1147,6 +1157,51 @@ impl App {
             .unwrap_or_default()
     }
 
+    /// Keys of the run history overlay. Enter loads the selected transcript
+    /// into the chat, `c` opens the existing cleanup confirmation and Esc
+    /// closes only the overlay.
+    fn handle_history_overlay_key(&mut self, code: KeyCode) {
+        let mut open_transcript = false;
+        let mut open_cleanup = false;
+        if let Some(panel) = self.agent_panel.as_mut() {
+            match code {
+                KeyCode::Esc | KeyCode::Char('h') => panel.history_open = false,
+                KeyCode::Up | KeyCode::Char('k') => {
+                    panel.selected_run = panel.selected_run.saturating_sub(1);
+                }
+                KeyCode::Down | KeyCode::Char('j') => {
+                    panel.selected_run =
+                        (panel.selected_run + 1).min(panel.history.len().saturating_sub(1));
+                }
+                KeyCode::PageUp => {
+                    panel.selected_run = panel.selected_run.saturating_sub(10);
+                }
+                KeyCode::PageDown => {
+                    panel.selected_run =
+                        (panel.selected_run + 10).min(panel.history.len().saturating_sub(1));
+                }
+                KeyCode::Enter if panel.history.get(panel.selected_run).is_some() => {
+                    panel.history_open = false;
+                    panel.show_live = false;
+                    panel.scroll = 0;
+                    panel.transcript = None;
+                    open_transcript = true;
+                }
+                KeyCode::Char('c') => {
+                    panel.history_open = false;
+                    open_cleanup = true;
+                }
+                _ => {}
+            }
+        }
+        if open_transcript {
+            self.load_selected_transcript();
+        }
+        if open_cleanup {
+            self.open_cleanup_prompt();
+        }
+    }
+
     /// Handles the picker and the global cancel shortcut. Returns `true` when
     /// the key was consumed and must not reach the screen.
     pub fn handle_agent_key(&mut self, code: KeyCode, modifiers: KeyModifiers) -> bool {
@@ -1194,6 +1249,14 @@ impl App {
                 if self
                     .agent_panel
                     .as_ref()
+                    .is_some_and(|panel| panel.history_open)
+                {
+                    self.handle_history_overlay_key(code);
+                    return true;
+                }
+                if self
+                    .agent_panel
+                    .as_ref()
                     .is_some_and(|panel| panel.input_focused)
                     && self.handle_follow_up_input(code, modifiers)
                 {
@@ -1223,70 +1286,24 @@ impl App {
                     && let Some(panel) = self.agent_panel.as_mut()
                 {
                     panel.input_focused = true;
-                    panel.tab = AgentPanelTab::Output;
                     panel.show_live = true;
                     panel.scroll = 0;
+                    return true;
+                }
+                if code == KeyCode::Char('h')
+                    && modifiers == KeyModifiers::NONE
+                    && let Some(panel) = self.agent_panel.as_mut()
+                {
+                    panel.history_open = true;
                     return true;
                 }
                 if matches!(code, KeyCode::Esc | KeyCode::Char('a')) {
                     self.close_agent_panel();
                     return true;
                 }
-                let mut open_transcript = false;
-                let mut open_cleanup = false;
                 if let Some(panel) = self.agent_panel.as_mut() {
                     match code {
-                        KeyCode::Tab | KeyCode::Right => {
-                            panel.tab = panel.tab.next();
-                            panel.scroll = 0;
-                        }
-                        KeyCode::BackTab | KeyCode::Left => {
-                            panel.tab = panel.tab.previous();
-                            panel.scroll = 0;
-                        }
-                        KeyCode::Char('1') => {
-                            panel.tab = AgentPanelTab::Output;
-                            panel.scroll = 0;
-                        }
-                        KeyCode::Char('2') => {
-                            panel.tab = AgentPanelTab::Plan;
-                            panel.scroll = 0;
-                        }
-                        KeyCode::Char('3') => {
-                            panel.tab = AgentPanelTab::Tools;
-                            panel.scroll = 0;
-                        }
-                        KeyCode::Char('4') => {
-                            panel.tab = AgentPanelTab::History;
-                            panel.scroll = 0;
-                        }
-                        KeyCode::Up | KeyCode::Char('k') if panel.tab == AgentPanelTab::History => {
-                            panel.selected_run = panel.selected_run.saturating_sub(1);
-                        }
-                        KeyCode::Down | KeyCode::Char('j')
-                            if panel.tab == AgentPanelTab::History =>
-                        {
-                            panel.selected_run =
-                                (panel.selected_run + 1).min(panel.history.len().saturating_sub(1));
-                        }
-                        KeyCode::PageUp if panel.tab == AgentPanelTab::History => {
-                            panel.selected_run = panel.selected_run.saturating_sub(10);
-                        }
-                        KeyCode::PageDown if panel.tab == AgentPanelTab::History => {
-                            panel.selected_run = (panel.selected_run + 10)
-                                .min(panel.history.len().saturating_sub(1));
-                        }
-                        KeyCode::Enter if panel.tab == AgentPanelTab::History => {
-                            panel.tab = AgentPanelTab::Output;
-                            panel.scroll = 0;
-                            panel.show_live = false;
-                            panel.transcript = None;
-                            open_transcript = true;
-                        }
-                        KeyCode::Char('c') if panel.tab == AgentPanelTab::History => {
-                            open_cleanup = true;
-                        }
-                        KeyCode::Char('t') if panel.tab == AgentPanelTab::Output => {
+                        KeyCode::Char('t') => {
                             panel.show_thinking = !panel.show_thinking;
                             // The filtered text has a different length; the
                             // tail is the only sane position after a toggle.
@@ -1311,18 +1328,11 @@ impl App {
                                 .as_ref()
                                 .is_some_and(|run| run.task_id == panel.task_id) =>
                         {
-                            panel.tab = AgentPanelTab::Output;
                             panel.show_live = true;
                             panel.scroll = 0;
                         }
                         _ => {}
                     }
-                }
-                if open_transcript {
-                    self.load_selected_transcript();
-                }
-                if open_cleanup {
-                    self.open_cleanup_prompt();
                 }
                 return true;
             }
@@ -1607,8 +1617,14 @@ impl App {
         });
         match event {
             AcpEvent::Update(notification) => {
-                activity.updates += 1;
                 match &notification.update {
+                    SessionUpdate::UsageUpdate { used, size, cost } => {
+                        activity.usage = Some(Usage {
+                            used: *used,
+                            size: *size,
+                            cost: cost.clone(),
+                        });
+                    }
                     SessionUpdate::Plan { entries } => {
                         activity.plan = entries
                             .iter()
@@ -1647,7 +1663,6 @@ impl App {
                     _ => {}
                 }
                 if let Some(text) = notification.text() {
-                    activity.last_text = Some(text.to_string());
                     append_output(activity, text);
                     let actor = match notification.update {
                         SessionUpdate::UserMessageChunk { .. } => Actor::User,
@@ -1660,7 +1675,7 @@ impl App {
                     push_message(activity, actor, kind, text);
                 }
             }
-            AcpEvent::Unserved { .. } => activity.updates += 1,
+            AcpEvent::Unserved { .. } => {}
             AcpEvent::Closed { .. } => activity.closed = true,
         }
     }
@@ -1718,6 +1733,7 @@ impl App {
         let timeout = self.agent_idle_timeout;
         let now = (self.clock)();
         if let Some(run) = self.active_run.as_mut() {
+            run.run_id = Some(finished.run_id);
             run.turn = finished.turn;
             run.queued = finished.queued;
             run.cancel_requested = false;

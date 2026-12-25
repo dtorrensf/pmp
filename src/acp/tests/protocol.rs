@@ -286,10 +286,54 @@ fn plans_and_available_commands_parse() {
 }
 
 #[test]
+fn usage_updates_parse_their_tokens_and_optional_cost() {
+    let usage: SessionUpdateNotification = serde_json::from_value(json!({
+        "sessionId": "sess_1",
+        "update": {
+            "sessionUpdate": "usage_update",
+            "used": 12300,
+            "size": 200000,
+            "cost": { "amount": 0.25, "currency": "USD" },
+        },
+    }))
+    .unwrap();
+    match &usage.update {
+        SessionUpdate::UsageUpdate { used, size, cost } => {
+            assert_eq!(*used, 12300);
+            assert_eq!(*size, 200000);
+            assert_eq!(
+                cost,
+                &Some(crate::acp::Cost {
+                    amount: 0.25,
+                    currency: "USD".to_string(),
+                })
+            );
+        }
+        other => panic!("unexpected update: {other:?}"),
+    }
+    assert_eq!(usage.update.kind(), "usage_update");
+    assert_eq!(usage.text(), None);
+
+    let without_cost: SessionUpdateNotification = serde_json::from_value(json!({
+        "sessionId": "sess_1",
+        "update": { "sessionUpdate": "usage_update", "used": 10, "size": 100 },
+    }))
+    .unwrap();
+    assert_eq!(
+        without_cost.update,
+        SessionUpdate::UsageUpdate {
+            used: 10,
+            size: 100,
+            cost: None,
+        }
+    );
+}
+
+#[test]
 fn unknown_updates_and_content_blocks_degrade_instead_of_failing() {
     let future: SessionUpdateNotification = serde_json::from_value(json!({
         "sessionId": "sess_1",
-        "update": { "sessionUpdate": "usage_update", "tokens": { "input": 42 } },
+        "update": { "sessionUpdate": "future_update", "tokens": { "input": 42 } },
     }))
     .unwrap();
     assert_eq!(future.update, SessionUpdate::Unknown);

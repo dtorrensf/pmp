@@ -39,12 +39,15 @@ Sending a task to an agent:
        chooses the model when the agent announces more than one); the project needs
        an absolute working_dir, the task must not be done and its dependencies
        must be done; PMP marks it in_progress, injects a project-scoped `pmp`
-       MCP server and opens the full-screen agent detail (breadcrumb + task;
-       Output/Plan/Tools/History tabs, conversation labelled per participant:
-       PMP/agent/thinking/you/system; thinking is hidden by default with a
-       compact hidden-block count, t shows/hides it; Tab or 1-4 switch,
-       ↑/↓ scroll wrapped output, End follows, Enter loads a saved transcript,
-       l returns live);
+       MCP server and opens the full-screen agent chat (breadcrumb + compact
+       run context: run #, agent, state, worktree branch, and context tokens
+       from usage_update when the agent reports them; conversation labelled per
+       participant: PMP/agent/thinking/you/system; thinking is hidden by default
+       with a compact hidden-block count, t shows/hides it; the newest saved
+       transcript loads automatically without a live session; ↑/↓ scroll
+       wrapped output, End follows, h opens the run history overlay with ↑/↓
+       navigation, Enter loads a transcript, c cleans up and Esc closes it, l
+       returns to the live session);
        i focuses the composer and Enter sends a follow-up (queued while the
        agent works), o keeps an idle wait open, Ctrl+x cancels the turn,
        Ctrl+d closes the session (also from the status strip), Esc returns and
@@ -58,7 +61,8 @@ Sending a task to an agent:
        stay in_progress). Full
        detail and permission decisions stay in the JSONL transcript. Each run works in its own Git worktree (branch pmp/task-N-run-M)
        created from HEAD; the project must be a clean Git repository with a
-       commit. The History tab shows the worktree; c cleans up a finished run.
+       commit. The history overlay shows the worktree state; c cleans up a
+       finished run.
   CLI: pmp task run <task_id> --agent <profile> [--model <id>] [--json]
        [--allow-permissions]
        runs in an isolated worktree that is kept for review; `pmp task cleanup`

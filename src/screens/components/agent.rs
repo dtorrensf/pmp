@@ -3,8 +3,8 @@
 //! Status strip, session panel and profile picker for an ACP task run.
 //!
 //! The strip above the footer shows the live state while the user keeps
-//! navigating; the panel adds the agent's plan, tool calls, scrollable output
-//! and the persisted history of the selected task.
+//! navigating; the panel is a single chat conversation with the live session
+//! or the newest saved transcript, plus a history overlay for older runs.
 
 use ratatui::{
     Frame,
@@ -14,8 +14,12 @@ use ratatui::{
     widgets::{Paragraph, Wrap},
 };
 
+use crate::acp::Usage;
+use crate::domain::agent_run::RunWorkspace;
 use crate::screens::UiContext;
-use crate::screens::components::popup::{centered_rect, render_popup_scaffold};
+use crate::screens::components::popup::{
+    centered_rect, centered_rect_percent, render_popup_scaffold,
+};
 use crate::screens::components::scroll::wrapped_line_count;
 use crate::screens::components::text::chars_before;
 use crate::tui::transcript::{self, Actor, Message, MessageKind};
@@ -68,16 +72,16 @@ impl AgentRunState {
 }
 
 /// What the strip needs, borrowed from the app so rendering stays stateless.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, Copy, PartialEq)]
 pub struct AgentStatus<'a> {
     pub agent: &'a str,
     pub task_id: i64,
     pub task_name: &'a str,
     pub state: AgentRunState,
-    pub updates: usize,
-    pub last_text: Option<&'a str>,
     /// Effective model of the live session, when the agent announced one.
     pub model: Option<&'a str>,
+    /// Context-window usage reported by the agent, when it sent one.
+    pub usage: Option<&'a Usage>,
     /// Automatic close of the idle session, when one is configured.
     pub idle: Option<IdleCountdown>,
 }
@@ -99,53 +103,6 @@ pub struct ToolCallView {
     pub status: String,
 }
 
-/// The section of the agent panel the user is looking at.
-#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
-pub enum AgentPanelTab {
-    /// Streamed messages or the transcript of the selected run.
-    #[default]
-    Output,
-    /// Plan steps reported by the live agent.
-    Plan,
-    /// Tool calls reported by the live agent.
-    Tools,
-    /// Persisted runs of the task, newest first.
-    History,
-}
-
-impl AgentPanelTab {
-    pub const ALL: [Self; 4] = [Self::Output, Self::Plan, Self::Tools, Self::History];
-
-    pub fn label(self) -> &'static str {
-        match self {
-            Self::Output => "Output",
-            Self::Plan => "Plan",
-            Self::Tools => "Tools",
-            Self::History => "History",
-        }
-    }
-
-    /// The next tab, wrapping around.
-    pub fn next(self) -> Self {
-        match self {
-            Self::Output => Self::Plan,
-            Self::Plan => Self::Tools,
-            Self::Tools => Self::History,
-            Self::History => Self::Output,
-        }
-    }
-
-    /// The previous tab, wrapping around.
-    pub fn previous(self) -> Self {
-        match self {
-            Self::Output => Self::History,
-            Self::Plan => Self::Output,
-            Self::Tools => Self::Plan,
-            Self::History => Self::Tools,
-        }
-    }
-}
-
 /// Countdown of the automatic close of an idle session.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct IdleCountdown {
@@ -160,21 +117,24 @@ pub struct IdleCountdown {
 }
 
 /// The live session a panel shows, borrowed from the app.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, Copy, PartialEq)]
 pub struct ActiveSession<'a> {
     pub agent: &'a str,
     pub state: AgentRunState,
+    /// Persisted run id, once the session created its run row.
+    pub run_id: Option<i64>,
+    /// Worktree and branch of the run, when it has an isolated workspace.
+    pub workspace: Option<&'a RunWorkspace>,
     /// Effective model of the session, when known.
     pub model: Option<&'a str>,
-    pub updates: usize,
+    /// Context-window usage reported by the agent, when it sent one.
+    pub usage: Option<&'a Usage>,
     /// Whether the transport closed before the turn was reported as finished.
     pub closed: bool,
     /// 1-based turn of the session.
     pub turn: u32,
     /// Follow-ups waiting for the current turn to end.
     pub queued: usize,
-    pub plan: &'a [PlanStep],
-    pub tools: &'a [ToolCallView],
     pub output: &'a str,
     /// The conversation attributed per participant.
     pub messages: &'a [Message],
@@ -197,7 +157,7 @@ pub struct FollowUpView<'a> {
 
 /// Everything the session panel renders. The history is the persisted
 /// `agent_runs` of the task, newest first.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, Copy, PartialEq)]
 pub struct AgentPanelView<'a> {
     pub task_id: i64,
     pub task_name: &'a str,
@@ -207,9 +167,10 @@ pub struct AgentPanelView<'a> {
     pub selected_run: usize,
     /// Transcript text of the selected finished run, when it was loaded.
     pub transcript: Option<&'a str>,
-    /// Whether the output view follows the live session instead of a transcript.
+    /// Whether the chat follows the live session instead of a transcript.
     pub show_live: bool,
-    pub tab: AgentPanelTab,
+    /// Whether the history overlay is open.
+    pub history_open: bool,
     /// Lines scrolled up from the newest output; `0` follows the tail.
     pub scroll: usize,
     /// Whether Output shows the agent's thinking; hidden by default.
@@ -261,62 +222,51 @@ pub fn render_status(frame: &mut Frame, area: Rect, status: &AgentStatus<'_>, ui
         .filter(|model| !model.is_empty())
         .map(|model| format!(" · {model}"))
         .unwrap_or_default();
+    let usage = usage_label(status.usage);
     let first = Line::from(vec![
         Span::styled(format!("{glyph} "), style),
         Span::styled(
             format!(
-                "{} · #{} {} · {} · {} update{}{model}",
+                "{} · #{} {} · {}{model}{usage}",
                 status.agent,
                 status.task_id,
                 status.task_name,
                 status.state.label(),
-                status.updates,
-                if status.updates == 1 { "" } else { "s" }
             ),
             ui.text_style().add_modifier(Modifier::BOLD),
         ),
     ]);
-    let last_text = status
-        .last_text
-        .filter(|text| !text.is_empty())
-        .unwrap_or("Waiting for the agent…");
-    let second = Line::from(vec![
-        Span::styled(hint, ui.accent_style()),
-        Span::styled(format!(" · {last_text}"), ui.muted_style()),
-    ]);
+    let second = Line::from(Span::styled(hint, ui.accent_style()));
     frame.render_widget(Paragraph::new(vec![first, second]), area);
 }
 
-/// Renders the session as a full screen: state and task, tabs, the selected
-/// section, the follow-up composer and its shortcuts. It fills the body of the
-/// frame; the top bar keeps the breadcrumb and the strip keeps the live state.
+/// Renders the session as a full screen: compact run context, the chat
+/// conversation, the follow-up composer and essential shortcuts. It fills the
+/// body of the frame; the top bar keeps the breadcrumb and the strip keeps the
+/// live state.
 pub fn render_panel(frame: &mut Frame, area: Rect, panel: &AgentPanelView<'_>, ui: &UiContext) {
     let input_height = u16::from(panel.follow_up.is_some()) * 3;
     let chunks = Layout::default()
         .direction(Direction::Vertical)
         .constraints([
             Constraint::Length(2),
-            Constraint::Length(1),
             Constraint::Min(3),
             Constraint::Length(input_height),
             Constraint::Length(1),
         ])
         .split(area);
-    let (header_area, tabs_area, content_area, input_area, footer_area) =
-        (chunks[0], chunks[1], chunks[2], chunks[3], chunks[4]);
+    let (header_area, content_area, input_area, footer_area) =
+        (chunks[0], chunks[1], chunks[2], chunks[3]);
 
     render_panel_header(frame, header_area, panel, ui);
-    render_tabs(frame, tabs_area, panel, ui);
-    match panel.tab {
-        AgentPanelTab::Output => render_output(frame, content_area, panel, ui),
-        AgentPanelTab::Plan => render_plan(frame, content_area, panel, ui),
-        AgentPanelTab::Tools => render_tools(frame, content_area, panel, ui),
-        AgentPanelTab::History => render_history(frame, content_area, panel, ui),
-    }
+    render_output(frame, content_area, panel, ui);
     if let Some(follow_up) = &panel.follow_up {
         render_follow_up(frame, input_area, follow_up, ui);
     }
     render_panel_footer(frame, footer_area, panel, ui);
+    if panel.history_open {
+        render_history_overlay(frame, area, panel, ui);
+    }
 }
 
 fn render_panel_header(frame: &mut Frame, area: Rect, panel: &AgentPanelView<'_>, ui: &UiContext) {
@@ -343,28 +293,30 @@ fn render_panel_header(frame: &mut Frame, area: Rect, panel: &AgentPanelView<'_>
                 } else {
                     String::new()
                 };
-                let model = active
-                    .model
-                    .filter(|model| !model.is_empty())
-                    .map(|model| format!(" · {model}"))
-                    .unwrap_or_default();
+                let workspace = active.workspace.map(workspace_context).unwrap_or_default();
+                let run = active
+                    .run_id
+                    .map(|id| format!("run #{id}"))
+                    .unwrap_or_else(|| "run pending".to_string());
                 vec![
                     Line::from(vec![
                         Span::styled(format!("{glyph} "), style),
                         Span::styled(
                             format!(
-                                "{} · {}{model} · turn {} · {} update{}{queued}{closed}",
+                                "{run} · {} · {}{workspace}{}",
                                 active.agent,
                                 active.state.label(),
-                                active.turn,
-                                active.updates,
-                                if active.updates == 1 { "" } else { "s" }
+                                usage_label(active.usage),
                             ),
                             ui.text_style().add_modifier(Modifier::BOLD),
                         ),
                     ]),
                     Line::from(vec![
                         Span::styled(panel.task_name.to_string(), ui.muted_style()),
+                        Span::styled(
+                            format!(" · turn {}{queued}{closed}", active.turn),
+                            ui.muted_style(),
+                        ),
                         Span::styled(
                             idle_label(active.idle)
                                 .map(|label| format!(" · {label}"))
@@ -388,17 +340,26 @@ fn render_panel_header(frame: &mut Frame, area: Rect, panel: &AgentPanelView<'_>
     } else if let Some(run) = panel.history.get(panel.selected_run) {
         let status = run.status.label();
         let ended = run.finished_at.as_deref().unwrap_or("still running");
+        let workspace = run
+            .workspace
+            .as_ref()
+            .map(workspace_context)
+            .unwrap_or_default();
+        let run_label = run
+            .id
+            .map(|id| format!("run #{id}"))
+            .unwrap_or_else(|| "run pending".to_string());
         vec![
-            Line::from(vec![
-                Span::styled(
-                    format!("{} · {status}", run.agent_profile),
-                    ui.text_style().add_modifier(Modifier::BOLD),
-                ),
-                Span::styled(format!(" · started {}", run.started_at), ui.muted_style()),
-            ]),
+            Line::from(vec![Span::styled(
+                format!("{run_label} · {} · {status}{workspace}", run.agent_profile),
+                ui.text_style().add_modifier(Modifier::BOLD),
+            )]),
             Line::from(vec![
                 Span::styled(panel.task_name.to_string(), ui.muted_style()),
-                Span::styled(format!(" · ended {ended}"), ui.muted_style()),
+                Span::styled(
+                    format!(" · started {} → {ended}", run.started_at),
+                    ui.muted_style(),
+                ),
             ]),
         ]
     } else {
@@ -416,49 +377,21 @@ fn render_panel_header(frame: &mut Frame, area: Rect, panel: &AgentPanelView<'_>
     frame.render_widget(Paragraph::new(lines), area);
 }
 
-fn render_tabs(frame: &mut Frame, area: Rect, panel: &AgentPanelView<'_>, ui: &UiContext) {
-    let mut spans = Vec::new();
-    for (index, tab) in AgentPanelTab::ALL.into_iter().enumerate() {
-        if index > 0 {
-            spans.push(Span::styled("  ", ui.muted_style()));
-        }
-        let label = format!(" {} {} ", index + 1, tab.label());
-        if tab == panel.tab {
-            spans.push(Span::styled(
-                label,
-                ui.accent_style().add_modifier(Modifier::REVERSED),
-            ));
-        } else {
-            spans.push(Span::styled(label, ui.muted_style()));
-        }
-    }
-    if panel.show_live {
-        spans.push(Span::styled(
-            format!("  {} live", ui.glyphs().status_in_progress),
-            ui.success_style(),
-        ));
-    }
-    frame.render_widget(Paragraph::new(Line::from(spans)), area);
-}
-
 fn render_panel_footer(frame: &mut Frame, area: Rect, panel: &AgentPanelView<'_>, ui: &UiContext) {
+    if let Some(question) = panel.cleanup {
+        frame.render_widget(Paragraph::new(question).style(ui.warning_style()), area);
+        return;
+    }
     let focused = panel.follow_up.is_some_and(|input| input.focused);
     let mut hints = if focused {
         vec!["Enter send/queue", "Esc leave input"]
     } else {
-        let mut hints = vec!["Tab switch", "1-4 tab", "Esc back"];
-        match panel.tab {
-            AgentPanelTab::Output => {
-                hints.push("↑↓ scroll");
-                hints.push(if panel.show_thinking {
-                    "t hide thinking"
-                } else {
-                    "t thinking"
-                });
-            }
-            AgentPanelTab::History => hints.push("↑↓ select · Enter open · c clean up"),
-            AgentPanelTab::Plan | AgentPanelTab::Tools => hints.push("↑↓ scroll"),
-        }
+        let mut hints = vec!["h history", "Esc back", "↑↓ scroll"];
+        hints.push(if panel.show_thinking {
+            "t hide thinking"
+        } else {
+            "t thinking"
+        });
         hints
     };
     if panel.scroll > 0 {
@@ -567,89 +500,6 @@ fn render_follow_up(frame: &mut Frame, area: Rect, input: &FollowUpView<'_>, ui:
         ..area
     };
     frame.render_widget(Paragraph::new(hint).style(ui.muted_style()), hint_area);
-}
-
-fn render_plan(frame: &mut Frame, area: Rect, panel: &AgentPanelView<'_>, ui: &UiContext) {
-    if !panel.show_live {
-        frame.render_widget(
-            Paragraph::new(
-                "The plan is only available in the live session.\n\
-                            Press l to return to it while the agent is running.",
-            )
-            .style(ui.muted_style()),
-            area,
-        );
-        return;
-    }
-    let mut lines = Vec::new();
-    match panel.active {
-        Some(active) if !active.plan.is_empty() => {
-            for step in active.plan {
-                let (glyph, style) = plan_style(&step.status, ui);
-                lines.push(Line::from(vec![
-                    Span::styled(format!(" {glyph} "), style),
-                    Span::raw(step.content.clone()),
-                ]));
-            }
-        }
-        _ => lines.push(Line::styled(" No plan reported yet.", ui.muted_style())),
-    }
-    render_scrolled_lines(frame, area, lines, panel.scroll);
-}
-
-fn plan_style(status: &str, ui: &UiContext) -> (&'static str, Style) {
-    match status {
-        "completed" => (ui.glyphs().status_done, ui.success_style()),
-        "in_progress" => (ui.glyphs().status_in_progress, ui.accent_style()),
-        _ => (ui.glyphs().status_todo, ui.muted_style()),
-    }
-}
-
-fn render_tools(frame: &mut Frame, area: Rect, panel: &AgentPanelView<'_>, ui: &UiContext) {
-    if !panel.show_live {
-        frame.render_widget(
-            Paragraph::new(
-                "Tool calls are only available in the live session.\n\
-                            Press l to return to it while the agent is running.",
-            )
-            .style(ui.muted_style()),
-            area,
-        );
-        return;
-    }
-    let mut lines = Vec::new();
-    match panel.active {
-        Some(active) if !active.tools.is_empty() => {
-            for tool in active.tools.iter().rev() {
-                let (glyph, style) = tool_style(&tool.status, ui);
-                let title = if tool.title.is_empty() {
-                    "tool call"
-                } else {
-                    &tool.title
-                };
-                let kind = if tool.kind.is_empty() {
-                    String::new()
-                } else {
-                    format!(" ({})", tool.kind)
-                };
-                lines.push(Line::from(vec![
-                    Span::styled(format!(" {glyph} "), style),
-                    Span::raw(format!("{title}{kind}")),
-                ]));
-            }
-        }
-        _ => lines.push(Line::styled(" No tool calls yet.", ui.muted_style())),
-    }
-    render_scrolled_lines(frame, area, lines, panel.scroll);
-}
-
-fn tool_style(status: &str, ui: &UiContext) -> (&'static str, Style) {
-    match status {
-        "completed" => (ui.glyphs().success, ui.success_style()),
-        "failed" => (ui.glyphs().error, ui.danger_style()),
-        "in_progress" => (ui.spinner_glyph(), ui.accent_style()),
-        _ => (ui.glyphs().status_todo, ui.muted_style()),
-    }
 }
 
 fn render_output(frame: &mut Frame, area: Rect, panel: &AgentPanelView<'_>, ui: &UiContext) {
@@ -818,15 +668,6 @@ fn countdown(remaining: std::time::Duration) -> String {
     format!("{}:{:02}", secs / 60, secs % 60)
 }
 
-/// Renders already-built rows, scrolling them as one text block.
-fn render_scrolled_lines(frame: &mut Frame, area: Rect, lines: Vec<Line<'_>>, scroll: usize) {
-    let total = lines.len();
-    frame.render_widget(
-        Paragraph::new(lines).scroll((tail_offset(scroll, total, area.height), 0)),
-        area,
-    );
-}
-
 /// Converts a scroll offset measured up from the newest row into the top row
 /// `Paragraph::scroll` expects. `0` follows the tail.
 fn tail_offset(scroll: usize, total_lines: usize, viewport_height: u16) -> u16 {
@@ -847,110 +688,128 @@ fn shorten(text: &str, max: usize, ellipsis: &str) -> String {
     shortened
 }
 
-fn render_history(frame: &mut Frame, area: Rect, panel: &AgentPanelView<'_>, ui: &UiContext) {
+fn render_history_overlay(
+    frame: &mut Frame,
+    area: Rect,
+    panel: &AgentPanelView<'_>,
+    ui: &UiContext,
+) {
+    let popup = centered_rect_percent(80, area);
+    let inner = render_popup_scaffold(frame, popup, "Run history", ui);
+    if inner.height == 0 || inner.width == 0 {
+        return;
+    }
+    let chunks = Layout::default()
+        .direction(Direction::Vertical)
+        .constraints([Constraint::Min(1), Constraint::Length(1)])
+        .split(inner);
+    let list_area = chunks[0];
     if panel.history.is_empty() {
         frame.render_widget(
             Paragraph::new("No previous runs for this task.").style(ui.muted_style()),
-            area,
+            list_area,
         );
-        return;
-    }
-
-    // The last row shows the question awaiting an answer, or the workspace of
-    // the selected run; the list takes the rows above it.
-    let footer = Rect {
-        y: area.y + area.height.saturating_sub(1),
-        height: area.height.min(1),
-        ..area
-    };
-    let list = Rect {
-        height: area.height.saturating_sub(1).max(1),
-        ..area
-    };
-    render_history_list(frame, list, panel, ui);
-    match (panel.cleanup, panel.history.get(panel.selected_run)) {
-        (Some(question), _) => {
-            frame.render_widget(
-                Paragraph::new(question.to_string()).style(ui.warning_style()),
-                footer,
-            );
-        }
-        (None, Some(run)) => {
-            let details = match &run.workspace {
-                Some(workspace) => format!(
-                    "worktree {} · branch {} · base {} · {}",
-                    workspace.path,
-                    workspace.branch,
-                    workspace
-                        .base_commit
-                        .get(..7)
-                        .unwrap_or(&workspace.base_commit),
-                    workspace.state.as_str()
-                ),
-                None => "no isolated worktree for this run".to_string(),
-            };
-            let ellipsis = if ui.glyphs().is_ascii() { "..." } else { "…" };
-            let details = shorten(&details, area.width as usize, ellipsis);
-            frame.render_widget(Paragraph::new(details).style(ui.muted_style()), footer);
-        }
-        (None, None) => {}
-    }
-}
-
-fn render_history_list(frame: &mut Frame, area: Rect, panel: &AgentPanelView<'_>, ui: &UiContext) {
-    let height = area.height.max(1) as usize;
-    let offset = panel.selected_run.saturating_sub(height.saturating_sub(1));
-    let mut lines = Vec::new();
-    for (index, run) in panel.history.iter().enumerate().skip(offset).take(height) {
-        let (glyph, style) = match run.status {
-            crate::domain::agent_run::AgentRunStatus::Finished => {
-                (ui.glyphs().success, ui.success_style())
-            }
-            crate::domain::agent_run::AgentRunStatus::Failed => {
-                (ui.glyphs().error, ui.danger_style())
-            }
-            crate::domain::agent_run::AgentRunStatus::Cancelled => {
-                (ui.glyphs().warning, ui.warning_style())
-            }
-            crate::domain::agent_run::AgentRunStatus::Running => {
-                (ui.spinner_glyph(), ui.accent_style())
-            }
-        };
-        let summary = run.summary.as_deref().unwrap_or("no summary");
+    } else {
         let ellipsis = if ui.glyphs().is_ascii() { "..." } else { "…" };
-        let summary = shorten(summary, 36, ellipsis);
-        let worktree = run.workspace.as_ref().map_or(String::new(), |workspace| {
-            format!(" · worktree {}", workspace.state.as_str())
-        });
-        let model = run
-            .model
-            .as_deref()
-            .filter(|model| !model.is_empty())
-            .map(|model| format!(" · {model}"))
-            .unwrap_or_default();
-        let row_style = if index == panel.selected_run {
-            Style::default().add_modifier(Modifier::REVERSED)
-        } else {
-            Style::default()
-        };
-        lines.push(
-            Line::from(vec![
-                Span::styled(format!(" {glyph} "), style),
-                Span::raw(format!(
-                    "{} · {} · {}{model}{worktree}",
-                    run.agent_profile,
-                    run.status.label(),
-                    run.started_at
-                )),
-                Span::styled(format!("  {summary}"), ui.muted_style()),
-            ])
-            .style(row_style),
-        );
+        let visible_runs = (list_area.height as usize / 2).max(1);
+        let offset = panel
+            .selected_run
+            .saturating_sub(visible_runs.saturating_sub(1));
+        let summary_width = list_area.width.saturating_sub(3) as usize;
+        let mut lines = Vec::new();
+        for (index, run) in panel
+            .history
+            .iter()
+            .enumerate()
+            .skip(offset)
+            .take(visible_runs)
+        {
+            let (glyph, style) = match run.status {
+                crate::domain::agent_run::AgentRunStatus::Finished => {
+                    (ui.glyphs().success, ui.success_style())
+                }
+                crate::domain::agent_run::AgentRunStatus::Failed => {
+                    (ui.glyphs().error, ui.danger_style())
+                }
+                crate::domain::agent_run::AgentRunStatus::Cancelled => {
+                    (ui.glyphs().warning, ui.warning_style())
+                }
+                crate::domain::agent_run::AgentRunStatus::Running => {
+                    (ui.spinner_glyph(), ui.accent_style())
+                }
+            };
+            let selected = index == panel.selected_run;
+            let row_style = if selected {
+                Style::default().add_modifier(Modifier::REVERSED)
+            } else {
+                Style::default()
+            };
+            let model = run
+                .model
+                .as_deref()
+                .filter(|model| !model.is_empty())
+                .map(|model| format!(" · {model}"))
+                .unwrap_or_default();
+            let worktree = run.workspace.as_ref().map_or_else(
+                || " · no worktree".to_string(),
+                |workspace| format!(" · worktree {}", workspace.state.as_str()),
+            );
+            lines.push(
+                Line::from(vec![
+                    Span::styled(format!(" {glyph} "), style),
+                    Span::raw(format!(
+                        "{} · {} · {}{model}{worktree}",
+                        run.agent_profile,
+                        run.status.label(),
+                        run.started_at
+                    )),
+                ])
+                .style(row_style),
+            );
+            let summary = run.summary.as_deref().unwrap_or("no summary");
+            let summary = shorten(summary, summary_width, ellipsis);
+            let summary_style = if selected {
+                ui.muted_style().add_modifier(Modifier::REVERSED)
+            } else {
+                ui.muted_style()
+            };
+            lines.push(Line::styled(format!("   {summary}"), summary_style));
+        }
+        frame.render_widget(Paragraph::new(lines), list_area);
     }
-    frame.render_widget(Paragraph::new(lines), area);
+    frame.render_widget(
+        Paragraph::new("↑↓ select · Enter open · c clean up · Esc close")
+            .style(ui.muted_style())
+            .alignment(Alignment::Center),
+        chunks[1],
+    );
 }
 
-/// Renders the profile picker shown when more than one agent is configured.
+fn workspace_context(workspace: &RunWorkspace) -> String {
+    format!(" · {} ({})", workspace.branch, workspace.state.as_str())
+}
+
+fn usage_label(usage: Option<&Usage>) -> String {
+    usage
+        .map(|usage| {
+            format!(
+                " · {}/{} tokens",
+                format_tokens(usage.used),
+                format_tokens(usage.size)
+            )
+        })
+        .unwrap_or_default()
+}
+
+fn format_tokens(tokens: u64) -> String {
+    if tokens < 1_000 {
+        return tokens.to_string();
+    }
+    let value = format!("{:.1}", tokens as f64 / 1_000.0);
+    let trimmed = value.trim_end_matches('0').trim_end_matches('.');
+    format!("{trimmed}k")
+}
+
 /// Renders the question asked before closing a waiting session to start
 /// another task. It floats over the current screen and takes `y` or any other
 /// key as the answer.
@@ -1185,14 +1044,13 @@ mod tests {
         buffer_to_string(terminal.backend().buffer())
     }
 
-    fn status(state: AgentRunState) -> AgentStatus<'static> {
+    fn status<'a>(state: AgentRunState) -> AgentStatus<'a> {
         AgentStatus {
             agent: "claude",
             task_id: 205,
             task_name: "Send a task to an agent",
             state,
-            updates: 3,
-            last_text: Some("Reading the repository"),
+            usage: None,
             model: Some("sonnet"),
             idle: None,
         }
@@ -1204,10 +1062,36 @@ mod tests {
         assert!(text.contains("claude"), "{text}");
         assert!(text.contains("#205 Send a task to an agent"), "{text}");
         assert!(text.contains("running"), "{text}");
-        assert!(text.contains("3 updates"), "{text}");
+        assert!(text.contains("sonnet"), "{text}");
         assert!(text.contains("a details"), "{text}");
         assert!(text.contains("Ctrl+x cancel"), "{text}");
-        assert!(text.contains("Reading the repository"), "{text}");
+        assert!(
+            !text.contains("update"),
+            "no update counter fallback: {text}"
+        );
+    }
+
+    #[test]
+    fn strip_shows_context_tokens_when_the_agent_reports_usage() {
+        let usage = Usage {
+            used: 12_300,
+            size: 200_000,
+            cost: None,
+        };
+        let mut status = status(AgentRunState::Running);
+        status.usage = Some(&usage);
+        let text = render_status_text(&status);
+        assert!(text.contains("12.3k/200k tokens"), "{text}");
+        assert!(!text.contains("update"), "{text}");
+    }
+
+    #[test]
+    fn token_counts_use_compact_k_units() {
+        assert_eq!(format_tokens(0), "0");
+        assert_eq!(format_tokens(999), "999");
+        assert_eq!(format_tokens(1_000), "1k");
+        assert_eq!(format_tokens(12_300), "12.3k");
+        assert_eq!(format_tokens(200_000), "200k");
     }
 
     #[test]
@@ -1219,14 +1103,6 @@ mod tests {
         let cancelling = render_status_text(&status(AgentRunState::Cancelling));
         assert!(cancelling.contains("cancelling"), "{cancelling}");
         assert!(cancelling.contains("stopping"), "{cancelling}");
-    }
-
-    #[test]
-    fn strip_uses_the_muted_placeholder_without_agent_text() {
-        let mut status = status(AgentRunState::Running);
-        status.last_text = None;
-        let text = render_status_text(&status);
-        assert!(text.contains("Waiting for the agent"), "{text}");
     }
 
     fn render_panel_text(
@@ -1266,34 +1142,6 @@ mod tests {
 
     #[test]
     fn panel_snapshot_with_a_live_session() {
-        let plan = vec![
-            PlanStep {
-                content: "Read the task and the repository".to_string(),
-                status: "completed".to_string(),
-            },
-            PlanStep {
-                content: "Implement the panel".to_string(),
-                status: "in_progress".to_string(),
-            },
-            PlanStep {
-                content: "Run the tests".to_string(),
-                status: "pending".to_string(),
-            },
-        ];
-        let tools = vec![
-            ToolCallView {
-                id: "call-1".to_string(),
-                title: "Read src/app/agents.rs".to_string(),
-                kind: "read".to_string(),
-                status: "completed".to_string(),
-            },
-            ToolCallView {
-                id: "call-2".to_string(),
-                title: "Run cargo test".to_string(),
-                kind: "execute".to_string(),
-                status: "in_progress".to_string(),
-            },
-        ];
         let output = "Reading the current agent state.\n\
                       Adding the plan and tool sections.\n\
                       Running the rendering tests.\n\
@@ -1315,16 +1163,28 @@ mod tests {
                 text: output.to_string(),
             },
         ];
+        let workspace = RunWorkspace {
+            repository_path: "/repo/alpha".to_string(),
+            path: "/data/worktrees/42".to_string(),
+            branch: "pmp/task-208-run-42".to_string(),
+            base_commit: "abcdef1234567890".to_string(),
+            state: crate::domain::agent_run::CleanupState::Active,
+        };
+        let usage = Usage {
+            used: 12_300,
+            size: 200_000,
+            cost: None,
+        };
         let active = ActiveSession {
             agent: "claude",
             state: AgentRunState::Running,
-            model: None,
-            updates: 12,
+            run_id: Some(42),
+            workspace: Some(&workspace),
+            usage: Some(&usage),
+            model: Some("sonnet"),
             closed: false,
             turn: 1,
             queued: 0,
-            plan: &plan,
-            tools: &tools,
             output,
             messages: &messages,
             idle: None,
@@ -1339,7 +1199,7 @@ mod tests {
             follow_up: None,
             cleanup: None,
             show_live: true,
-            tab: AgentPanelTab::Output,
+            history_open: false,
             scroll: 0,
             show_thinking: false,
         };
@@ -1382,7 +1242,7 @@ mod tests {
             follow_up: None,
             cleanup: None,
             show_live: false,
-            tab: AgentPanelTab::Output,
+            history_open: false,
             scroll: 0,
             show_thinking: false,
         };
@@ -1391,8 +1251,8 @@ mod tests {
     }
 
     #[test]
-    fn panel_history_tab_lists_every_run_and_marks_the_selected_one() {
-        let history = vec![
+    fn history_overlay_lists_every_run_and_marks_the_selected_one() {
+        let mut history = vec![
             history_run(
                 "claude",
                 crate::domain::agent_run::AgentRunStatus::Finished,
@@ -1404,6 +1264,13 @@ mod tests {
                 "Agent run failed with codex: the agent exited.",
             ),
         ];
+        history[1].workspace = Some(RunWorkspace {
+            repository_path: "/repo/alpha".to_string(),
+            path: "/data/worktrees/1".to_string(),
+            branch: "pmp/task-208-run-1".to_string(),
+            base_commit: "abcdef1234567890".to_string(),
+            state: crate::domain::agent_run::CleanupState::Retained,
+        });
         let panel = AgentPanelView {
             task_id: 208,
             task_name: "Persistir historial de ejecuciones",
@@ -1414,7 +1281,7 @@ mod tests {
             follow_up: None,
             cleanup: None,
             show_live: false,
-            tab: AgentPanelTab::History,
+            history_open: true,
             scroll: 0,
             show_thinking: false,
         };
@@ -1437,13 +1304,13 @@ mod tests {
         let active = ActiveSession {
             agent: "claude",
             state: AgentRunState::Running,
+            run_id: None,
+            workspace: None,
+            usage: None,
             model: None,
-            updates: 1,
             closed: false,
             turn: 1,
             queued: 0,
-            plan: &[],
-            tools: &[],
             output: &output,
             messages: &messages,
             idle: None,
@@ -1458,7 +1325,7 @@ mod tests {
             follow_up: None,
             cleanup: None,
             show_live: true,
-            tab: AgentPanelTab::Output,
+            history_open: false,
             scroll: 0,
             show_thinking: false,
         };
@@ -1480,13 +1347,13 @@ mod tests {
         let active = ActiveSession {
             agent: "claude",
             state: AgentRunState::Running,
+            run_id: None,
+            workspace: None,
+            usage: None,
             model: None,
-            updates: 1,
             closed: false,
             turn: 1,
             queued: 0,
-            plan: &[],
-            tools: &[],
             output: &output,
             messages: &messages,
             idle: None,
@@ -1501,7 +1368,7 @@ mod tests {
             follow_up: None,
             cleanup: None,
             show_live: true,
-            tab: AgentPanelTab::Output,
+            history_open: false,
             scroll: 0,
             show_thinking: false,
         };
@@ -1535,13 +1402,13 @@ mod tests {
             active: Some(ActiveSession {
                 agent: "claude",
                 state: AgentRunState::Running,
+                run_id: None,
+                workspace: None,
+                usage: None,
                 model: None,
-                updates: 2,
                 closed: false,
                 turn: 1,
                 queued: 0,
-                plan: &[],
-                tools: &[],
                 output: "",
                 messages,
                 idle: None,
@@ -1552,7 +1419,7 @@ mod tests {
             follow_up: None,
             cleanup: None,
             show_live: true,
-            tab: AgentPanelTab::Output,
+            history_open: false,
             scroll: 0,
             show_thinking,
         }
@@ -1717,13 +1584,13 @@ mod tests {
         let active = ActiveSession {
             agent: "claude",
             state: AgentRunState::WaitingReply,
+            run_id: None,
+            workspace: None,
+            usage: None,
             model: None,
-            updates: 5,
             closed: false,
             turn: 2,
             queued: 0,
-            plan: &[],
-            tools: &[],
             output: &output,
             messages: &messages,
             idle: None,
@@ -1738,7 +1605,7 @@ mod tests {
             follow_up: None,
             cleanup: None,
             show_live: true,
-            tab: AgentPanelTab::Output,
+            history_open: false,
             scroll: 0,
             show_thinking: true,
         };
@@ -1761,16 +1628,6 @@ mod tests {
 
     #[test]
     fn panel_uses_the_ascii_glyphs_and_marks_scrolled_output() {
-        let plan = vec![PlanStep {
-            content: "Done step".to_string(),
-            status: "completed".to_string(),
-        }];
-        let tools = vec![ToolCallView {
-            id: "call-1".to_string(),
-            title: "Read".to_string(),
-            kind: "read".to_string(),
-            status: "completed".to_string(),
-        }];
         let output = (1..=30)
             .map(|line| format!("line{line:02}"))
             .collect::<Vec<_>>()
@@ -1788,13 +1645,13 @@ mod tests {
         let active = ActiveSession {
             agent: "claude",
             state: AgentRunState::Running,
+            run_id: None,
+            workspace: None,
+            usage: None,
             model: None,
-            updates: 1,
             closed: false,
             turn: 1,
             queued: 0,
-            plan: &plan,
-            tools: &tools,
             output: &output,
             messages: &messages,
             idle: None,
@@ -1809,7 +1666,7 @@ mod tests {
             follow_up: None,
             cleanup: None,
             show_live: true,
-            tab: AgentPanelTab::Output,
+            history_open: false,
             scroll: 3,
             show_thinking: false,
         };
@@ -1820,7 +1677,10 @@ mod tests {
 
         assert!(text.contains("Esc back"), "{text}");
         assert!(text.contains("End follow"), "{text}");
-        assert!(text.contains("* claude"), "spinner is ASCII: {text}");
+        assert!(
+            text.contains("* run pending · claude"),
+            "spinner is ASCII: {text}"
+        );
         assert!(!text.contains('✔'), "{text}");
         assert!(!text.contains('…'), "{text}");
         // Scrolled three rows up from the tail: the newest lines disappear.
@@ -1828,6 +1688,29 @@ mod tests {
         assert!(text.contains("line12"), "{text}");
         assert!(text.contains("line20"), "{text}");
         assert!(!text.contains("line30"), "{text}");
+    }
+
+    #[test]
+    fn chat_has_no_tabs_and_no_update_counter_in_its_footer() {
+        let messages = vec![answer("hello")];
+        let text = render_panel_text(
+            &output_panel(&messages, false),
+            90,
+            20,
+            &UiContext::default(),
+        );
+        for forbidden in [
+            "Output",
+            "Plan",
+            "Tools",
+            "History",
+            "Tab switch",
+            "1-4 tab",
+            "updates",
+        ] {
+            assert!(!text.contains(forbidden), "{forbidden} found in:\n{text}");
+        }
+        assert!(text.contains("h history"), "{text}");
     }
 
     fn model_choices() -> Vec<crate::acp::ModelChoice> {
@@ -1927,13 +1810,13 @@ mod follow_up_tests {
             active: Some(ActiveSession {
                 agent: "claude",
                 state: AgentRunState::Running,
+                run_id: None,
+                workspace: None,
+                usage: None,
                 model: None,
-                updates: 4,
                 closed: false,
                 turn: 2,
                 queued: 1,
-                plan: &[],
-                tools: &[],
                 output,
                 messages: &[],
                 idle: None,
@@ -1942,7 +1825,7 @@ mod follow_up_tests {
             selected_run: 0,
             transcript: None,
             show_live: true,
-            tab: AgentPanelTab::Output,
+            history_open: false,
             scroll: 0,
             show_thinking: false,
             follow_up,
@@ -2051,8 +1934,7 @@ mod follow_up_tests {
             task_id: 264,
             task_name: "Idle sessions",
             state: AgentRunState::WaitingReply,
-            updates: 4,
-            last_text: Some("What now?"),
+            usage: None,
             model: None,
             idle: Some(IdleCountdown {
                 enabled: true,
@@ -2078,14 +1960,18 @@ mod follow_up_tests {
     }
 
     #[test]
-    fn waiting_reply_strip_and_panel_report_the_idle_session() {
+    fn waiting_reply_strip_has_hints_but_no_streaming_fragment() {
+        let usage = Usage {
+            used: 900,
+            size: 128_000,
+            cost: None,
+        };
         let status = AgentStatus {
             agent: "claude",
             task_id: 256,
             task_name: "Multi-turn session",
             state: AgentRunState::WaitingReply,
-            updates: 9,
-            last_text: Some("What should I test?"),
+            usage: Some(&usage),
             model: None,
             idle: None,
         };
@@ -2098,6 +1984,7 @@ mod follow_up_tests {
 
         assert!(text.contains("waiting reply"), "{text}");
         assert!(text.contains("i reply"), "{text}");
-        assert!(text.contains("What should I test?"), "{text}");
+        assert!(text.contains("900/128k tokens"), "{text}");
+        assert!(!text.contains("update"), "{text}");
     }
 }

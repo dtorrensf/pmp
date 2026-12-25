@@ -2,9 +2,8 @@
 source: src/screens/components/agent.rs
 expression: "render_panel_text(&panel, 90, 28, &UiContext::default())"
 ---
-⠋ claude · running · turn 1 · 12 updates
-Persistir historial de ejecuciones
- 1 Output    2 Plan    3 Tools    4 History   ◐ live
+⠋ run #42 · claude · running · pmp/task-208-run-42 (active) · 12.3k/200k tokens
+Persistir historial de ejecuciones · turn 1
 ▸ PMP
   Implement C18 with tests and notes.
 
@@ -29,4 +28,5 @@ Persistir historial de ejecuciones
 
 
 
-     Tab switch  1-4 tab  Esc back  ↑↓ scroll  t thinking  Ctrl+d close  Ctrl+x cancel
+
+          h history  Esc back  ↑↓ scroll  t thinking  Ctrl+d close  Ctrl+x cancel

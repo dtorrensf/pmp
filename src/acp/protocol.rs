@@ -574,6 +574,28 @@ pub struct PlanEntry {
     pub status: String,
 }
 
+/// Cost reported alongside a token usage update, when the agent provides it.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct Cost {
+    pub amount: f64,
+    pub currency: String,
+}
+
+/// Token accounting and optional cost of a session, as reported by ACP
+/// `usage_update` notifications.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct Usage {
+    /// Tokens currently used in the context window.
+    pub used: u64,
+    /// Total size of the context window.
+    pub size: u64,
+    /// Cost accumulated by the session, when the agent reports it.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub cost: Option<Cost>,
+}
+
 /// One `session/update` payload, discriminated by `sessionUpdate`.
 ///
 /// Only the variants the TUI renders are modelled. Anything else — a future
@@ -649,6 +671,14 @@ pub enum SessionUpdate {
         #[serde(default)]
         config_options: Vec<SessionConfigOption>,
     },
+    /// Context-window usage reported by the agent.
+    #[serde(rename_all = "camelCase")]
+    UsageUpdate {
+        used: u64,
+        size: u64,
+        #[serde(default)]
+        cost: Option<Cost>,
+    },
     /// A variant this client does not know yet.
     #[serde(other)]
     Unknown,
@@ -667,6 +697,7 @@ impl SessionUpdate {
             Self::AvailableCommandsUpdate { .. } => "available_commands_update",
             Self::CurrentModeUpdate { .. } => "current_mode_update",
             Self::ConfigOptionUpdate { .. } => "config_option_update",
+            Self::UsageUpdate { .. } => "usage_update",
             Self::Unknown => "unknown",
         }
     }

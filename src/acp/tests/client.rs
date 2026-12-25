@@ -534,7 +534,7 @@ async fn a_method_the_client_never_advertised_is_rejected_with_method_not_found(
 async fn an_unknown_update_does_not_break_the_turn() {
     let options = SimOptions {
         updates: vec![
-            json!({ "sessionUpdate": "usage_update", "tokens": { "input": 10 } }),
+            json!({ "sessionUpdate": "future_update", "tokens": { "input": 10 } }),
             json!({
                 "sessionUpdate": "agent_message_chunk",
                 "content": { "type": "text", "text": "still here" },
