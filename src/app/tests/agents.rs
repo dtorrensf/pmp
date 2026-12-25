@@ -9,8 +9,8 @@ use std::sync::Arc;
 use crossterm::event::{KeyCode, KeyModifiers};
 
 use crate::acp::{
-    AcpEvent, ContentBlock, ModelChoice, ModelPicker, PlanEntry, SessionId, SessionUpdate,
-    SessionUpdateNotification, ToolCallStatus, ToolKind,
+    AcpEvent, ContentBlock, Cost, ModelChoice, ModelPicker, PlanEntry, SessionId, SessionUpdate,
+    SessionUpdateNotification, ToolCallStatus, ToolKind, Usage,
 };
 use crate::config::AgentProfile;
 use crate::db::repository::{
@@ -48,20 +48,49 @@ fn agent_activity_starts_empty_and_records_the_profile() {
     app.record_agent_event(chunk("sess-1", "step one"));
     let activity = app.agent_activity().get(&SessionId::new("sess-1")).unwrap();
     assert_eq!(activity.agent, "claude");
-    assert_eq!(activity.updates, 1);
-    assert_eq!(activity.last_text.as_deref(), Some("step one"));
+    assert!(activity.output.contains("step one"), "{}", activity.output);
+    assert!(activity.usage.is_none());
     assert!(!activity.closed);
 }
 
 #[test]
-fn agent_activity_counts_updates_and_keeps_the_last_chunk() {
+fn agent_activity_merges_chunks_and_records_usage() {
     let mut app = App::new(Arc::new(StubRepository::default()));
     app.record_agent_event(chunk("sess-1", "step one"));
     app.record_agent_event(chunk("sess-1", "step two"));
+    app.record_agent_event(AgentEvent {
+        session: SessionId::new("sess-1"),
+        agent: "claude".to_string(),
+        event: AcpEvent::Update(SessionUpdateNotification {
+            session_id: SessionId::new("sess-1"),
+            update: SessionUpdate::UsageUpdate {
+                used: 12_300,
+                size: 200_000,
+                cost: Some(Cost {
+                    amount: 0.25,
+                    currency: "USD".to_string(),
+                }),
+            },
+        }),
+    });
 
     let activity = app.agent_activity().get(&SessionId::new("sess-1")).unwrap();
-    assert_eq!(activity.updates, 2);
-    assert_eq!(activity.last_text.as_deref(), Some("step two"));
+    assert!(
+        activity.output.contains("step onestep two"),
+        "{}",
+        activity.output
+    );
+    assert_eq!(
+        activity.usage,
+        Some(Usage {
+            used: 12_300,
+            size: 200_000,
+            cost: Some(Cost {
+                amount: 0.25,
+                currency: "USD".to_string(),
+            }),
+        })
+    );
 }
 
 #[test]
@@ -78,8 +107,8 @@ fn agent_activity_marks_a_closed_connection() {
     let activity = app.agent_activity().get(&SessionId::new("sess-1")).unwrap();
     assert_eq!(activity.agent, "gemini");
     assert!(activity.closed);
-    assert_eq!(activity.updates, 0);
-    assert!(activity.last_text.is_none());
+    assert!(activity.usage.is_none());
+    assert!(activity.messages.is_empty());
 }
 
 #[test]
@@ -90,18 +119,12 @@ fn agent_activity_keeps_one_entry_per_session() {
 
     let activity = app.agent_activity();
     assert_eq!(activity.len(), 2);
-    assert_eq!(
-        activity[&SessionId::new("sess-1")].last_text.as_deref(),
-        Some("one")
-    );
-    assert_eq!(
-        activity[&SessionId::new("sess-2")].last_text.as_deref(),
-        Some("two")
-    );
+    assert!(activity[&SessionId::new("sess-1")].output.contains("one"));
+    assert!(activity[&SessionId::new("sess-2")].output.contains("two"));
 }
 
 #[test]
-fn unserved_agent_requests_count_as_activity() {
+fn unserved_agent_requests_still_register_the_session() {
     let mut app = App::new(Arc::new(StubRepository::default()));
     app.record_agent_event(AgentEvent {
         session: SessionId::new("sess-1"),
@@ -113,8 +136,9 @@ fn unserved_agent_requests_count_as_activity() {
     });
 
     let activity = app.agent_activity().get(&SessionId::new("sess-1")).unwrap();
-    assert_eq!(activity.updates, 1);
-    assert!(activity.last_text.is_none());
+    assert_eq!(activity.agent, "claude");
+    assert!(activity.usage.is_none());
+    assert!(activity.messages.is_empty());
 }
 
 fn profile(command: &str) -> AgentProfile {
@@ -221,10 +245,7 @@ fn launching_a_run_opens_the_panel_and_follows_live_output() {
         .agent_panel_view()
         .expect("the panel opens with the run");
     assert!(view.show_live);
-    assert_eq!(
-        view.tab,
-        crate::screens::components::agent::AgentPanelTab::Output
-    );
+    assert!(!view.history_open);
     assert_eq!(
         view.active.unwrap().output,
         "",
@@ -247,18 +268,17 @@ fn launching_a_run_opens_the_panel_and_follows_live_output() {
     assert!(app.handle_agent_key(KeyCode::End, KeyModifiers::NONE));
     assert_eq!(app.agent_panel_view().unwrap().scroll, 0);
 
-    // Tabs keep the run alive, and Esc only closes the panel.
+    // There are no tabs anymore; h opens the history overlay and Esc closes
+    // only the overlay before a second Esc leaves the panel.
     assert!(app.handle_agent_key(KeyCode::Tab, KeyModifiers::NONE));
-    assert_eq!(
-        app.agent_panel_view().unwrap().tab,
-        crate::screens::components::agent::AgentPanelTab::Plan
-    );
-    assert!(app.handle_agent_key(KeyCode::Char('4'), KeyModifiers::NONE));
-    assert_eq!(
-        app.agent_panel_view().unwrap().tab,
-        crate::screens::components::agent::AgentPanelTab::History
-    );
+    assert!(app.agent_panel_view().unwrap().show_live);
     assert!(app.handle_agent_key(KeyCode::Char('1'), KeyModifiers::NONE));
+    assert!(app.agent_panel_view().unwrap().show_live);
+    assert!(app.handle_agent_key(KeyCode::Char('h'), KeyModifiers::NONE));
+    assert!(app.agent_panel_view().unwrap().history_open);
+    assert!(app.handle_agent_key(KeyCode::Esc, KeyModifiers::NONE));
+    assert!(app.is_agent_panel_open());
+    assert!(!app.agent_panel_view().unwrap().history_open);
     assert!(app.handle_agent_key(KeyCode::Esc, KeyModifiers::NONE));
     assert!(!app.is_agent_panel_open());
     assert!(app.agent_run().is_some(), "Esc does not cancel the run");
@@ -311,18 +331,20 @@ fn the_panel_loads_saved_transcripts_and_opens_the_selected_run() {
     let view = app.agent_panel_view().unwrap();
     assert!(!view.show_live);
     assert_eq!(view.history.len(), 2);
-    assert_eq!(view.transcript, Some("[agent] Second run output."));
+    assert_eq!(
+        view.transcript,
+        Some("[agent] Second run output."),
+        "the newest saved transcript loads automatically"
+    );
 
-    assert!(app.handle_agent_key(KeyCode::Char('4'), KeyModifiers::NONE));
+    assert!(app.handle_agent_key(KeyCode::Char('h'), KeyModifiers::NONE));
+    assert!(app.agent_panel_view().unwrap().history_open);
     assert!(app.handle_agent_key(KeyCode::Down, KeyModifiers::NONE));
     assert_eq!(app.agent_panel_view().unwrap().selected_run, 1);
     assert!(app.handle_agent_key(KeyCode::Enter, KeyModifiers::NONE));
 
     let view = app.agent_panel_view().unwrap();
-    assert_eq!(
-        view.tab,
-        crate::screens::components::agent::AgentPanelTab::Output
-    );
+    assert!(!view.history_open, "Enter closes the overlay");
     assert_eq!(view.transcript, Some("[agent] First run output."));
     assert_eq!(view.selected_run, 1);
 }
@@ -625,14 +647,15 @@ fn the_agent_panel_tracks_plan_tools_output_and_scroll() {
         }));
     }
 
+    let activity = app.agent_activity().get(&session).unwrap();
+    assert_eq!(activity.plan.len(), 2);
+    assert_eq!(activity.plan[1].content, "Implement it");
+    assert_eq!(activity.tools.len(), 1);
+    assert_eq!(activity.tools[0].title, "Run cargo test");
+    assert_eq!(activity.tools[0].kind, "execute");
     let view = app.agent_panel_view().unwrap();
     let active = view.active.expect("the run is live");
     assert_eq!(active.agent, "claude");
-    assert_eq!(active.plan.len(), 2);
-    assert_eq!(active.plan[1].content, "Implement it");
-    assert_eq!(active.tools.len(), 1);
-    assert_eq!(active.tools[0].title, "Run cargo test");
-    assert_eq!(active.tools[0].kind, "execute");
     assert!(active.output.contains("second line"), "{}", active.output);
 
     assert!(app.handle_agent_key(KeyCode::Up, KeyModifiers::NONE));
@@ -1142,20 +1165,22 @@ fn kept_run(
     (run_id, workspace.path)
 }
 
-/// Opens the History tab of the task's panel with the kept run selected.
+/// Opens the history overlay of the task's panel with the kept run selected.
 fn history_panel(app: &mut App, task_id: i64) {
     app.open_agent_panel(task_id);
-    app.handle_agent_key(KeyCode::Char('4'), KeyModifiers::NONE);
+    assert!(app.handle_agent_key(KeyCode::Char('h'), KeyModifiers::NONE));
+    assert!(app.agent_panel_view().unwrap().history_open);
 }
 
 #[test]
-fn the_history_tab_cleans_up_a_kept_worktree_only_after_a_yes() {
+fn the_history_overlay_cleans_up_a_kept_worktree_only_after_a_yes() {
     let (repo, mut app, workspace, task_id) = clean_agent_app();
     let worktrees = tempfile::tempdir().unwrap();
     let (run_id, path) = kept_run(&repo, task_id, worktrees.path(), false);
     history_panel(&mut app, task_id);
 
     app.handle_agent_key(KeyCode::Char('c'), KeyModifiers::NONE);
+    assert!(!app.agent_panel_view().unwrap().history_open);
     let question = app.agent_panel_view().unwrap().cleanup.unwrap().to_string();
     assert!(
         question.contains("worktree") && question.contains("kept"),
@@ -1176,6 +1201,7 @@ fn the_history_tab_cleans_up_a_kept_worktree_only_after_a_yes() {
     assert!(app.agent_panel_view().unwrap().cleanup.is_none());
     assert!(path.is_dir());
 
+    assert!(app.handle_agent_key(KeyCode::Char('h'), KeyModifiers::NONE));
     app.handle_agent_key(KeyCode::Char('c'), KeyModifiers::NONE);
     app.handle_agent_key(KeyCode::Char('y'), KeyModifiers::NONE);
     assert!(app.agent_panel_view().unwrap().cleanup.is_none());
@@ -1594,7 +1620,7 @@ fn a_failed_run_finish_does_not_apply_a_deferred_done_or_claim_success() {
 }
 
 #[test]
-fn t_toggles_the_thinking_only_in_the_output_tab_and_resets_the_scroll() {
+fn t_toggles_the_thinking_of_the_chat_and_resets_the_scroll() {
     let (_repo, mut app, task_id, _workspace) = ready_app(&[("claude", "unused")]);
     app.dispatch(Action::ImplementTask { task_id });
     let session = SessionId::new("sess-1");
@@ -1621,13 +1647,42 @@ fn t_toggles_the_thinking_only_in_the_output_tab_and_resets_the_scroll() {
     assert!(view.show_thinking);
     assert_eq!(view.scroll, 0);
 
-    // Other tabs keep their own keys: t does not toggle there.
-    assert!(app.handle_agent_key(KeyCode::Char('2'), KeyModifiers::NONE));
+    // Keys consumed by the history overlay do not toggle the chat.
+    assert!(app.handle_agent_key(KeyCode::Char('h'), KeyModifiers::NONE));
     assert!(app.handle_agent_key(KeyCode::Char('t'), KeyModifiers::NONE));
     assert!(app.agent_panel_view().unwrap().show_thinking);
+    assert!(app.handle_agent_key(KeyCode::Esc, KeyModifiers::NONE));
 
-    // Back in Output, t hides it again.
-    assert!(app.handle_agent_key(KeyCode::Char('1'), KeyModifiers::NONE));
+    // Back in the chat, t hides it again.
     assert!(app.handle_agent_key(KeyCode::Char('t'), KeyModifiers::NONE));
     assert!(!app.agent_panel_view().unwrap().show_thinking);
+}
+
+#[test]
+fn usage_update_reaches_the_panel_view_and_status_strip() {
+    let (_repo, mut app, task_id, _workspace) = ready_app(&[("claude", "unused")]);
+    app.dispatch(Action::ImplementTask { task_id });
+    let session = SessionId::new("sess-1");
+    app.agent_session_started(session.clone(), None);
+    let expected = Usage {
+        used: 12_300,
+        size: 200_000,
+        cost: None,
+    };
+    app.record_agent_event(AgentEvent {
+        session: session.clone(),
+        agent: "claude".to_string(),
+        event: AcpEvent::Update(SessionUpdateNotification {
+            session_id: session,
+            update: SessionUpdate::UsageUpdate {
+                used: 12_300,
+                size: 200_000,
+                cost: None,
+            },
+        }),
+    });
+
+    assert_eq!(app.agent_status().unwrap().usage, Some(&expected));
+    let view = app.agent_panel_view().unwrap();
+    assert_eq!(view.active.unwrap().usage, Some(&expected));
 }

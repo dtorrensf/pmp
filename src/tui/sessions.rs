@@ -1363,6 +1363,96 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn usage_updates_are_forwarded_and_persisted_in_the_transcript() {
+        let (repo, task_id, workspace) = workspace_task();
+        let (client, _agent) = sim::spawn(SimOptions {
+            updates: vec![
+                json!({
+                    "sessionUpdate": "usage_update",
+                    "used": 12300,
+                    "size": 200000,
+                    "cost": { "amount": 0.25, "currency": "USD" },
+                }),
+                json!({
+                    "sessionUpdate": "agent_message_chunk",
+                    "content": { "type": "text", "text": "Done" },
+                }),
+            ],
+            ..SimOptions::default()
+        })
+        .await;
+        client.initialize().await.unwrap();
+        let session = client.new_session(workspace.path()).await.unwrap();
+        let runs_dir = tempfile::tempdir().expect("a runs directory");
+        let mut events = TuiEvents::detached(None, deadline());
+        let mut sessions = AgentSessions::new(events.sender()).with_runs_dir(runs_dir.path());
+
+        sessions
+            .start_prompt(
+                client.clone(),
+                session.clone(),
+                "claude",
+                task_id,
+                "implement it".to_string(),
+                repo.clone(),
+            )
+            .expect("the turn starts");
+
+        let mut usage = None;
+        let finished = loop {
+            match next_event(&mut events).await {
+                TuiEvent::Agent(event) => {
+                    if let crate::acp::AcpEvent::Update(notification) = &event.event
+                        && let crate::acp::SessionUpdate::UsageUpdate { used, size, cost } =
+                            &notification.update
+                    {
+                        usage = Some((*used, *size, cost.clone()));
+                    }
+                }
+                TuiEvent::AgentFinished(finished) => break *finished,
+                TuiEvent::Tick | TuiEvent::AgentTurnStarted(_) => {}
+                other => panic!("unexpected TUI event: {other:?}"),
+            }
+        };
+
+        assert_eq!(
+            usage,
+            Some((
+                12_300,
+                200_000,
+                Some(crate::acp::Cost {
+                    amount: 0.25,
+                    currency: "USD".to_string(),
+                })
+            ))
+        );
+        assert_eq!(finished.transcript, "Done");
+
+        let history = repo.list_agent_runs(task_id).unwrap();
+        let path = history[0]
+            .transcript_path
+            .as_deref()
+            .expect("the transcript is linked");
+        let jsonl = std::fs::read_to_string(path).unwrap();
+        assert!(
+            jsonl.lines().any(|line| {
+                serde_json::from_str::<serde_json::Value>(line).is_ok_and(|entry| {
+                    entry["payload"]["update"]["sessionUpdate"] == "usage_update"
+                        && entry["payload"]["update"]["used"] == 12_300
+                        && entry["payload"]["update"]["size"] == 200_000
+                })
+            }),
+            "usage update persisted in transcript: {jsonl}"
+        );
+        assert!(
+            transcript::messages(&jsonl)
+                .iter()
+                .all(|message| !message.text.contains("12300")),
+            "usage updates are not rendered as chat messages"
+        );
+    }
+
+    #[tokio::test]
     async fn start_prompt_marks_in_progress_and_records_a_versioned_transcript() {
         let (repo, task_id, workspace) = workspace_task();
         let (client, mut agent) = sim::spawn(SimOptions {
