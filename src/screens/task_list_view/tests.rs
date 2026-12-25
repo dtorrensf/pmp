@@ -247,6 +247,139 @@ fn header_row_uses_the_theme_instead_of_hardcoded_white() {
 }
 
 #[test]
+fn active_agent_badge_marks_only_its_row_and_clears() {
+    let active = task_with_id(Some(7), "Active", Status::InProgress, Priority::Low);
+    let mut other = task("Other", Status::InProgress);
+    other.id = Some(8);
+    let mut view = TaskListView::new();
+    view.set_tasks(vec![active, other]);
+
+    let without = render_view(&view, 60, 8);
+    assert!(!without.contains("agent"), "{without}");
+
+    view.set_active_agent(Some(ActiveAgentTask {
+        task_id: 7,
+        state: ActiveAgentState::Working,
+    }));
+    let rendered = render_view(&view, 60, 8);
+    assert_eq!(rendered.matches("⠋ agent").count(), 1, "{rendered}");
+    let lines: Vec<&str> = rendered.lines().collect();
+    assert!(
+        lines
+            .iter()
+            .any(|line| line.contains("Active") && line.contains("⠋ agent")),
+        "{rendered}"
+    );
+    assert!(
+        lines
+            .iter()
+            .any(|line| line.contains("Other") && !line.contains("agent")),
+        "{rendered}"
+    );
+    assert!(
+        rendered.contains("⠋ In Progress"),
+        "the generic status spinner is still shown: {rendered}"
+    );
+
+    view.set_active_agent(None);
+    assert!(!render_view(&view, 60, 8).contains("agent"));
+}
+
+#[test]
+fn active_agent_badge_uses_ascii_glyph_and_survives_no_color() {
+    let mut active = task("Agent task", Status::InProgress);
+    active.id = Some(7);
+    let mut view = TaskListView::new();
+    view.set_tasks(vec![active]);
+    view.set_active_agent(Some(ActiveAgentTask {
+        task_id: 7,
+        state: ActiveAgentState::Working,
+    }));
+
+    let ui = UiContext::default()
+        .with_theme(crate::screens::components::theme::Theme::new(None, true))
+        .with_glyphs(crate::screens::components::glyphs::Glyphs::ascii());
+    let backend = TestBackend::new(60, 8);
+    let mut terminal = Terminal::new(backend).unwrap();
+    terminal
+        .draw(|frame| view.render(frame, frame.area(), &ui))
+        .unwrap();
+    let rendered = crate::screens::test_utils::buffer_to_string(terminal.backend().buffer());
+    assert!(rendered.contains("| agent"), "{rendered}");
+    assert!(!rendered.contains("⠋"), "{rendered}");
+}
+
+#[test]
+fn stopping_agent_badge_uses_the_warning_glyph() {
+    let mut active = task("Agent task", Status::InProgress);
+    active.id = Some(7);
+    let mut view = TaskListView::new();
+    view.set_tasks(vec![active]);
+    view.set_active_agent(Some(ActiveAgentTask {
+        task_id: 7,
+        state: ActiveAgentState::Stopping,
+    }));
+
+    let rendered = render_view(&view, 60, 8);
+    assert!(rendered.contains("⚠ agent"), "{rendered}");
+}
+
+#[test]
+fn active_agent_badge_coexists_with_dependencies_and_keeps_name_truncation() {
+    let mut active = task(
+        "Una descripción de tarea bastante más larga que la columna",
+        Status::InProgress,
+    );
+    active.id = Some(7);
+    let mut view = TaskListView::new();
+    view.set_tasks(vec![active]);
+    view.set_active_agent(Some(ActiveAgentTask {
+        task_id: 7,
+        state: ActiveAgentState::Working,
+    }));
+    view.set_dependency_summaries(HashMap::from([(
+        7,
+        DependencySummary {
+            total: 2,
+            pending: 1,
+        },
+    )]));
+
+    let rendered = render_view(&view, 60, 8);
+    assert!(rendered.contains("…"), "{rendered}");
+    assert!(rendered.contains("↳ 2"), "{rendered}");
+    assert!(rendered.contains("⠋ agent"), "{rendered}");
+    assert!(!rendered.contains("columna"), "{rendered}");
+    assert!(rendered.contains("In Progress"), "{rendered}");
+}
+
+fn snapshot_view() -> TaskListView {
+    let mut view = TaskListView::new();
+    view.set_tasks(vec![
+        task_with_id(Some(3), "Draft notes", Status::Todo, Priority::High),
+        task_with_id(Some(2), "Login", Status::InProgress, Priority::Medium),
+        task_with_id(Some(1), "Ship release", Status::Done, Priority::Low),
+    ]);
+    view
+}
+
+#[test]
+fn task_list_without_active_agent_snapshot() {
+    let view = snapshot_view();
+    insta::assert_snapshot!(render_view(&view, 60, 8));
+}
+
+#[test]
+fn task_list_with_active_agent_snapshot() {
+    let mut view = snapshot_view();
+    view.set_active_agent(Some(ActiveAgentTask {
+        task_id: 2,
+        state: ActiveAgentState::Working,
+    }));
+    insta::assert_snapshot!(render_view(&view, 60, 8));
+}
+
+#[test]
 fn all_tasks_ignores_active_filter() {
     let repo = StubRepository::default();
     let mut view = TaskListView::new();

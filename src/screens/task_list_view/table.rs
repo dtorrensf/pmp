@@ -7,7 +7,7 @@ use std::collections::HashMap;
 use ratatui::{
     Frame,
     layout::{Constraint, Flex, Layout, Rect},
-    style::{Modifier, Style},
+    style::Modifier,
     text::{Line, Span},
     widgets::{Cell, Row, Table},
 };
@@ -18,6 +18,7 @@ use crate::screens::components::badge::Badge;
 use crate::screens::components::empty_state::EmptyState;
 use crate::screens::components::scroll::render_scrollbar;
 
+use super::active_agent::{ActiveAgentState, ActiveAgentTask};
 use super::state::{SortMode, TaskListState};
 
 /// How many dependencies a task has and how many of them are not done yet.
@@ -31,6 +32,7 @@ pub struct DependencySummary {
 pub(super) fn render(
     state: &TaskListState,
     summaries: &HashMap<i64, DependencySummary>,
+    active_agent: Option<ActiveAgentTask>,
     frame: &mut Frame,
     area: Rect,
     ui: &UiContext,
@@ -92,12 +94,15 @@ pub(super) fn render(
                 ui.status_row_style(task.status)
             };
             let dependencies = task.id.and_then(|id| summaries.get(&id).copied());
+            let active = active_agent
+                .filter(|active| task.id == Some(active.task_id))
+                .map(|active| active.state);
             Row::new(vec![
                 Cell::from(
                     Line::from(task.id.map_or_else(|| "-".to_string(), |id| id.to_string()))
                         .right_aligned(),
                 ),
-                name_cell(&task.name, dependencies, selected, name_width, ui),
+                name_cell(&task.name, dependencies, active, selected, name_width, ui),
                 Cell::from(Badge::status_live(task.status, ui).text())
                     .style(ui.status_style(task.status)),
                 Cell::from(Badge::priority(task.priority, ui).text())
@@ -150,33 +155,55 @@ fn table_rows(area: Rect) -> usize {
 }
 
 /// Name cell: the selection marker, the name cut to `width` columns and,
-/// when the task has dependencies, a compact count such as `↳ 2`. The count
-/// is green when every dependency is done and yellow while any is pending.
+/// when present, the dependency count (`↳ 2`) and the active agent badge
+/// (`⠋ agent`). Both suffixes are measured before cutting the name, so long
+/// names keep fitting without pushing the columns.
 fn name_cell(
     name: &str,
     dependencies: Option<DependencySummary>,
+    agent: Option<ActiveAgentState>,
     selected: bool,
     width: usize,
     ui: &UiContext,
 ) -> Cell<'static> {
     let glyphs = ui.glyphs();
     let marker = if selected { glyphs.selection } else { " " };
-    let (suffix, suffix_style) = match dependencies {
-        Some(summary) if summary.total > 0 => {
-            let style = if summary.pending == 0 {
-                ui.success_style()
-            } else {
-                ui.warning_style()
-            };
-            (format!("  {} {}", glyphs.dependency, summary.total), style)
-        }
-        _ => (String::new(), Style::default()),
-    };
-    let available = width.saturating_sub(marker.width() + 1 + suffix.width());
-    Cell::from(Line::from(vec![
-        Span::raw(format!("{marker} {}", truncate_display(name, available))),
-        Span::styled(suffix, suffix_style),
-    ]))
+    let mut suffix_spans = Vec::new();
+    let mut suffix_width = 0usize;
+    if let Some(summary) = dependencies
+        && summary.total > 0
+    {
+        let style = if summary.pending == 0 {
+            ui.success_style()
+        } else {
+            ui.warning_style()
+        };
+        let text = format!("  {} {}", glyphs.dependency, summary.total);
+        suffix_width += text.width();
+        suffix_spans.push(Span::styled(text, style));
+    }
+    if let Some(state) = agent {
+        let (glyph, style) = match state {
+            ActiveAgentState::Working => (
+                ui.spinner_glyph(),
+                ui.accent_style().add_modifier(Modifier::BOLD),
+            ),
+            ActiveAgentState::Stopping => (
+                glyphs.warning,
+                ui.warning_style().add_modifier(Modifier::BOLD),
+            ),
+        };
+        let text = format!("  {glyph} agent");
+        suffix_width += text.width();
+        suffix_spans.push(Span::styled(text, style));
+    }
+    let available = width.saturating_sub(marker.width() + 1 + suffix_width);
+    let mut spans = vec![Span::raw(format!(
+        "{marker} {}",
+        truncate_display(name, available)
+    ))];
+    spans.extend(suffix_spans);
+    Cell::from(Line::from(spans))
 }
 
 /// Cuts `text` to at most `width` terminal columns. A cut text ends with an

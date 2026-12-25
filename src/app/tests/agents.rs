@@ -218,6 +218,90 @@ fn turn(
 }
 
 #[test]
+fn task_list_indicator_tracks_the_active_agent_run() {
+    use crate::screens::UiContext;
+    use ratatui::Terminal;
+    use ratatui::backend::TestBackend;
+
+    fn render_active_component(app: &mut App) -> String {
+        let ui = UiContext::default();
+        let backend = TestBackend::new(70, 20);
+        let mut terminal = Terminal::new(backend).unwrap();
+        let component = app.active_component();
+        terminal
+            .draw(|frame| component.render(frame, frame.area(), &ui))
+            .unwrap();
+        crate::screens::test_utils::buffer_to_string(terminal.backend().buffer())
+    }
+
+    let (repo, mut app, task_id, _workspace) = ready_app(&[("claude", "unused")]);
+    let project_id = repo.list_projects().unwrap()[0].id.unwrap();
+    let version_id = repo.default_version_id(project_id).unwrap();
+    let second_id = repo
+        .create_task(
+            project_id,
+            version_id,
+            "Second task",
+            "",
+            Status::Todo,
+            Priority::Medium,
+        )
+        .unwrap()
+        .id
+        .unwrap();
+    app.dispatch(Action::Navigate(Screen::VersionDashboard {
+        project_id,
+        version_id,
+    }));
+
+    let before = render_active_component(&mut app);
+    assert!(!before.contains("agent"), "{before}");
+
+    app.dispatch(Action::ImplementTask { task_id });
+    let started = render_active_component(&mut app);
+    assert_eq!(started.matches("⠋ agent").count(), 1, "{started}");
+    assert!(
+        started
+            .lines()
+            .any(|line| line.contains("Implement C3") && line.contains("⠋ agent")),
+        "{started}"
+    );
+
+    let session = SessionId::new("sess-1");
+    app.agent_session_started(session.clone(), None);
+    repo.update_task_status(task_id, Status::InProgress)
+        .unwrap();
+    app.finish_agent_turn(&turn(
+        task_id,
+        &session,
+        7,
+        1,
+        AgentRunOutcome::finished("end_turn"),
+        true,
+    ));
+    app.dispatch(Action::Refresh);
+    let finished = render_active_component(&mut app);
+    assert!(!finished.contains("agent"), "{finished}");
+    assert!(finished.contains("In Review"), "{finished}");
+
+    app.dispatch(Action::ImplementTask { task_id: second_id });
+    let switched = render_active_component(&mut app);
+    assert_eq!(switched.matches("⠋ agent").count(), 1, "{switched}");
+    assert!(
+        switched
+            .lines()
+            .any(|line| line.contains("Second task") && line.contains("⠋ agent")),
+        "{switched}"
+    );
+    assert!(
+        switched
+            .lines()
+            .any(|line| line.contains("Implement C3") && !line.contains("agent")),
+        "{switched}"
+    );
+}
+
+#[test]
 fn request_task_run_validates_and_queues_the_only_profile() {
     let (_repo, mut app, task_id, _workspace) = ready_app(&[("claude", "unused")]);
 

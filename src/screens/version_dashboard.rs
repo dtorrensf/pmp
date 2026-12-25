@@ -21,7 +21,7 @@ use crate::domain::version::{Version, VersionStatus};
 use crate::domain::version_summary::VersionSummary;
 use crate::screens::components::help::{self, HelpSection};
 use crate::screens::components::keys::{key, key_press};
-use crate::screens::task_list_view::{DependencySummary, TaskListView};
+use crate::screens::task_list_view::{ActiveAgentTask, DependencySummary, TaskListView};
 pub use crate::screens::task_list_view::{FilterField, FilterState, TaskListMode};
 use crate::screens::{AUTO_REFRESH_INTERVAL, Action, Component, Screen, UiContext};
 
@@ -91,6 +91,12 @@ impl VersionDashboard {
     pub fn set_ids(&mut self, project_id: i64, version_id: i64) {
         self.project_id = project_id;
         self.version_id = version_id;
+    }
+
+    /// Task currently implemented by an active agent run, if any. The task
+    /// list shows a distinct badge on that row; `None` hides it.
+    pub fn set_active_agent(&mut self, active_agent: Option<ActiveAgentTask>) {
+        self.view.set_active_agent(active_agent);
     }
 
     pub fn project_id(&self) -> i64 {
@@ -378,6 +384,7 @@ mod tests {
     use crate::domain::task::{Priority, Status};
     use crate::domain::version::VersionStatus;
     use crate::screens::components::confirm_dialog::ConfirmDialog;
+    use crate::screens::task_list_view::ActiveAgentState;
     use crate::screens::test_utils::{buffer_to_string, key_event, render_to_string};
 
     use super::*;
@@ -980,6 +987,17 @@ mod tests {
     #[test]
     fn version_dashboard_with_tasks_snapshot() {
         let (_repo, screen, _id) = setup_with_tasks();
+        insta::assert_snapshot!(render_to_string(&screen, 60, 24));
+    }
+
+    #[test]
+    fn version_dashboard_with_active_agent_snapshot() {
+        let (_repo, mut screen, _id) = setup_with_tasks();
+        let task_id = screen.tasks()[3].id.unwrap();
+        screen.set_active_agent(Some(ActiveAgentTask {
+            task_id,
+            state: ActiveAgentState::Working,
+        }));
         insta::assert_snapshot!(render_to_string(&screen, 60, 24));
     }
 

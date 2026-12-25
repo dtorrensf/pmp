@@ -640,6 +640,7 @@ impl App {
         // panel but leaves the run alive; `a` opens it again.
         self.open_agent_panel(task_id);
         self.pending_agent_request = Some(AgentRequest { agent, prepared });
+        self.sync_active_agent_indicator();
     }
 
     /// The run the loop must launch, exactly once.
@@ -678,6 +679,7 @@ impl App {
         // The run row exists now: reload the panel history so the header can
         // show the run id and its worktree while the session is live.
         self.refresh_agent_panel(task_id);
+        self.sync_active_agent_indicator();
     }
 
     /// Opens the model picker for a session that has not sent its prompt yet.
@@ -737,6 +739,7 @@ impl App {
             self.agents.remove(&session);
         }
         self.refresh_agent_panel(run.task_id);
+        self.sync_active_agent_indicator();
     }
 
     /// The model was applied and the first turn is starting.
@@ -762,6 +765,7 @@ impl App {
         self.active_run = None;
         self.pending_agent_request = None;
         self.model_picker = None;
+        self.sync_active_agent_indicator();
         self.push_error(message.into());
     }
 
@@ -789,6 +793,7 @@ impl App {
             // The queue drains one follow-up per turn.
             run.queued = run.queued.saturating_sub(1);
         }
+        self.sync_active_agent_indicator();
     }
 
     /// Whether the live session accepts a follow-up now.
@@ -954,6 +959,7 @@ impl App {
         self.active_run = None;
         self.agents.remove(session);
         self.drop_permissions_for(session);
+        self.sync_active_agent_indicator();
         if let Some(task_id) = task_id {
             self.agent_drafts.remove(&task_id);
             self.refresh_agent_panel(task_id);
@@ -974,6 +980,7 @@ impl App {
             self.agents.remove(&session);
         }
         self.agent_drafts.remove(&run.task_id);
+        self.sync_active_agent_indicator();
         self.refresh_agent_panel(run.task_id);
         if let Some(panel) = self.agent_panel.as_mut() {
             panel.input.clear();
@@ -996,6 +1003,7 @@ impl App {
         self.drop_permissions_for(&closed.session);
         self.agents.remove(&closed.session);
         self.agent_drafts.remove(&closed.task_id);
+        self.sync_active_agent_indicator();
         self.refresh_agent_panel(closed.task_id);
         if let Some(panel) = self.agent_panel.as_mut() {
             panel.input.clear();
@@ -1205,6 +1213,14 @@ impl App {
     /// Handles the picker and the global cancel shortcut. Returns `true` when
     /// the key was consumed and must not reach the screen.
     pub fn handle_agent_key(&mut self, code: KeyCode, modifiers: KeyModifiers) -> bool {
+        let handled = self.handle_agent_key_inner(code, modifiers);
+        if handled {
+            self.sync_active_agent_indicator();
+        }
+        handled
+    }
+
+    fn handle_agent_key_inner(&mut self, code: KeyCode, modifiers: KeyModifiers) -> bool {
         // The form assistant is the topmost modal: it handles its own keys,
         // except while the model picker is above it.
         if self.assistant.is_some() && self.model_picker.is_none() {
@@ -1713,6 +1729,7 @@ impl App {
         if finished.session_closed {
             self.active_run = None;
             self.agents.remove(&finished.session);
+            self.sync_active_agent_indicator();
             self.refresh_agent_panel(finished.task_id);
             self.agent_drafts.remove(&finished.task_id);
             if let Some(panel) = self.agent_panel.as_mut() {
@@ -1747,6 +1764,7 @@ impl App {
             run.idle_paused_since = None;
             run.closing = false;
         }
+        self.sync_active_agent_indicator();
         self.refresh_agent_panel(finished.task_id);
         self.push_success(format!(
             "Agent {} finished turn {}; reply or close the session",

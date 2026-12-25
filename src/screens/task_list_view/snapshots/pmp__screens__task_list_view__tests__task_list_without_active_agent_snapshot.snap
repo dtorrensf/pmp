@@ -1,0 +1,8 @@
+---
+source: src/screens/task_list_view/tests.rs
+expression: "render_view(&view, 60, 8)"
+---
+  ID Name                  Status           Priority
+   3 ▸ Draft notes         ○ Todo           ▲ High
+   2   Login               ⠋ In Progress    ● Medium
+   1   Ship release        ✔ Done           ▼ Low

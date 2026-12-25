@@ -40,12 +40,14 @@ use crate::domain::version::Version;
 use crate::screens::components::confirm_dialog::ConfirmDialog;
 use crate::screens::{Action, UiContext};
 
+mod active_agent;
 mod keys;
 mod modes;
 mod popups;
 mod state;
 mod table;
 
+pub use active_agent::{ActiveAgentState, ActiveAgentTask};
 pub use modes::{FilterField, FilterState, MoveTaskState, TaskListMode};
 pub use state::{Filters, Selection, SortMode};
 pub use table::{DependencySummary, truncate_display};
@@ -60,6 +62,8 @@ pub struct TaskListView {
     mode: TaskListMode,
     /// Dependency summary of each task, keyed by task id.
     dependency_summaries: HashMap<i64, DependencySummary>,
+    /// Task currently implemented by an active agent session, if any.
+    active_agent: Option<ActiveAgentTask>,
 }
 
 impl TaskListView {
@@ -68,6 +72,7 @@ impl TaskListView {
             state: TaskListState::new(),
             mode: TaskListMode::Browsing,
             dependency_summaries: HashMap::new(),
+            active_agent: None,
         }
     }
 
@@ -142,6 +147,12 @@ impl TaskListView {
     /// indicator next to the task name. Missing ids show no indicator.
     pub fn set_dependency_summaries(&mut self, summaries: HashMap<i64, DependencySummary>) {
         self.dependency_summaries = summaries;
+    }
+
+    /// Task currently being implemented by an active agent session. The
+    /// indicator is shown only on that task's row; `None` hides it.
+    pub fn set_active_agent(&mut self, active_agent: Option<ActiveAgentTask>) {
+        self.active_agent = active_agent;
     }
 
     /// Handle a key press for the current mode.
@@ -233,10 +244,24 @@ impl TaskListView {
     pub fn render(&self, frame: &mut Frame, area: Rect, ui: &UiContext) {
         match &self.mode {
             TaskListMode::Browsing => {
-                table::render(&self.state, &self.dependency_summaries, frame, area, ui);
+                table::render(
+                    &self.state,
+                    &self.dependency_summaries,
+                    self.active_agent,
+                    frame,
+                    area,
+                    ui,
+                );
             }
             TaskListMode::ConfirmDelete(dialog) => {
-                table::render(&self.state, &self.dependency_summaries, frame, area, ui);
+                table::render(
+                    &self.state,
+                    &self.dependency_summaries,
+                    self.active_agent,
+                    frame,
+                    area,
+                    ui,
+                );
                 // Center the modal on the whole screen, not just on the table.
                 dialog.render(frame, frame.area(), ui);
             }

@@ -15,6 +15,7 @@ use crate::domain::error::AppError;
 use crate::paths::Paths;
 use crate::screens::components::agent::AgentRunState;
 use crate::screens::components::toast::{Severity, Toasts};
+use crate::screens::task_list_view::{ActiveAgentState, ActiveAgentTask};
 use crate::screens::{
     Action, Component, ProjectDashboard, ProjectForm, ProjectListScreen, Screen, TaskForm,
     VersionDashboard, VersionForm, VersionSummaryScreen,
@@ -530,6 +531,12 @@ impl App {
     }
 
     pub fn dispatch(&mut self, action: Action) -> Option<Action> {
+        let next = self.dispatch_action(action);
+        self.sync_active_agent_indicator();
+        next
+    }
+
+    fn dispatch_action(&mut self, action: Action) -> Option<Action> {
         // A real action supersedes the previous failure. Refresh is exempt: it
         // runs on a timer and must not hide an error the user has not read.
         if !matches!(action, Action::Refresh | Action::Noop | Action::Quit) {
@@ -706,6 +713,32 @@ impl App {
         }
     }
 
+    /// The indicator the task list shows for the run in flight. A turn that
+    /// already ended (waiting for a reply) is no longer being implemented, so
+    /// the badge disappears while the task shows its review status.
+    fn active_agent_task(&self) -> Option<ActiveAgentTask> {
+        let run = self.active_run.as_ref()?;
+        if !run.state.is_busy() {
+            return None;
+        }
+        let state = if run.state == AgentRunState::Cancelling {
+            ActiveAgentState::Stopping
+        } else {
+            ActiveAgentState::Working
+        };
+        Some(ActiveAgentTask {
+            task_id: run.task_id,
+            state,
+        })
+    }
+
+    /// Pushes the active run into the version dashboard's task list. Views
+    /// never consult the agent loop or the repository for this badge.
+    pub(crate) fn sync_active_agent_indicator(&mut self) {
+        let active = self.active_agent_task();
+        self.components.version_dashboard.set_active_agent(active);
+    }
+
     /// Applies a navigation, restoring the previous screen if it cannot load.
     fn navigate(&mut self, screen: Screen) {
         let previous = self.screen.clone();
@@ -763,7 +796,9 @@ impl App {
                 self.components
                     .version_dashboard
                     .set_ids(*project_id, *version_id);
-                self.components.version_dashboard.init()
+                self.components.version_dashboard.init()?;
+                self.sync_active_agent_indicator();
+                Ok(())
             }
             Screen::VersionForm {
                 project_id,
@@ -812,6 +847,7 @@ impl App {
                 self.components
                     .version_dashboard
                     .set_ids(*project_id, *version_id);
+                self.sync_active_agent_indicator();
                 &mut self.components.version_dashboard
             }
             Screen::VersionForm {
