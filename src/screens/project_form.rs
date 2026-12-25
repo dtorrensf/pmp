@@ -19,6 +19,11 @@ use crate::screens::components::form::{
 use crate::screens::components::keys::{ctrl, key, key_press};
 use crate::screens::{Action, Component, Screen, UiContext};
 
+/// Fields in tab and visual order.
+const NAME: u8 = 0;
+const WORKING_DIR: u8 = 1;
+const DESCRIPTION: u8 = 2;
+
 pub struct ProjectForm {
     repo: Arc<dyn Repository>,
     project_id: Option<i64>,
@@ -48,7 +53,7 @@ impl ProjectForm {
             description: TextArea::default(),
             working_dir: String::new(),
             default_working_dir: None,
-            active_field: 0,
+            active_field: NAME,
             return_to: Screen::ProjectList,
         }
     }
@@ -113,13 +118,13 @@ impl ProjectForm {
 }
 
 impl ProjectForm {
-    /// Routes an editing key to the active field (name, description or
-    /// working directory).
+    /// Routes an editing key to the active field (name, working directory or
+    /// description).
     fn handle_field_key(&mut self, code: KeyCode) {
         let target = match self.active_field {
-            0 => TextTarget::Line(&mut self.name),
-            1 => TextTarget::Area(&mut self.description),
-            _ => TextTarget::Line(&mut self.working_dir),
+            NAME => TextTarget::Line(&mut self.name),
+            WORKING_DIR => TextTarget::Line(&mut self.working_dir),
+            _ => TextTarget::Area(&mut self.description),
         };
         handle_text_keys(target, code);
     }
@@ -140,7 +145,7 @@ impl Component for ProjectForm {
             self.description = TextArea::default();
             self.working_dir = self.default_working_dir.clone().unwrap_or_default();
         }
-        self.active_field = 0;
+        self.active_field = NAME;
         Ok(())
     }
 
@@ -186,9 +191,8 @@ impl Component for ProjectForm {
             .direction(Direction::Vertical)
             .constraints([
                 Constraint::Length(3),
-                Constraint::Length(7),
                 Constraint::Length(3),
-                Constraint::Min(0),
+                Constraint::Min(5),
             ])
             .split(inner);
 
@@ -197,39 +201,39 @@ impl Component for ProjectForm {
             chunks[0],
             "Name *",
             &self.name,
-            self.active_field == 0,
+            self.active_field == NAME,
+            None,
+            ui,
+        );
+
+        render_field(
+            frame,
+            chunks[1],
+            "Working dir",
+            &self.working_dir,
+            self.active_field == WORKING_DIR,
             None,
             ui,
         );
 
         render_description_field(
             frame,
-            chunks[1],
+            chunks[2],
             "Description",
             &self.description,
-            self.active_field == 1,
-            ui,
-        );
-
-        render_field(
-            frame,
-            chunks[2],
-            "Working dir",
-            &self.working_dir,
-            self.active_field == 2,
-            None,
+            self.active_field == DESCRIPTION,
             ui,
         );
 
         match self.active_field {
-            0 => {
+            NAME => {
                 let x = field_cursor_x(chunks[0], &self.name);
                 let y = chunks[0].y + 1;
                 frame.set_cursor_position((x, y));
             }
-            2 => {
-                let x = field_cursor_x(chunks[2], &self.working_dir);
-                let y = chunks[2].y + 1;
+            WORKING_DIR => {
+                let x = field_cursor_x(chunks[1], &self.working_dir);
+                let y = chunks[1].y + 1;
                 frame.set_cursor_position((x, y));
             }
             _ => {}
@@ -286,7 +290,7 @@ mod tests {
         form.handle_event(&char_event('A'));
         form.init().unwrap();
         assert!(form.name.is_empty());
-        assert_eq!(form.active_field, 0);
+        assert_eq!(form.active_field, NAME);
     }
 
     #[test]
@@ -359,11 +363,10 @@ mod tests {
     }
 
     #[test]
-    fn typing_in_the_third_field_edits_the_working_dir() {
+    fn typing_in_the_second_field_edits_the_working_dir() {
         let mut form = form_for_create();
         form.handle_event(&key_event(KeyCode::Tab));
-        form.handle_event(&key_event(KeyCode::Tab));
-        assert_eq!(form.active_field, 2);
+        assert_eq!(form.active_field, WORKING_DIR);
         for c in "/tmp/repo".chars() {
             form.handle_event(&char_event(c));
         }
@@ -375,6 +378,19 @@ mod tests {
             action,
             Some(Action::SaveProject { working_dir, .. }) if working_dir == "/tmp/repo"
         ));
+    }
+
+    #[test]
+    fn typing_in_the_third_field_edits_the_description() {
+        let mut form = form_for_create();
+        form.handle_event(&key_event(KeyCode::Tab));
+        form.handle_event(&key_event(KeyCode::Tab));
+        assert_eq!(form.active_field, DESCRIPTION);
+        for c in "Long description".chars() {
+            form.handle_event(&char_event(c));
+        }
+        assert_eq!(form.description.lines().join("\n"), "Long description");
+        assert_eq!(form.working_dir, "");
     }
 
     #[test]
@@ -455,13 +471,13 @@ mod tests {
     #[test]
     fn tab_switches_active_field() {
         let mut form = form_for_create();
-        assert_eq!(form.active_field, 0);
+        assert_eq!(form.active_field, NAME);
         form.handle_event(&key_event(KeyCode::Tab));
-        assert_eq!(form.active_field, 1);
+        assert_eq!(form.active_field, WORKING_DIR);
         form.handle_event(&key_event(KeyCode::Tab));
-        assert_eq!(form.active_field, 2);
+        assert_eq!(form.active_field, DESCRIPTION);
         form.handle_event(&key_event(KeyCode::Tab));
-        assert_eq!(form.active_field, 0);
+        assert_eq!(form.active_field, NAME);
     }
 
     #[test]
@@ -472,7 +488,10 @@ mod tests {
         form.handle_event(&key_event(KeyCode::Tab));
         form.handle_event(&char_event('B'));
         assert_eq!(form.name, "A");
-        assert_eq!(form.description.lines().join("\n"), "B");
+        assert_eq!(form.working_dir, "B");
+        form.handle_event(&key_event(KeyCode::Tab));
+        form.handle_event(&char_event('C'));
+        assert_eq!(form.description.lines().join("\n"), "C");
     }
 
     #[test]
@@ -505,6 +524,39 @@ mod tests {
     }
 
     #[test]
+    fn fields_render_in_visual_order_with_description_taking_remaining_height() {
+        let form = form_for_create();
+        let short = render_to_string(&form, 60, 20);
+        let short_lines: Vec<&str> = short.lines().collect();
+        let name_row = short_lines
+            .iter()
+            .position(|line| line.contains("Name *"))
+            .expect("Name rendered");
+        let working_row = short_lines
+            .iter()
+            .position(|line| line.contains("Working dir"))
+            .expect("Working dir rendered");
+        let description_row = short_lines
+            .iter()
+            .position(|line| line.contains("Description"))
+            .expect("Description rendered");
+        assert!(name_row < working_row, "{short}");
+        assert!(working_row < description_row, "{short}");
+        assert!(short_lines[short_lines.len() - 2].contains('└'), "{short}");
+
+        let tall = render_to_string(&form, 60, 40);
+        let tall_lines: Vec<&str> = tall.lines().collect();
+        let tall_description_row = tall_lines
+            .iter()
+            .position(|line| line.contains("Description"))
+            .expect("Description rendered");
+        assert_eq!(description_row, tall_description_row);
+        let short_description_height = short_lines.len() - 2 - description_row;
+        let tall_description_height = tall_lines.len() - 2 - tall_description_row;
+        assert_eq!(tall_description_height, short_description_height + 20);
+    }
+
+    #[test]
     fn project_form_default_snapshot() {
         let form = form_for_create();
         insta::assert_snapshot!(render_to_string(&form, 60, 20));
@@ -523,6 +575,10 @@ mod tests {
         form.handle_event(&char_event('e'));
         form.handle_event(&char_event('c'));
         form.handle_event(&char_event('t'));
+        form.handle_event(&key_event(KeyCode::Tab));
+        for c in "/tmp/my-project".chars() {
+            form.handle_event(&char_event(c));
+        }
         form.handle_event(&key_event(KeyCode::Tab));
         form.handle_event(&char_event('A'));
         form.handle_event(&char_event(' '));

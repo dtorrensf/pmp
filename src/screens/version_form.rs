@@ -22,10 +22,10 @@ use crate::screens::components::form::{
 use crate::screens::components::keys::{ctrl, key, key_press};
 use crate::screens::{Action, Component, Screen, UiContext};
 
-/// Fields in tab order.
+/// Fields in tab and visual order.
 const NAME: u8 = 0;
-const DESCRIPTION: u8 = 1;
-const STATUS: u8 = 2;
+const STATUS: u8 = 1;
+const DESCRIPTION: u8 = 2;
 
 pub struct VersionForm {
     repo: Arc<dyn Repository>,
@@ -202,9 +202,8 @@ impl Component for VersionForm {
             .direction(Direction::Vertical)
             .constraints([
                 Constraint::Length(3),
-                Constraint::Length(7),
                 Constraint::Length(3),
-                Constraint::Min(0),
+                Constraint::Min(5),
             ])
             .split(inner);
 
@@ -218,21 +217,21 @@ impl Component for VersionForm {
             ui,
         );
 
-        render_description_field(
-            frame,
-            chunks[1],
-            "Description",
-            &self.description,
-            self.active_field == DESCRIPTION,
-            ui,
-        );
-
         render_readonly_field(
             frame,
-            chunks[2],
+            chunks[1],
             "Status",
             self.status.label(),
             self.active_field == STATUS,
+            ui,
+        );
+
+        render_description_field(
+            frame,
+            chunks[2],
+            "Description",
+            &self.description,
+            self.active_field == DESCRIPTION,
             ui,
         );
 
@@ -321,9 +320,9 @@ mod tests {
     fn tab_rotates_through_all_three_fields() {
         let mut form = form_for_create();
         form.handle_event(&key_event(KeyCode::Tab));
-        assert_eq!(form.active_field, DESCRIPTION);
-        form.handle_event(&key_event(KeyCode::Tab));
         assert_eq!(form.active_field, STATUS);
+        form.handle_event(&key_event(KeyCode::Tab));
+        assert_eq!(form.active_field, DESCRIPTION);
         form.handle_event(&key_event(KeyCode::Tab));
         assert_eq!(form.active_field, NAME);
     }
@@ -353,6 +352,22 @@ mod tests {
         form.active_field = STATUS;
         form.handle_event(&char_event(' '));
         assert_eq!(form.status, VersionStatus::Open);
+    }
+
+    #[test]
+    fn arrows_and_space_only_change_status_when_status_is_active() {
+        let mut form = form_for_create();
+        assert_eq!(form.active_field, NAME);
+        form.handle_event(&key_event(KeyCode::Right));
+        form.handle_event(&key_event(KeyCode::Left));
+        form.handle_event(&char_event(' '));
+        assert_eq!(form.status, VersionStatus::Backlog);
+
+        form.active_field = DESCRIPTION;
+        form.handle_event(&key_event(KeyCode::Right));
+        form.handle_event(&key_event(KeyCode::Left));
+        form.handle_event(&char_event(' '));
+        assert_eq!(form.status, VersionStatus::Backlog);
     }
 
     #[test]
@@ -463,6 +478,39 @@ mod tests {
     }
 
     #[test]
+    fn fields_render_in_visual_order_with_description_taking_remaining_height() {
+        let form = form_for_create();
+        let short = render_to_string(&form, 60, 20);
+        let short_lines: Vec<&str> = short.lines().collect();
+        let name_row = short_lines
+            .iter()
+            .position(|line| line.contains("Name *"))
+            .expect("Name rendered");
+        let status_row = short_lines
+            .iter()
+            .position(|line| line.contains("Status"))
+            .expect("Status rendered");
+        let description_row = short_lines
+            .iter()
+            .position(|line| line.contains("Description"))
+            .expect("Description rendered");
+        assert!(name_row < status_row, "{short}");
+        assert!(status_row < description_row, "{short}");
+        assert!(short_lines[short_lines.len() - 2].contains('└'), "{short}");
+
+        let tall = render_to_string(&form, 60, 40);
+        let tall_lines: Vec<&str> = tall.lines().collect();
+        let tall_description_row = tall_lines
+            .iter()
+            .position(|line| line.contains("Description"))
+            .expect("Description rendered");
+        assert_eq!(description_row, tall_description_row);
+        let short_description_height = short_lines.len() - 2 - description_row;
+        let tall_description_height = tall_lines.len() - 2 - tall_description_row;
+        assert_eq!(tall_description_height, short_description_height + 20);
+    }
+
+    #[test]
     fn version_form_default_snapshot() {
         let form = form_for_create();
         insta::assert_snapshot!(render_to_string(&form, 60, 20));
@@ -473,11 +521,11 @@ mod tests {
         let mut form = form_for_create();
         form.handle_event(&char_event('!'));
         form.handle_event(&key_event(KeyCode::Tab));
+        form.handle_event(&key_event(KeyCode::Right));
+        form.handle_event(&key_event(KeyCode::Tab));
         for c in "First cut".chars() {
             form.handle_event(&char_event(c));
         }
-        form.handle_event(&key_event(KeyCode::Tab));
-        form.handle_event(&key_event(KeyCode::Right));
         insta::assert_snapshot!(render_to_string(&form, 60, 20));
     }
 

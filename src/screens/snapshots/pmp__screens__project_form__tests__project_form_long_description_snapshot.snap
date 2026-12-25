@@ -6,19 +6,19 @@ expression: "render_to_string(&form, 40, 20)"
 │┌Name *──────────────────────────────┐│
 ││ Alpha                              ││
 │└────────────────────────────────────┘│
+│┌Working dir─────────────────────────┐│
+││                                    ││
+│└────────────────────────────────────┘│
 │┌Description─────────────────────────┐│
 ││ alpha bravo charlie delta echo     ││
 ││ foxtrot golf hotel india juliet    ││
 ││ kilo lima mike november oscar papa ││
 ││  quebec romeo sierra tango uniform ││
 ││  victor whiskey xray yankee zulu   ││
-│└────────────────────────────────────┘│
-│┌Working dir─────────────────────────┐│
+││                                    ││
+││                                    ││
+││                                    ││
+││                                    ││
 ││                                    ││
 │└────────────────────────────────────┘│
-│                                      │
-│                                      │
-│                                      │
-│                                      │
-│                                      │
 └──────────────────────────────────────┘
