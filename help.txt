@@ -50,7 +50,8 @@ Sending a task to an agent:
        returns to the live session);
        i focuses the composer and Enter sends a follow-up (queued while the
        agent works), o keeps an idle wait open, Ctrl+x cancels the turn,
-       Ctrl+d closes the session (also from the status strip), Esc returns and
+       Ctrl+d closes the session (also from the status strip), E opens the
+       visible run's worktree in the external editor, Esc returns and
        keeps the draft. An idle session closes after 120 s by default
        ([agent] idle_timeout_secs; 0 disables it), paused while you type;
        starting another task then asks before closing it. The session stays
@@ -95,8 +96,8 @@ MCP 1.0 contract (pmp mcp):
   docs/MCP-1.0.md. `pmp mcp --help` lists flags.
 
 Configuration:
-  ~/.config/pmp/config.toml   Theme, timeouts, logging, database, MCP and
-                              [agents.<name>] ACP agent profiles
+  ~/.config/pmp/config.toml   Theme, timeouts, logging, database, MCP, external
+                              editor and [agents.<name>] ACP agent profiles
                               (command, args, env-secrets); `pmp config`, `pmp agents`
   ~/.config/pmp/theme.toml    Legacy palette file (still honored)
   ~/.local/share/pmp/logs     Structured JSON logs (pmp.log, rotates at 4 MiB)
@@ -114,6 +115,8 @@ Environment (wins over the files):
   PMP_MCP_TIMEOUT_SECS  Deadline for one MCP repository operation
   PMP_LOG          Log level: trace, debug, info, warn, error
   PMP_LOG_FILE     Log file name (relative to the logs directory)
+  PMP_EDITOR       External editor command (wins over [editor] in config.toml;
+                   falls back to $VISUAL, then $EDITOR; no desktop fallback)
   XDG_CONFIG_HOME  Config directory base
   PMP_DATA_DIR     Complete data directory (default: platform data dir/pmp)
   XDG_DATA_HOME    Data directory base (Linux fallback when PMP_DATA_DIR is unset)

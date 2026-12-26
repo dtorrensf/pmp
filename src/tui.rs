@@ -27,6 +27,7 @@ use crate::app::App;
 use crate::app::agents::AgentRequest;
 use crate::app::assistant::AssistantRequest;
 use crate::config::{AppearanceConfig, Config};
+use crate::editor;
 use crate::screens::components::agent;
 use crate::screens::components::glyphs::Glyphs;
 use crate::screens::components::help;
@@ -88,6 +89,53 @@ fn restore_terminal_on(out: &mut impl Write) {
     let _ = out.execute(cursor::Show);
 }
 
+/// Restores the normal terminal before running an external editor. Errors are
+/// returned so the loop can report them, and the terminal is best-effort
+/// restored to a usable state on failure.
+fn suspend_terminal() -> anyhow::Result<()> {
+    let result = (|| -> anyhow::Result<()> {
+        disable_raw_mode().context("disable raw mode")?;
+        let mut stdout = io::stdout();
+        stdout
+            .execute(LeaveAlternateScreen)
+            .context("leave alternate screen")?;
+        if TITLE_PUSHED.swap(false, Ordering::Relaxed) {
+            stdout
+                .write_all(POP_TITLE)
+                .context("restore window title")?;
+        }
+        stdout.execute(cursor::Show).context("show cursor")?;
+        stdout.flush().context("flush terminal")?;
+        Ok(())
+    })();
+    if result.is_err() {
+        restore_terminal();
+    }
+    result
+}
+
+/// Re-enters the TUI terminal after the external editor exits. A failure is
+/// cleaned up best-effort so the caller can abort and drop the terminal guard
+/// without leaving a corrupted terminal behind.
+fn resume_terminal() -> anyhow::Result<()> {
+    let result = (|| -> anyhow::Result<()> {
+        enable_raw_mode().context("enable raw mode")?;
+        let mut stdout = io::stdout();
+        stdout
+            .execute(EnterAlternateScreen)
+            .context("enter alternate screen")?;
+        stdout.execute(cursor::Hide).context("hide cursor")?;
+        stdout.write_all(PUSH_TITLE).context("save window title")?;
+        stdout.flush().context("flush terminal")?;
+        TITLE_PUSHED.store(true, Ordering::Relaxed);
+        Ok(())
+    })();
+    if result.is_err() {
+        restore_terminal();
+    }
+    result
+}
+
 /// Installs the terminal changes on construction and undoes them on drop, so a
 /// panic or an early error can never leave the user in raw mode with an
 /// alternate screen and a hidden cursor.
@@ -128,6 +176,7 @@ pub async fn run(mut app: App, config: &Config) -> anyhow::Result<()> {
     // The resolved profiles are part of the composition root; screens and the
     // loop never read the environment or the configuration file themselves.
     app.set_agent_profiles(config.agents.clone());
+    app.set_editor_config(config.editor.clone());
     app.set_agent_idle_timeout(config.agent.idle_timeout);
     let _cancel_update_check = CancelUpdateCheckOnDrop(app.update_check_cancel_handle());
     install_panic_hook();
@@ -312,6 +361,9 @@ where
                 }
             }
         }
+        if let Some(directory) = app.take_editor_request() {
+            open_in_editor(app, terminal, events, &directory).await?;
+        }
         if let Some(session) = app.take_cancel_request()
             && let Err(error) = sessions.cancel(&session).await
         {
@@ -380,6 +432,46 @@ where
             start_form_assistant(app, sessions, request).await;
         }
     }
+    Ok(())
+}
+
+/// Suspends the TUI terminal, runs the external editor and waits for it, then
+/// re-enters the TUI and forces a full redraw. Terminal state is restored even
+/// when the editor cannot start or exits with an error.
+async fn open_in_editor<B, E>(
+    app: &mut App,
+    terminal: &mut Terminal<B>,
+    events: &mut E,
+    directory: &std::path::Path,
+) -> anyhow::Result<()>
+where
+    B: Backend,
+    B::Error: Send + Sync + 'static,
+    E: EventSource,
+{
+    let editor_config = app.editor_config().clone();
+    let mut failure = None;
+    match events.suspend_terminal() {
+        Ok(()) => {
+            if let Err(error) = editor::open_directory(&editor_config, directory) {
+                failure = Some(error.to_string());
+            }
+        }
+        Err(error) => {
+            failure = Some(format!(
+                "Cannot suspend the terminal to open the editor: {error}"
+            ));
+        }
+    }
+    if let Err(error) = events.resume_terminal() {
+        return Err(error).context("resume the terminal after the external editor");
+    }
+    if let Some(message) = failure {
+        app.editor_failed(message);
+    }
+    terminal
+        .clear()
+        .context("redraw the terminal after the external editor")?;
     Ok(())
 }
 
@@ -604,7 +696,7 @@ mod tests {
     use ratatui::backend::TestBackend;
 
     use crate::acp::sim::{self, SimOptions};
-    use crate::config::AgentProfile;
+    use crate::config::{AgentProfile, EditorConfig};
     use crate::db::repository::{NoteRepository, ProjectRepository, RunRepository, TaskRepository};
     use crate::db::stub::StubRepository;
     use crate::domain::agent_run::AgentRunStatus;
@@ -812,7 +904,7 @@ mod tests {
             working_dir: String::new(),
         });
 
-        let text = render_app_to_string(&mut app);
+        let text = render_app_to_string_at_size(&mut app, 160, 24);
         let lines: Vec<&str> = text.lines().collect();
         let footer = lines.last().unwrap();
         let toast_row = lines
@@ -1337,7 +1429,7 @@ mod tests {
     #[test]
     fn entry_footer_shows_context_keys() {
         let (_repo, mut app) = setup_app_with_project();
-        let text = render_app_to_string(&mut app);
+        let text = render_app_to_string_at_size(&mut app, 160, 24);
         let last_line = text.lines().last().unwrap();
         assert!(last_line.contains("Enter: Open"));
         assert!(last_line.contains("c: Create"));
@@ -1382,6 +1474,157 @@ mod tests {
         assert!(lines[0].contains("Projects"));
         assert!(lines.last().unwrap().contains("Enter: Open"));
         assert!(!lines[lines.len() - 2].contains("Enter: Open"));
+    }
+
+    /// Scripted event source that records the terminal suspend/resume calls
+    /// made around an external editor.
+    struct EditorEventSource {
+        events: Vec<TuiEvent>,
+        index: usize,
+        suspend: Arc<std::sync::atomic::AtomicUsize>,
+        resume: Arc<std::sync::atomic::AtomicUsize>,
+        fail_suspend: bool,
+    }
+
+    impl EditorEventSource {
+        fn new(events: Vec<Event>) -> Self {
+            Self {
+                events: events.into_iter().map(TuiEvent::Input).collect(),
+                index: 0,
+                suspend: Arc::new(std::sync::atomic::AtomicUsize::new(0)),
+                resume: Arc::new(std::sync::atomic::AtomicUsize::new(0)),
+                fail_suspend: false,
+            }
+        }
+    }
+
+    impl EventSource for EditorEventSource {
+        async fn next_event(&mut self) -> anyhow::Result<TuiEvent> {
+            if self.index < self.events.len() {
+                let event = self.events[self.index].clone();
+                self.index += 1;
+                return Ok(event);
+            }
+            Ok(TuiEvent::Tick)
+        }
+
+        fn suspend_terminal(&mut self) -> anyhow::Result<()> {
+            self.suspend.fetch_add(1, Ordering::SeqCst);
+            if self.fail_suspend {
+                anyhow::bail!("the terminal cannot be suspended");
+            }
+            Ok(())
+        }
+
+        fn resume_terminal(&mut self) -> anyhow::Result<()> {
+            self.resume.fetch_add(1, Ordering::SeqCst);
+            Ok(())
+        }
+    }
+
+    fn app_with_working_dir() -> (Arc<StubRepository>, App, tempfile::TempDir) {
+        let repo = Arc::new(StubRepository::default());
+        let dir = tempfile::tempdir().unwrap();
+        repo.create_project("Alpha", "", Some(dir.path().to_str().unwrap()))
+            .unwrap();
+        let mut app = App::new(repo.clone());
+        app.set_editor_config(EditorConfig {
+            command: Some("true".to_string()),
+            args: Vec::new(),
+        });
+        (repo, app, dir)
+    }
+
+    #[tokio::test]
+    async fn uppercase_e_suspends_runs_and_resumes_the_editor() {
+        let (_repo, mut app, _dir) = app_with_working_dir();
+        let mut source = EditorEventSource::new(vec![char_event('E'), char_event('q')]);
+        let stop = Arc::new(AtomicBool::new(false));
+        let backend = TestBackend::new(80, 24);
+        let mut terminal = Terminal::new(backend).unwrap();
+
+        run_loop(
+            &mut app,
+            &mut terminal,
+            &mut source,
+            &stop,
+            &UiContext::default(),
+            &mut test_sessions(),
+        )
+        .await
+        .unwrap();
+
+        assert_eq!(source.suspend.load(Ordering::SeqCst), 1);
+        assert_eq!(source.resume.load(Ordering::SeqCst), 1);
+        assert!(app.error().is_none(), "{:?}", app.error());
+    }
+
+    #[tokio::test]
+    async fn editor_failure_still_resumes_the_terminal_and_reports_the_error() {
+        let repo = Arc::new(StubRepository::default());
+        let dir = tempfile::tempdir().unwrap();
+        repo.create_project("Alpha", "", Some(dir.path().to_str().unwrap()))
+            .unwrap();
+        let mut app = App::new(repo);
+        app.set_editor_config(EditorConfig {
+            command: Some("pmp-editor-that-does-not-exist".to_string()),
+            args: Vec::new(),
+        });
+        let mut source = EditorEventSource::new(vec![char_event('E'), char_event('q')]);
+        let stop = Arc::new(AtomicBool::new(false));
+        let backend = TestBackend::new(80, 24);
+        let mut terminal = Terminal::new(backend).unwrap();
+
+        run_loop(
+            &mut app,
+            &mut terminal,
+            &mut source,
+            &stop,
+            &UiContext::default(),
+            &mut test_sessions(),
+        )
+        .await
+        .unwrap();
+
+        assert_eq!(source.suspend.load(Ordering::SeqCst), 1);
+        assert_eq!(source.resume.load(Ordering::SeqCst), 1);
+        assert!(
+            app.error()
+                .unwrap()
+                .to_lowercase()
+                .contains("cannot launch editor"),
+            "{:?}",
+            app.error()
+        );
+    }
+
+    #[tokio::test]
+    async fn suspend_failure_does_not_spawn_the_editor_and_still_resumes() {
+        let (_repo, mut app, _dir) = app_with_working_dir();
+        let mut source = EditorEventSource::new(vec![char_event('E'), char_event('q')]);
+        source.fail_suspend = true;
+        let stop = Arc::new(AtomicBool::new(false));
+        let backend = TestBackend::new(80, 24);
+        let mut terminal = Terminal::new(backend).unwrap();
+
+        run_loop(
+            &mut app,
+            &mut terminal,
+            &mut source,
+            &stop,
+            &UiContext::default(),
+            &mut test_sessions(),
+        )
+        .await
+        .unwrap();
+
+        assert_eq!(source.suspend.load(Ordering::SeqCst), 1);
+        assert_eq!(source.resume.load(Ordering::SeqCst), 1);
+        assert!(
+            app.error().unwrap().contains("Cannot suspend the terminal"),
+            "{:?}",
+            app.error()
+        );
     }
 
     fn render_app_to_string(app: &mut App) -> String {

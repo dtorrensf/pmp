@@ -5,7 +5,7 @@
 use std::sync::Arc;
 use std::time::Duration;
 
-use crossterm::event::{Event, KeyCode, KeyEvent};
+use crossterm::event::{Event, KeyCode, KeyEvent, KeyModifiers};
 use ratatui::{
     Frame,
     layout::Rect,
@@ -68,6 +68,7 @@ impl VersionDashboard {
         (key(KeyCode::Char('a')), "Agents"),
         (key(KeyCode::Char('s')), "Summary"),
         (key(KeyCode::Char('e')), "Export"),
+        (key(KeyCode::Char('E')), "Editor"),
         (key(KeyCode::Char('c')), "New"),
         (key(KeyCode::Esc), "Back"),
         (key(KeyCode::Char('q')), "Quit"),
@@ -240,7 +241,7 @@ impl Component for VersionDashboard {
         help::sections(self.keybindings(), |label| match label {
             "Down" | "Up" => help::NAVIGATION,
             "New" | "Edit" | "Cycle" | "Delete" | "Filter" | "Clear filters" | "Sort" | "Move"
-            | "Implement" | "Agents" => help::TASKS,
+            | "Implement" | "Agents" | "Editor" => help::TASKS,
             "Summary" | "Export" => help::VERSIONS,
             _ => help::APPLICATION,
         })
@@ -255,7 +256,7 @@ impl Component for VersionDashboard {
     }
 
     fn handle_event(&mut self, event: &Event) -> Option<Action> {
-        let code = key_press(event)?.0;
+        let (code, modifiers) = key_press(event)?;
         if code == KeyCode::Char('q') {
             return Some(Action::Quit);
         }
@@ -300,6 +301,16 @@ impl Component for VersionDashboard {
                         return Some(Action::ExportVersionSummary { summary_id });
                     }
                     return None;
+                }
+                KeyCode::Char('E')
+                    if matches!(modifiers, KeyModifiers::NONE | KeyModifiers::SHIFT) =>
+                {
+                    return self
+                        .view
+                        .tasks()
+                        .get(self.view.selected())
+                        .and_then(|task| task.id)
+                        .map(|task_id| Action::OpenTaskWorktreeOrProject { task_id });
                 }
                 KeyCode::Esc | KeyCode::Backspace => {
                     return Some(Action::Navigate(Screen::ProjectDashboard {
@@ -479,6 +490,7 @@ mod tests {
                 (KeyCode::Char('a'), "Agents"),
                 (KeyCode::Char('s'), "Summary"),
                 (KeyCode::Char('e'), "Export"),
+                (KeyCode::Char('E'), "Editor"),
                 (KeyCode::Char('c'), "New"),
                 (KeyCode::Esc, "Back"),
                 (KeyCode::Char('q'), "Quit"),
@@ -770,6 +782,15 @@ mod tests {
         let task_id = screen.tasks()[1].id.unwrap();
         let action = screen.handle_event(&key_event(KeyCode::Char('a')));
         assert_eq!(action, Some(Action::OpenAgentPanel { task_id }));
+    }
+
+    #[test]
+    fn uppercase_e_emits_open_task_worktree_for_the_selected_task() {
+        let (_repo, mut screen, _project_id) = setup_with_tasks();
+        screen.view.set_selected(1);
+        let task_id = screen.tasks()[1].id.unwrap();
+        let action = screen.handle_event(&key_event(KeyCode::Char('E')));
+        assert_eq!(action, Some(Action::OpenTaskWorktreeOrProject { task_id }));
     }
 
     #[test]

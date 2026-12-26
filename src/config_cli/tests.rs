@@ -53,6 +53,8 @@ fn list_shows_defaults_and_their_layer() {
         "database.busy_timeout_ms = 2000 (default)",
         "database.retry_attempts = 5 (default)",
         "mcp.timeout_secs = 30 (default)",
+        "editor.command = (not configured) (default)",
+        "editor.args = (none) (default)",
         "logging.level = warn (default)",
         "logging.file = pmp.log (default)",
         "agents.profiles = none configured (default)",
@@ -232,6 +234,11 @@ fn set_rejects_invalid_values_and_writes_nothing() {
         (&["set", "database.retry_attempts", "0"], "between 1 and"),
         (&["set", "mcp.timeout_secs", "-1"], "positive integer"),
         (
+            &["set", "editor.command", "   "],
+            "editor command cannot be empty",
+        ),
+        (&["set", "editor.args", "nvim"], "TOML array of strings"),
+        (
             &["set", "database.busy_timeout_ms", "0"],
             "positive integer",
         ),
@@ -302,6 +309,112 @@ fn set_agent_profile_command_args_and_model_round_trip() {
     );
     let get = run(&config_file, &["get", "agents.sim"], &[]);
     assert!(get.stdout.contains("agents.sim.model = (agent default)"));
+}
+
+#[test]
+fn editor_settings_round_trip_through_set_get_and_reset() {
+    let (_dir, config_file) = sandbox();
+
+    assert_eq!(
+        run(&config_file, &["set", "editor.command", "nvim"], &[]).code,
+        0
+    );
+    let outcome = run(
+        &config_file,
+        &["set", "editor.args", "[\"--wait\", \"-f\"]"],
+        &[],
+    );
+    assert_eq!(outcome.code, 0, "{outcome:?}");
+
+    let text = read(&config_file);
+    assert!(text.contains("[editor]"), "{text}");
+    assert!(text.contains("command = \"nvim\""), "{text}");
+    assert!(text.contains("args = [\"--wait\", \"-f\"]"), "{text}");
+
+    let get = run(&config_file, &["get", "editor"], &[]);
+    assert!(
+        get.stdout.contains("editor.command = nvim (config.toml)"),
+        "{}",
+        get.stdout
+    );
+    assert!(
+        get.stdout.contains("editor.args = --wait -f (config.toml)"),
+        "{}",
+        get.stdout
+    );
+
+    let reset = run(&config_file, &["reset", "editor"], &[]);
+    assert_eq!(reset.code, 0, "{reset:?}");
+    assert!(!read(&config_file).contains("[editor]"));
+    let get = run(&config_file, &["get", "editor.command"], &[]);
+    assert_eq!(get.stdout, "editor.command = (not configured) (default)\n");
+}
+
+#[test]
+fn editor_effective_value_and_source_follow_the_documented_precedence() {
+    let (_dir, config_file) = sandbox();
+    write(
+        &config_file,
+        "[editor]\ncommand = \"config-ed\"\nargs = [\"--wait\"]\n",
+    );
+
+    let from_config = run(
+        &config_file,
+        &["get", "editor"],
+        &[("VISUAL", "visual-ed"), ("EDITOR", "editor-ed")],
+    );
+    assert!(
+        from_config
+            .stdout
+            .contains("editor.command = config-ed (config.toml)"),
+        "{}",
+        from_config.stdout
+    );
+    assert!(
+        from_config
+            .stdout
+            .contains("editor.args = --wait (config.toml)"),
+        "{}",
+        from_config.stdout
+    );
+
+    let pmp = run(
+        &config_file,
+        &["get", "editor"],
+        &[("PMP_EDITOR", "code --wait"), ("VISUAL", "visual-ed")],
+    );
+    assert!(
+        pmp.stdout
+            .contains("editor.command = code (environment (PMP_EDITOR))"),
+        "{}",
+        pmp.stdout
+    );
+    assert!(
+        pmp.stdout
+            .contains("editor.args = --wait (environment (PMP_EDITOR))"),
+        "{}",
+        pmp.stdout
+    );
+
+    let (_dir2, empty_config) = sandbox();
+    let visual = run(
+        &empty_config,
+        &["get", "editor.command"],
+        &[("VISUAL", "visual-ed"), ("EDITOR", "editor-ed")],
+    );
+    assert_eq!(
+        visual.stdout,
+        "editor.command = visual-ed (environment (VISUAL))\n"
+    );
+    let editor = run(
+        &empty_config,
+        &["get", "editor.command"],
+        &[("EDITOR", "editor-ed")],
+    );
+    assert_eq!(
+        editor.stdout,
+        "editor.command = editor-ed (environment (EDITOR))\n"
+    );
 }
 
 #[test]
@@ -416,6 +529,8 @@ fn the_embedded_help_lists_every_subcommand_and_settable_key() {
         "appearance.tokens.<token>",
         "database.retry_attempts",
         "mcp.timeout_secs",
+        "editor.command",
+        "editor.args",
         "logging.level",
         "agents.<name>.command",
     ] {

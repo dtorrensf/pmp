@@ -230,6 +230,18 @@ pub(crate) trait EventSource {
     /// Sets the terminal window title. Does nothing by default, so a scripted
     /// source never writes escape codes to a real terminal.
     fn set_title(&mut self, _title: &str) {}
+
+    /// Stops reading terminal input and restores the normal terminal before an
+    /// external editor runs. Scripted sources keep the default no-op.
+    fn suspend_terminal(&mut self) -> anyhow::Result<()> {
+        Ok(())
+    }
+
+    /// Re-enters the interactive terminal and restarts input after the external
+    /// editor exits. Scripted sources keep the default no-op.
+    fn resume_terminal(&mut self) -> anyhow::Result<()> {
+        Ok(())
+    }
 }
 
 /// The real event source: one channel fed by the terminal input thread, the
@@ -306,6 +318,21 @@ impl EventSource for TuiEvents {
     fn set_title(&mut self, title: &str) {
         // Terminals that do not support the sequence ignore it.
         let _ = std::io::stdout().execute(SetTitle(title));
+    }
+
+    fn suspend_terminal(&mut self) -> anyhow::Result<()> {
+        // Stop the blocking input reader before giving the terminal away.
+        self.input = None;
+        crate::tui::suspend_terminal()
+    }
+
+    fn resume_terminal(&mut self) -> anyhow::Result<()> {
+        crate::tui::resume_terminal()?;
+        let input = InputThread::start(self.sender.clone())
+            .map_err(|error| anyhow::anyhow!("restart terminal input: {error}"))?;
+        self.input_failed = Some(Arc::clone(&input.failed));
+        self.input = Some(input);
+        Ok(())
     }
 }
 

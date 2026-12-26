@@ -20,6 +20,8 @@ Settable keys:
   database.retry_base_delay_ms       positive integer
   database.retry_max_delay_ms        positive integer
   mcp.timeout_secs                   positive integer
+  editor.command                     non-empty executable or path
+  editor.args                        TOML array, e.g. '["--wait"]'
   logging.level                      trace | debug | info | warn | error
   logging.file                       file name, or "" to disable
   agents.<name>.command              non-empty command
@@ -28,6 +30,11 @@ Settable keys:
 
 Environment variables win over the file. `list` and `get` show the layer
 that produced each value (default, config.toml, theme.toml or environment).
+
+Editor command precedence: PMP_EDITOR, then [editor] command in config.toml,
+then $VISUAL, then $EDITOR. Environment editor values may include arguments,
+for example PMP_EDITOR="code --wait". There is no desktop-launcher fallback:
+when none is set, E shows an explicit configuration error.
 
 Agent profile env tables contain secrets: they are hidden from `get`/`list`
 and cannot be edited here. Edit config.toml directly for those.

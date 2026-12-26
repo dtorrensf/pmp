@@ -22,6 +22,7 @@ See also: [MCP contract](MCP-1.0.md) · [Migration from 0.6.x](MIGRATION-1.0.md)
   - [What PMP sends an agent (ACP)](#what-pmp-sends-an-agent-acp)
   - [Permissions](#permissions)
   - [Agent runs](#agent-runs)
+- [External editor (`E`)](#external-editor-e)
 - [`pmp doctor`](#pmp-doctor)
 - [Shared database and locking](#shared-database-and-locking)
 - [Legacy `theme.toml`](#legacy-themetoml)
@@ -77,6 +78,10 @@ retry_max_delay_ms = 250 # backoff ceiling; >0
 [mcp]
 timeout_secs = 30        # deadline for ONE MCP repository operation; >0
 
+[editor]                 # external editor for the TUI E shortcut
+command = "nvim"         # executable or path; optional args array
+args = ["-f"]            # optional; passed before the directory
+
 [agent]
 idle_timeout_secs = 120  # close a finished session after this idle time; 0 = off
 
@@ -106,6 +111,8 @@ model = "sonnet-4.5"             # optional default model
 | `database.retry_base_delay_ms` | u64 | `10` | `0` → default. `PMP_DB_RETRY_BASE_DELAY_MS`. |
 | `database.retry_max_delay_ms` | u64 | `250` | `0` → default. `PMP_DB_RETRY_MAX_DELAY_MS`. |
 | `mcp.timeout_secs` | u64 | `30` | `0` → default. `PMP_MCP_TIMEOUT_SECS`. |
+| `editor.command` | string | — | External editor executable or path. Resolution: `PMP_EDITOR`, then `[editor]`, then `$VISUAL`, then `$EDITOR`; no desktop-launcher fallback. |
+| `editor.args` | string[] | `[]` | Arguments passed before the target directory; the directory is always the final argument (no shell). |
 | `agent.idle_timeout_secs` | u64 | `120` | Auto-close of a session waiting for a reply; `0` disables it. `PMP_AGENT_IDLE_TIMEOUT_SECS`. |
 | `logging.level` | string | `warn` | `trace/debug/info/warn/error`, case-insensitive, trimmed; invalid → keep previous. `PMP_LOG`. |
 | `logging.file` | string | `pmp.log` | empty → no file logging; `PMP_LOG_FILE`. |
@@ -154,6 +161,9 @@ each value: `default`, `config.toml`, `theme.toml`, `environment`.
 | `PMP_DB_RETRY_BASE_DELAY_MS` | `database.retry_base_delay_ms` | invalid → keep. |
 | `PMP_DB_RETRY_MAX_DELAY_MS` | `database.retry_max_delay_ms` | invalid → keep. |
 | `PMP_MCP_TIMEOUT_SECS` | `mcp.timeout_secs` | positive int, invalid → keep. |
+| `PMP_EDITOR` | editor command | wins over `[editor]`; may include arguments (e.g. `code --wait`). Falls back to `$VISUAL`, then `$EDITOR`. |
+| `VISUAL` | editor fallback | used after `[editor]` when `PMP_EDITOR` is unset. |
+| `EDITOR` | editor fallback | used after `VISUAL`. |
 | `PMP_AGENT_IDLE_TIMEOUT_SECS` | `agent.idle_timeout_secs` | int; `0` disables, invalid → keep. |
 | `PMP_LOG` | `logging.level` | invalid → keep. |
 | `PMP_LOG_FILE` | `logging.file` | name. |
@@ -186,6 +196,8 @@ pmp config set appearance.palette bright
 pmp config set appearance.tokens.accent '#7aa2f7'
 pmp config set agents.claude.command claude-agent-acp
 pmp config set agents.claude.args '["--stdio"]'
+pmp config set editor.command nvim
+pmp config set editor.args '["--wait"]'
 pmp config reset appearance.tokens     # remove a section
 ```
 
@@ -438,6 +450,46 @@ automatically when there is no live session, `h` opens the run history overlay
 `Ctrl+x`, `Ctrl+d`, `Esc` closes the overlay or returns and keeps the draft),
 `list_agent_runs` (MCP), `pmp task` output, `pmp doctor`. See
 [Sending a task to an agent](../README.md#sending-a-task-to-an-agent).
+
+---
+
+## External editor (`E`)
+
+Pressing uppercase `E` opens a directory in the configured external editor
+without leaving the TUI. The terminal is suspended, the editor runs and is
+waited for (so terminal editors such as `nvim`, `vim` or `nano` work), and the
+TUI is restored and redrawn when it exits (GUI commands such as `code --wait`,
+`zed` or `cursor` return quickly). The directory is passed as the final
+argument directly to the process, never through a shell.
+
+Where `E` applies:
+
+- **Projects list**: the selected project's `working_dir`.
+- **Version dashboard**: the newest run's worktree of the selected task when it
+  is `active` or `retained`; otherwise the project's `working_dir`.
+- **Agent view and history overlay (`h`)**: the visible live session's worktree
+  or the run selected in the history. If that run has no active/retained
+  worktree, PMP reports a clear error and does not silently open another
+  directory.
+
+Editor resolution is explicit, highest first:
+
+1. `PMP_EDITOR` environment variable.
+2. `[editor] command` + `args` in `config.toml`.
+3. `VISUAL` environment variable.
+4. `EDITOR` environment variable.
+
+Environment values may include arguments, for example
+`PMP_EDITOR="code --wait"`. There is **no** desktop fallback (`xdg-open`, `open`,
+`cmd start`): when none is configured, `E` shows an error explaining how to set
+`editor.command` or one of the variables. Missing commands, non-directory
+targets and non-zero exits are reported as actionable errors.
+
+```bash
+pmp config set editor.command nvim
+pmp config set editor.args '["-f"]'
+PMP_EDITOR="code --wait" pmp
+```
 
 ---
 

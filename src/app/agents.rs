@@ -1166,11 +1166,13 @@ impl App {
     }
 
     /// Keys of the run history overlay. Enter loads the selected transcript
-    /// into the chat, `c` opens the existing cleanup confirmation and Esc
-    /// closes only the overlay.
-    fn handle_history_overlay_key(&mut self, code: KeyCode) {
+    /// into the chat, `c` opens the existing cleanup confirmation, `E` opens
+    /// the selected run's worktree in the external editor and Esc closes only
+    /// the overlay.
+    fn handle_history_overlay_key(&mut self, code: KeyCode, modifiers: KeyModifiers) {
         let mut open_transcript = false;
         let mut open_cleanup = false;
+        let mut open_editor = false;
         if let Some(panel) = self.agent_panel.as_mut() {
             match code {
                 KeyCode::Esc | KeyCode::Char('h') => panel.history_open = false,
@@ -1199,6 +1201,11 @@ impl App {
                     panel.history_open = false;
                     open_cleanup = true;
                 }
+                KeyCode::Char('E')
+                    if matches!(modifiers, KeyModifiers::NONE | KeyModifiers::SHIFT) =>
+                {
+                    open_editor = true;
+                }
                 _ => {}
             }
         }
@@ -1207,6 +1214,9 @@ impl App {
         }
         if open_cleanup {
             self.open_cleanup_prompt();
+        }
+        if open_editor {
+            self.open_agent_worktree();
         }
     }
 
@@ -1267,7 +1277,7 @@ impl App {
                     .as_ref()
                     .is_some_and(|panel| panel.history_open)
                 {
-                    self.handle_history_overlay_key(code);
+                    self.handle_history_overlay_key(code, modifiers);
                     return true;
                 }
                 if self
@@ -1311,6 +1321,12 @@ impl App {
                     && let Some(panel) = self.agent_panel.as_mut()
                 {
                     panel.history_open = true;
+                    return true;
+                }
+                if code == KeyCode::Char('E')
+                    && matches!(modifiers, KeyModifiers::NONE | KeyModifiers::SHIFT)
+                {
+                    self.open_agent_worktree();
                     return true;
                 }
                 if matches!(code, KeyCode::Esc | KeyCode::Char('a')) {

@@ -3,7 +3,7 @@
 use std::sync::Arc;
 use std::time::Duration;
 
-use crossterm::event::{Event, KeyCode, KeyEvent};
+use crossterm::event::{Event, KeyCode, KeyEvent, KeyModifiers};
 use ratatui::{
     Frame,
     layout::Rect,
@@ -49,6 +49,7 @@ impl ProjectListScreen {
         (key(KeyCode::Char('c')), "Create"),
         (key(KeyCode::Char('d')), "Delete"),
         (key(KeyCode::Char('e')), "Edit"),
+        (key(KeyCode::Char('E')), "Editor"),
         (key(KeyCode::Char('r')), "Refresh"),
         (key(KeyCode::Char('q')), "Quit"),
     ];
@@ -114,7 +115,7 @@ impl Component for ProjectListScreen {
     fn help_sections(&self) -> Vec<HelpSection> {
         help::sections(self.keybindings(), |label| match label {
             "Down" | "Up" | "Open" => help::NAVIGATION,
-            "Create" | "Edit" | "Delete" => help::PROJECTS,
+            "Create" | "Edit" | "Delete" | "Editor" => help::PROJECTS,
             _ => help::APPLICATION,
         })
     }
@@ -128,7 +129,7 @@ impl Component for ProjectListScreen {
     }
 
     fn handle_event(&mut self, event: &Event) -> Option<Action> {
-        let code = key_press(event)?.0;
+        let (code, modifiers) = key_press(event)?;
         if self.confirm.is_open() {
             return self.confirm.answer(code);
         }
@@ -154,6 +155,13 @@ impl Component for ProjectListScreen {
                 .projects
                 .get(self.selected)
                 .map(|p| Action::Navigate(Screen::ProjectForm { project_id: p.id })),
+            KeyCode::Char('E') if matches!(modifiers, KeyModifiers::NONE | KeyModifiers::SHIFT) => {
+                self.projects
+                    .get(self.selected)
+                    .map(|p| Action::OpenProjectWorkingDir {
+                        project_id: p.id.unwrap_or(0),
+                    })
+            }
             KeyCode::Enter => self.projects.get(self.selected).map(|p| {
                 Action::Navigate(Screen::ProjectDashboard {
                     project_id: p.id.unwrap_or(0),
@@ -356,9 +364,25 @@ mod tests {
                 (KeyCode::Char('c'), "Create"),
                 (KeyCode::Char('d'), "Delete"),
                 (KeyCode::Char('e'), "Edit"),
+                (KeyCode::Char('E'), "Editor"),
                 (KeyCode::Char('r'), "Refresh"),
                 (KeyCode::Char('q'), "Quit"),
             ]
+        );
+    }
+
+    #[test]
+    fn uppercase_e_opens_the_selected_project_working_dir() {
+        let repo = Arc::new(StubRepository::default());
+        let project = repo.create_project("Alpha", "", None).unwrap();
+        let mut screen = ProjectListScreen::new(repo);
+        screen.init().unwrap();
+        let action = screen.handle_event(&char_event('E'));
+        assert_eq!(
+            action,
+            Some(Action::OpenProjectWorkingDir {
+                project_id: project.id.unwrap()
+            })
         );
     }
 

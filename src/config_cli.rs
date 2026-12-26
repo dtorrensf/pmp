@@ -195,7 +195,7 @@ fn render_entries(entries: &[&Entry]) -> String {
 }
 
 /// The effective values, in a stable order: appearance, database, MCP server,
-/// logging and agent profiles.
+/// editor, logging and agent profiles.
 fn entries(snapshot: &Snapshot, lookup: &dyn Fn(&str) -> Option<String>) -> Vec<Entry> {
     let config = &snapshot.config;
     let raw = snapshot.raw.as_ref();
@@ -327,6 +327,34 @@ fn entries(snapshot: &Snapshot, lookup: &dyn Fn(&str) -> Option<String>) -> Vec<
         },
     });
 
+    let editor_source = editor_source(snapshot, lookup);
+    entries.push(Entry {
+        key: "editor.command".to_string(),
+        value: config
+            .editor
+            .command
+            .clone()
+            .unwrap_or_else(|| "(not configured)".to_string()),
+        source: editor_source,
+    });
+    let editor_args = if config.editor.args.is_empty() {
+        "(none)".to_string()
+    } else {
+        config.editor.args.join(" ")
+    };
+    let editor_args_source = match editor_source {
+        Source::Default => Source::Default,
+        Source::Config if has(snapshot.raw.as_ref(), &["editor", "args"]) => Source::Config,
+        Source::Config => Source::Default,
+        _ if config.editor.args.is_empty() => Source::Default,
+        other => other,
+    };
+    entries.push(Entry {
+        key: "editor.args".to_string(),
+        value: editor_args,
+        source: editor_args_source,
+    });
+
     entries.push(Entry {
         key: "logging.level".to_string(),
         value: config.logging.level.clone(),
@@ -413,6 +441,39 @@ fn entries(snapshot: &Snapshot, lookup: &dyn Fn(&str) -> Option<String>) -> Vec<
     entries
 }
 
+/// Which layer produced the resolved editor command. The same precedence as
+/// [`Config::from_sources`]: PMP_EDITOR, config.toml, VISUAL, EDITOR.
+fn editor_source(snapshot: &Snapshot, lookup: &dyn Fn(&str) -> Option<String>) -> Source {
+    if config::editor_from_variable(config::EDITOR_ENV, lookup(config::EDITOR_ENV)).is_some() {
+        return Source::Environment(config::EDITOR_ENV);
+    }
+    if has_nonempty_string(snapshot.raw.as_ref(), &["editor", "command"]) {
+        return Source::Config;
+    }
+    for variable in [config::VISUAL_ENV, config::EDITOR_FALLBACK_ENV] {
+        if config::editor_from_variable(variable, lookup(variable)).is_some() {
+            return Source::Environment(variable);
+        }
+    }
+    Source::Default
+}
+
+fn has_nonempty_string(raw: Option<&TomlValue>, path: &[&str]) -> bool {
+    let mut current = match raw {
+        Some(value) => value,
+        None => return false,
+    };
+    for key in path {
+        match current.get(*key) {
+            Some(value) => current = value,
+            None => return false,
+        }
+    }
+    current
+        .as_str()
+        .is_some_and(|value| !value.trim().is_empty())
+}
+
 fn millis_source(
     raw: Option<&TomlValue>,
     key: &str,
@@ -463,6 +524,8 @@ enum Setting {
     RetryBaseDelay,
     RetryMaxDelay,
     McpTimeout,
+    EditorCommand,
+    EditorArgs,
     LogLevel,
     LogFile,
     AgentCommand(String),
@@ -481,6 +544,8 @@ fn parse_setting(key: &str) -> Result<Setting, String> {
         "database.retry_base_delay_ms" => Setting::RetryBaseDelay,
         "database.retry_max_delay_ms" => Setting::RetryMaxDelay,
         "mcp.timeout_secs" => Setting::McpTimeout,
+        "editor.command" => Setting::EditorCommand,
+        "editor.args" => Setting::EditorArgs,
         "logging.level" => Setting::LogLevel,
         "logging.file" => Setting::LogFile,
         _ => {
@@ -642,6 +707,23 @@ fn apply(document: &mut DocumentMut, setting: &Setting, raw: &str) -> Result<Str
             child(document, &["mcp"])?.insert("timeout_secs", value(secs));
             Ok(secs.to_string())
         }
+        Setting::EditorCommand => {
+            let command = raw.trim();
+            if command.is_empty() {
+                return Err("editor command cannot be empty".to_string());
+            }
+            child(document, &["editor"])?.insert("command", value(command));
+            Ok(command.to_string())
+        }
+        Setting::EditorArgs => {
+            let args = parse_args(raw)?;
+            let mut array = Array::new();
+            for arg in &args {
+                array.push(arg.as_str());
+            }
+            child(document, &["editor"])?.insert("args", value(array));
+            Ok(format!("{args:?}"))
+        }
         Setting::LogLevel => {
             let level = raw.trim().to_ascii_lowercase();
             if !is_valid_log_level(&level) {
@@ -694,7 +776,7 @@ fn apply(document: &mut DocumentMut, setting: &Setting, raw: &str) -> Result<Str
 
 fn remove_section(document: &mut DocumentMut, section: &str) -> Result<bool, String> {
     match section {
-        "appearance" | "database" | "mcp" | "logging" | "agents" => {
+        "appearance" | "database" | "mcp" | "editor" | "logging" | "agents" => {
             Ok(document.as_table_mut().remove(section).is_some())
         }
         "appearance.tokens" => {
@@ -729,7 +811,7 @@ fn remove_section(document: &mut DocumentMut, section: &str) -> Result<bool, Str
             } else {
                 Err(format!(
                     "unknown section '{section}'; expected appearance, appearance.tokens, \
-                     database, mcp, logging, agents or agents.<name>"
+                     database, mcp, editor, logging, agents or agents.<name>"
                 ))
             }
         }

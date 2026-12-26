@@ -9,7 +9,7 @@ use std::time::{Duration, Instant};
 use crossterm::event::{KeyCode, KeyModifiers};
 
 use crate::acp::{Allowlist, SessionId};
-use crate::config::AgentProfile;
+use crate::config::{AgentProfile, EditorConfig};
 use crate::db::repository::Repository;
 use crate::domain::error::AppError;
 use crate::paths::Paths;
@@ -24,6 +24,7 @@ use crate::tui::events::PermissionAsk;
 
 pub(crate) mod agents;
 pub(crate) mod assistant;
+mod editor_actions;
 mod outcome;
 mod project_actions;
 mod summary_actions;
@@ -69,6 +70,10 @@ pub struct App {
     agents: BTreeMap<SessionId, AgentActivity>,
     /// Resolved `[agents.*]` profiles from `config.toml`.
     agent_profiles: BTreeMap<String, AgentProfile>,
+    /// External editor used by the `E` shortcut.
+    editor: EditorConfig,
+    /// Directory waiting for the TUI loop to suspend and open it in the editor.
+    pending_editor: Option<PathBuf>,
     /// The task currently being implemented by an agent, if any.
     active_run: Option<AgentRun>,
     /// How long a finished turn waits for a reply before closing its session.
@@ -158,6 +163,8 @@ impl App {
             update_check_cancel: None,
             agents: BTreeMap::new(),
             agent_profiles: BTreeMap::new(),
+            editor: EditorConfig::default(),
+            pending_editor: None,
             active_run: None,
             agent_idle_timeout: crate::config::DEFAULT_AGENT_IDLE_TIMEOUT,
             agent_confirmation: None,
@@ -673,6 +680,14 @@ impl App {
             }
             Action::OpenAgentPanel { task_id } => {
                 self.open_agent_panel(task_id);
+                None
+            }
+            Action::OpenProjectWorkingDir { project_id } => {
+                self.open_project_working_dir(project_id);
+                None
+            }
+            Action::OpenTaskWorktreeOrProject { task_id } => {
+                self.open_task_worktree_or_project(task_id);
                 None
             }
             Action::ExportVersionSummary { summary_id } => {

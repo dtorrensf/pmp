@@ -182,6 +182,15 @@ pub enum Action {
     ExportVersionSummary {
         summary_id: i64,
     },
+    /// Open the selected project's working directory in the external editor.
+    OpenProjectWorkingDir {
+        project_id: i64,
+    },
+    /// Open the newest active/retained run worktree of a task, falling back to
+    /// the project working directory when there is none.
+    OpenTaskWorktreeOrProject {
+        task_id: i64,
+    },
     Refresh,
     /// Surfaces a failure that happened while handling a key (for example a
     /// repository query needed to build a dialog) as an error toast. Screens

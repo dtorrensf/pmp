@@ -386,7 +386,7 @@ fn render_panel_footer(frame: &mut Frame, area: Rect, panel: &AgentPanelView<'_>
     let mut hints = if focused {
         vec!["Enter send/queue", "Esc leave input"]
     } else {
-        let mut hints = vec!["h history", "Esc back", "↑↓ scroll"];
+        let mut hints = vec!["h history", "E editor", "Esc back", "↑↓ scroll"];
         hints.push(if panel.show_thinking {
             "t hide thinking"
         } else {
@@ -778,7 +778,7 @@ fn render_history_overlay(
         frame.render_widget(Paragraph::new(lines), list_area);
     }
     frame.render_widget(
-        Paragraph::new("↑↓ select · Enter open · c clean up · Esc close")
+        Paragraph::new("↑↓ select · Enter open · E editor · c clean up · Esc close")
             .style(ui.muted_style())
             .alignment(Alignment::Center),
         chunks[1],

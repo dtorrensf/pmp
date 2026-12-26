@@ -24,6 +24,10 @@
 //! [mcp]
 //! timeout_secs = 30
 //!
+//! [editor]
+//! command = "nvim"        # or PMP_EDITOR / VISUAL / EDITOR
+//! args = ["-f"]
+//!
 //! [agent]
 //! idle_timeout_secs = 120   # 0 keeps finished sessions open until Ctrl+d
 //!
@@ -44,7 +48,8 @@
 //! 3. `config.toml`.
 //! 4. The environment (`NO_COLOR`, `PMP_THEME`, `PMP_ASCII`,
 //!    `PMP_REDUCED_MOTION`, `PMP_DB_*`, `PMP_MCP_TIMEOUT_SECS`,
-//!    `PMP_AGENT_IDLE_TIMEOUT_SECS`, `PMP_LOG`, `PMP_LOG_FILE`).
+//!    `PMP_AGENT_IDLE_TIMEOUT_SECS`, `PMP_EDITOR`, `VISUAL`, `EDITOR`,
+//!    `PMP_LOG`, `PMP_LOG_FILE`).
 //!
 //! [`Config::load`] reads the files and the environment once, at startup. The
 //! TUI, the MCP server and the repository receive the resolved values, so no
@@ -88,6 +93,15 @@ pub const LOG_LEVEL_ENV: &str = "PMP_LOG";
 /// Environment override for `[logging] file`.
 pub const LOG_FILE_ENV: &str = "PMP_LOG_FILE";
 
+/// Highest-priority editor command override, above `[editor]`.
+pub const EDITOR_ENV: &str = "PMP_EDITOR";
+
+/// Editor command fallback used after `[editor]` when `PMP_EDITOR` is unset.
+pub const VISUAL_ENV: &str = "VISUAL";
+
+/// Editor command fallback used after `[editor]` and `$VISUAL`.
+pub const EDITOR_FALLBACK_ENV: &str = "EDITOR";
+
 const LOG_LEVELS: [&str; 5] = ["trace", "debug", "info", "warn", "error"];
 
 /// Whether `value` is one of the accepted logging levels, ignoring case and
@@ -103,6 +117,8 @@ pub struct Config {
     pub appearance: AppearanceConfig,
     pub database: DatabaseConfig,
     pub mcp: McpConfig,
+    /// External editor used to open project directories and run worktrees.
+    pub editor: EditorConfig,
     /// Lifecycle of the interactive ACP sessions.
     pub agent: AgentConfig,
     pub logging: LoggingConfig,
@@ -145,6 +161,7 @@ impl Config {
             appearance: AppearanceConfig::resolve(raw.appearance, &legacy, &lookup),
             database: DatabaseConfig::resolve(raw.database, &lookup),
             mcp: McpConfig::resolve(raw.mcp, &lookup),
+            editor: EditorConfig::resolve(raw.editor, &lookup),
             agent: AgentConfig::resolve(raw.agent, &lookup),
             logging: LoggingConfig::resolve(raw.logging, &lookup),
             agents: agent_profiles(raw.agents),
@@ -280,6 +297,118 @@ impl McpConfig {
         }
         McpConfig { timeout }
     }
+}
+
+/// External editor command. `command` is the resolved executable and `args`
+/// are the arguments passed before the directory. Resolution order is
+/// `PMP_EDITOR`, `[editor]` in `config.toml`, `$VISUAL`, then `$EDITOR`.
+#[derive(Debug, Clone, PartialEq, Eq, Default)]
+pub struct EditorConfig {
+    /// Executable or absolute path, when an editor is configured.
+    pub command: Option<String>,
+    /// Arguments passed to the editor before the directory.
+    pub args: Vec<String>,
+}
+
+impl EditorConfig {
+    fn resolve(raw: RawEditorConfig, lookup: &impl Fn(&str) -> Option<String>) -> EditorConfig {
+        if let Some(editor) = editor_from_variable(EDITOR_ENV, lookup(EDITOR_ENV)) {
+            return editor;
+        }
+        let command = raw
+            .command
+            .as_deref()
+            .map(str::trim)
+            .filter(|command| !command.is_empty());
+        if let Some(command) = command {
+            return EditorConfig {
+                command: Some(command.to_string()),
+                args: raw.args,
+            };
+        }
+        for variable in [VISUAL_ENV, EDITOR_FALLBACK_ENV] {
+            if let Some(editor) = editor_from_variable(variable, lookup(variable)) {
+                return editor;
+            }
+        }
+        EditorConfig::default()
+    }
+}
+
+/// Parses one editor environment variable into the resolved command and its
+/// arguments. Blank values and values with an unterminated quote are ignored,
+/// matching the resilient behavior of every other config setting.
+pub(crate) fn editor_from_variable(variable: &str, value: Option<String>) -> Option<EditorConfig> {
+    let value = value?;
+    let value = value.trim();
+    if value.is_empty() {
+        return None;
+    }
+    match split_editor_command(value) {
+        Ok(mut parts) if !parts.is_empty() => {
+            let command = parts.remove(0);
+            Some(EditorConfig {
+                command: Some(command),
+                args: parts,
+            })
+        }
+        Ok(_) => None,
+        Err(error) => {
+            tracing::warn!(variable, %error, "invalid editor command; ignoring it");
+            None
+        }
+    }
+}
+
+/// Splits an environment editor command like a shell word list, without ever
+/// invoking a shell. Quotes group spaces and backslashes escape whitespace or
+/// quotes; other backslashes stay literal so Windows paths survive.
+fn split_editor_command(value: &str) -> Result<Vec<String>, String> {
+    let mut parts = Vec::new();
+    let mut current = String::new();
+    let mut quote: Option<char> = None;
+    let mut chars = value.chars().peekable();
+    while let Some(ch) = chars.next() {
+        match quote {
+            Some(open) if ch == open => quote = None,
+            Some('\'') => current.push(ch),
+            Some(_) if ch == '\\' => match chars.next() {
+                Some('\\') => current.push('\\'),
+                Some('"') => current.push('"'),
+                Some(other) => {
+                    current.push('\\');
+                    current.push(other);
+                }
+                None => return Err("ends with an incomplete escape".to_string()),
+            },
+            Some(_) => current.push(ch),
+            None => match ch {
+                '\'' | '"' => quote = Some(ch),
+                '\\' => match chars.peek().copied() {
+                    Some(next)
+                        if next.is_whitespace() || next == '\\' || next == '\'' || next == '"' =>
+                    {
+                        current.push(next);
+                        chars.next();
+                    }
+                    _ => current.push('\\'),
+                },
+                c if c.is_whitespace() => {
+                    if !current.is_empty() {
+                        parts.push(std::mem::take(&mut current));
+                    }
+                }
+                c => current.push(c),
+            },
+        }
+    }
+    if quote.is_some() {
+        return Err("has an unterminated quote".to_string());
+    }
+    if !current.is_empty() {
+        parts.push(current);
+    }
+    Ok(parts)
 }
 
 /// Interactive ACP session lifecycle.
@@ -491,6 +620,7 @@ struct RawConfig {
     appearance: RawAppearance,
     database: RawDatabase,
     mcp: RawMcp,
+    editor: RawEditorConfig,
     logging: RawLogging,
     agent: RawAgentConfig,
     agents: BTreeMap<String, RawAgent>,
@@ -519,6 +649,13 @@ struct RawDatabase {
 #[serde(default)]
 struct RawMcp {
     timeout_secs: Option<u64>,
+}
+
+#[derive(Debug, Default, Deserialize)]
+#[serde(default)]
+struct RawEditorConfig {
+    command: Option<String>,
+    args: Vec<String>,
 }
 
 #[derive(Debug, Default, Deserialize)]
@@ -595,6 +732,7 @@ mod tests {
         assert_eq!(config.appearance, AppearanceConfig::default());
         assert_eq!(config.database.busy, BusyOptions::default());
         assert_eq!(config.mcp.timeout, DEFAULT_MCP_TIMEOUT);
+        assert_eq!(config.editor, EditorConfig::default());
         assert_eq!(config.agent.idle_timeout, DEFAULT_AGENT_IDLE_TIMEOUT);
         assert_eq!(config.logging.level, DEFAULT_LOG_LEVEL);
         assert_eq!(config.logging.file, None);
@@ -621,6 +759,10 @@ mod tests {
 
             [mcp]
             timeout_secs = 12
+
+            [editor]
+            command = " nvim "
+            args = ["-f"]
 
             [agent]
             idle_timeout_secs = 30
@@ -654,6 +796,8 @@ mod tests {
         assert_eq!(config.database.busy.base_delay, Duration::from_millis(7));
         assert_eq!(config.database.busy.max_delay, Duration::from_millis(90));
         assert_eq!(config.mcp.timeout, Duration::from_secs(12));
+        assert_eq!(config.editor.command.as_deref(), Some("nvim"));
+        assert_eq!(config.editor.args, vec!["-f".to_string()]);
         assert_eq!(config.agent.idle_timeout, Duration::from_secs(30));
         assert_eq!(config.logging.level, "debug");
         assert_eq!(config.logging.file.as_deref(), Some("pmp.log"));
@@ -701,6 +845,10 @@ mod tests {
 
             [mcp]
             timeout_secs = 12
+
+            [editor]
+            command = " nvim "
+            args = ["-f"]
 
             [agent]
             idle_timeout_secs = 30
@@ -824,6 +972,7 @@ mod tests {
         assert_eq!(config.database.busy.busy_timeout, DEFAULT_BUSY_TIMEOUT);
         assert_eq!(config.database.busy.max_attempts, DEFAULT_ATTEMPTS);
         assert_eq!(config.mcp.timeout, DEFAULT_MCP_TIMEOUT);
+        assert_eq!(config.editor, EditorConfig::default());
         assert_eq!(config.agent.idle_timeout, DEFAULT_AGENT_IDLE_TIMEOUT);
         assert_eq!(config.logging.level, DEFAULT_LOG_LEVEL);
         assert_eq!(
@@ -841,6 +990,67 @@ mod tests {
             config.agents["good"].model.is_none(),
             "a missing model keeps the agent default"
         );
+    }
+
+    #[test]
+    fn editor_precedence_is_pmp_editor_config_visual_editor() {
+        let file = "[editor]\ncommand = \"config-ed\"\nargs = [\"--wait\"]\n";
+
+        let config = Config::from_sources(Some(file), None, no_env);
+        assert_eq!(config.editor.command.as_deref(), Some("config-ed"));
+        assert_eq!(config.editor.args, vec!["--wait".to_string()]);
+
+        let visual = lookup(&[
+            (VISUAL_ENV, "visual-ed"),
+            (EDITOR_FALLBACK_ENV, "editor-ed"),
+        ]);
+        assert_eq!(
+            Config::from_sources(Some(file), None, visual)
+                .editor
+                .command
+                .as_deref(),
+            Some("config-ed"),
+            "config beats VISUAL and EDITOR"
+        );
+
+        let pmp = lookup(&[(EDITOR_ENV, "pmp-ed"), (VISUAL_ENV, "visual-ed")]);
+        assert_eq!(
+            Config::from_sources(Some(file), None, pmp)
+                .editor
+                .command
+                .as_deref(),
+            Some("pmp-ed"),
+            "PMP_EDITOR beats config"
+        );
+
+        let visual_only = lookup(&[
+            (VISUAL_ENV, "visual-ed"),
+            (EDITOR_FALLBACK_ENV, "editor-ed"),
+        ]);
+        let config = Config::from_sources(None, None, visual_only);
+        assert_eq!(config.editor.command.as_deref(), Some("visual-ed"));
+        assert!(config.editor.args.is_empty());
+
+        let editor_only = lookup(&[(EDITOR_FALLBACK_ENV, "editor-ed")]);
+        let config = Config::from_sources(None, None, editor_only);
+        assert_eq!(config.editor.command.as_deref(), Some("editor-ed"));
+    }
+
+    #[test]
+    fn editor_environment_commands_are_split_without_a_shell() {
+        let env = lookup(&[(EDITOR_ENV, "code --wait \"--reuse-window\"")]);
+        let config = Config::from_sources(None, None, env);
+        assert_eq!(config.editor.command.as_deref(), Some("code"));
+        assert_eq!(config.editor.args, vec!["--wait", "--reuse-window"]);
+
+        let quoted = lookup(&[(EDITOR_ENV, "'/opt/my editor' --flag")]);
+        let config = Config::from_sources(None, None, quoted);
+        assert_eq!(config.editor.command.as_deref(), Some("/opt/my editor"));
+        assert_eq!(config.editor.args, vec!["--flag"]);
+
+        let blank = lookup(&[(EDITOR_ENV, "   "), (VISUAL_ENV, "  ")]);
+        let config = Config::from_sources(None, None, blank);
+        assert_eq!(config.editor, EditorConfig::default());
     }
 
     #[test]

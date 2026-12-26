@@ -14,6 +14,7 @@ use std::time::Instant;
 
 mod agents;
 mod breadcrumb;
+mod editor;
 mod misc;
 mod navigation;
 mod projects;

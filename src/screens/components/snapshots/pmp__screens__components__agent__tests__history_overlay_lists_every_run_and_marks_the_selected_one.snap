@@ -21,8 +21,8 @@ Persistir historial de ejecuciones · started 2026-11-29 10:00:00 → 2026-11-29
          │                                                                      │
          │                                                                      │
          │                                                                      │
-         │            ↑↓ select · Enter open · c clean up · Esc close           │
+         │      ↑↓ select · Enter open · E editor · c clean up · Esc close      │
          └──────────────────────────────────────────────────────────────────────┘
 
 
-                        h history  Esc back  ↑↓ scroll  t thinking
+                   h history  E editor  Esc back  ↑↓ scroll  t thinking

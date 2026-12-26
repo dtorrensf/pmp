@@ -11,6 +11,7 @@ pub mod config_file;
 pub mod db;
 pub mod doctor;
 pub mod domain;
+pub mod editor;
 pub mod logging;
 pub mod paths;
 pub mod release_cli;
