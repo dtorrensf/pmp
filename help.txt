@@ -51,7 +51,10 @@ Sending a task to an agent:
        navigation, Enter loads a transcript, c cleans up and Esc closes it, l
        returns to the live session);
        i focuses the composer and Enter sends a follow-up (queued while the
-       agent works), o keeps an idle wait open, Ctrl+x cancels the turn,
+       agent works), o keeps an idle wait open, y accepts the work when an
+       idle live session shows an in_review task (closes the session and marks
+       it done; dependency checks still apply; not while typing a follow-up or
+       in other panel modes), Ctrl+x cancels the turn,
        Ctrl+d closes the session (also from the status strip), E opens the
        visible run's worktree in the external editor, Esc returns and
        keeps the draft. An idle session closes after 120 s by default

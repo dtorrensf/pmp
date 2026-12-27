@@ -138,6 +138,9 @@ pub struct AgentRun {
     pub model: Option<String>,
     /// The user asked to cancel before the session existed.
     pub cancel_requested: bool,
+    /// Whether the last finished turn was cancelled. The task is not awaiting
+    /// acceptance even if its stored status is already `in_review`.
+    pub last_turn_cancelled: bool,
     /// When the idle session closes itself; `None` while busy or disabled.
     pub idle_deadline: Option<Instant>,
     /// The user chose to keep this wait open; cleared by the next turn.
@@ -322,10 +325,36 @@ impl App {
         }
     }
 
+    /// Whether the live session of `task_id` finished a successful turn and
+    /// its task waits in `in_review` for the user's explicit acceptance. The
+    /// task status is read from the repository so external writes are
+    /// reflected on the next frame.
+    fn is_awaiting_review(&self, task_id: i64) -> bool {
+        let Some(run) = self
+            .active_run
+            .as_ref()
+            .filter(|run| run.task_id == task_id)
+        else {
+            return false;
+        };
+        if run.state != AgentRunState::WaitingReply
+            || run.closing
+            || run.cancel_requested
+            || run.last_turn_cancelled
+            || run.queued > 0
+        {
+            return false;
+        }
+        self.repo
+            .get_task(task_id)
+            .is_ok_and(|task| task.status == crate::domain::task::Status::InReview)
+    }
+
     /// The panel data for the render pass, including the live session when it
     /// belongs to the panel's task.
     pub fn agent_panel_view(&self) -> Option<AgentPanelView<'_>> {
         let panel = self.agent_panel.as_ref()?;
+        let awaiting_review = self.is_awaiting_review(panel.task_id);
         let active = self
             .active_run
             .as_ref()
@@ -377,6 +406,7 @@ impl App {
             show_thinking: panel.show_thinking,
             follow_up,
             cleanup: panel.cleanup.as_ref().map(|prompt| prompt.text.as_str()),
+            awaiting_review,
         })
     }
 
@@ -586,6 +616,17 @@ impl App {
         }
     }
 
+    /// Explicit TUI acceptance from the agent panel: only an idle live
+    /// session on an `in_review` task qualifies. It reuses the deferred-done
+    /// path so the session closes before `update_status` runs and dependency
+    /// validation still applies.
+    fn accept_awaiting_task(&mut self, task_id: i64) {
+        if !self.is_awaiting_review(task_id) {
+            return;
+        }
+        self.defer_done_for_agent(task_id);
+    }
+
     /// Explicit TUI action: mark `task_id` done. A live session must be
     /// resolved first: idle sessions close silently, a working turn asks for
     /// confirmation. Returns `true` when the status update was deferred, so
@@ -635,6 +676,7 @@ impl App {
             state: AgentRunState::Starting,
             model: None,
             cancel_requested: false,
+            last_turn_cancelled: false,
             idle_deadline: None,
             idle_keep_open: false,
             idle_paused_since: None,
@@ -789,6 +831,7 @@ impl App {
         run.turn = started.turn;
         run.state = AgentRunState::Running;
         run.cancel_requested = false;
+        run.last_turn_cancelled = false;
         run.idle_deadline = None;
         run.idle_keep_open = false;
         run.idle_paused_since = None;
@@ -881,6 +924,7 @@ impl App {
         self.push_user_message(&session, &agent, &text);
         if let Some(run) = self.active_run.as_mut() {
             run.cancel_requested = false;
+            run.last_turn_cancelled = false;
             run.idle_deadline = None;
             run.idle_keep_open = false;
             run.idle_paused_since = None;
@@ -1291,6 +1335,18 @@ impl App {
                     && self.handle_follow_up_input(code, modifiers)
                 {
                     return true;
+                }
+                if code == KeyCode::Char('y') && modifiers == KeyModifiers::NONE {
+                    let awaiting_task = self
+                        .agent_panel
+                        .as_ref()
+                        .filter(|panel| panel.show_live)
+                        .map(|panel| panel.task_id)
+                        .filter(|&task_id| self.is_awaiting_review(task_id));
+                    if let Some(task_id) = awaiting_task {
+                        self.accept_awaiting_task(task_id);
+                        return true;
+                    }
                 }
                 if code == KeyCode::Char('d') && modifiers == KeyModifiers::CONTROL {
                     self.request_session_close();
@@ -1786,6 +1842,7 @@ impl App {
             run.turn = finished.turn;
             run.queued = finished.queued;
             run.cancel_requested = false;
+            run.last_turn_cancelled = cancelled;
             run.state = AgentRunState::WaitingReply;
             run.idle_deadline = if timeout.is_zero() {
                 None

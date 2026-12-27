@@ -179,6 +179,9 @@ pub struct AgentPanelView<'a> {
     pub follow_up: Option<FollowUpView<'a>>,
     /// Question about cleaning up the selected run, while it awaits an answer.
     pub cleanup: Option<&'a str>,
+    /// Whether the live session is idle on an `in_review` task, ready for the
+    /// user to accept the work and mark it done.
+    pub awaiting_review: bool,
 }
 
 /// Height the strip reserves in the frame. Zero when no run is active.
@@ -402,6 +405,9 @@ fn render_panel_footer(frame: &mut Frame, area: Rect, panel: &AgentPanelView<'_>
     }
     if panel.follow_up.is_some() && !focused {
         hints.push("i reply");
+    }
+    if panel.awaiting_review && panel.show_live && !panel.history_open && !focused {
+        hints.push("y accept · done");
     }
     if panel.active.is_some_and(|active| {
         active
@@ -1266,6 +1272,7 @@ mod tests {
             transcript: None,
             follow_up: None,
             cleanup: None,
+            awaiting_review: false,
             show_live: true,
             history_open: false,
             scroll: 0,
@@ -1309,6 +1316,7 @@ mod tests {
             transcript: Some(&agent_transcript("Implemented the panel.\nAll tests pass.")),
             follow_up: None,
             cleanup: None,
+            awaiting_review: false,
             show_live: false,
             history_open: false,
             scroll: 0,
@@ -1348,6 +1356,7 @@ mod tests {
             transcript: Some(&agent_transcript("partial output")),
             follow_up: None,
             cleanup: None,
+            awaiting_review: false,
             show_live: false,
             history_open: true,
             scroll: 0,
@@ -1392,6 +1401,7 @@ mod tests {
             transcript: None,
             follow_up: None,
             cleanup: None,
+            awaiting_review: false,
             show_live: true,
             history_open: false,
             scroll: 0,
@@ -1435,6 +1445,7 @@ mod tests {
             transcript: None,
             follow_up: None,
             cleanup: None,
+            awaiting_review: false,
             show_live: true,
             history_open: false,
             scroll: 0,
@@ -1486,6 +1497,7 @@ mod tests {
             transcript: None,
             follow_up: None,
             cleanup: None,
+            awaiting_review: false,
             show_live: true,
             history_open: false,
             scroll: 0,
@@ -1811,6 +1823,7 @@ mod tests {
             transcript: None,
             follow_up: None,
             cleanup: None,
+            awaiting_review: false,
             show_live: true,
             history_open: false,
             scroll: 0,
@@ -1872,6 +1885,7 @@ mod tests {
             transcript: None,
             follow_up: None,
             cleanup: None,
+            awaiting_review: false,
             show_live: true,
             history_open: false,
             scroll: 3,
@@ -2037,6 +2051,7 @@ mod follow_up_tests {
             show_thinking: false,
             follow_up,
             cleanup: None,
+            awaiting_review: false,
         }
     }
 
@@ -2164,6 +2179,47 @@ mod follow_up_tests {
             .collect();
         assert!(buffer.contains("closes in 1:01"), "{buffer}");
         assert!(buffer.contains("Ctrl+d close"), "{buffer}");
+    }
+
+    #[test]
+    fn review_hint_appears_only_when_the_task_awaits_acceptance() {
+        let idle_follow_up = FollowUpView {
+            text: "",
+            cursor: 0,
+            focused: false,
+            queued: 0,
+            turn: 2,
+            idle: true,
+        };
+        let mut panel = live_panel("done", Some(idle_follow_up));
+        panel.active.as_mut().unwrap().state = AgentRunState::WaitingReply;
+        panel.awaiting_review = true;
+        let text = render(&panel);
+        assert!(text.contains("y accept · done"), "{text}");
+
+        panel.awaiting_review = false;
+        let text = render(&panel);
+        assert!(!text.contains("y accept"), "{text}");
+
+        // The composer takes plain letters; the hint is not shown while focused.
+        panel.awaiting_review = true;
+        panel.follow_up = Some(FollowUpView {
+            text: "y",
+            cursor: 1,
+            focused: true,
+            queued: 0,
+            turn: 2,
+            idle: true,
+        });
+        let text = render(&panel);
+        assert!(!text.contains("y accept"), "{text}");
+
+        // The history overlay is another modality and does not show the hint.
+        panel.awaiting_review = true;
+        panel.follow_up = Some(idle_follow_up);
+        panel.history_open = true;
+        let text = render(&panel);
+        assert!(!text.contains("y accept"), "{text}");
     }
 
     #[test]

@@ -1719,6 +1719,265 @@ fn a_failed_run_finish_does_not_apply_a_deferred_done_or_claim_success() {
 }
 
 #[test]
+fn awaiting_review_is_exposed_only_for_an_idle_in_review_turn() {
+    let (repo, mut app, task_id, session, _clock, _workspace) =
+        waiting_app(std::time::Duration::from_secs(10));
+    assert!(app.agent_panel_view().unwrap().awaiting_review);
+
+    // A working turn is not idle.
+    app.active_run.as_mut().unwrap().state = AgentRunState::Running;
+    assert!(!app.agent_panel_view().unwrap().awaiting_review);
+    app.active_run.as_mut().unwrap().state = AgentRunState::WaitingReply;
+
+    // A closing session no longer offers the shortcut.
+    app.active_run.as_mut().unwrap().closing = true;
+    assert!(!app.agent_panel_view().unwrap().awaiting_review);
+    app.active_run.as_mut().unwrap().closing = false;
+
+    // The repository status is authoritative.
+    repo.update_task_status(task_id, Status::InProgress)
+        .unwrap();
+    assert!(!app.agent_panel_view().unwrap().awaiting_review);
+    repo.update_task_status(task_id, Status::InReview).unwrap();
+    assert!(app.agent_panel_view().unwrap().awaiting_review);
+
+    // A cancelled turn is not awaiting acceptance, even if the stored task
+    // happens to still be in review.
+    app.agent_turn_started(&crate::tui::events::AgentTurnStarted {
+        session: session.clone(),
+        agent: "claude".to_string(),
+        task_id,
+        turn: 2,
+    });
+    app.finish_agent_turn(&turn(
+        task_id,
+        &session,
+        7,
+        2,
+        crate::tui::events::AgentRunOutcome::finished("cancelled"),
+        false,
+    ));
+    assert_eq!(app.agent_run().unwrap().state, AgentRunState::WaitingReply);
+    assert_eq!(repo.get_task(task_id).unwrap().status, Status::InReview);
+    assert!(!app.agent_panel_view().unwrap().awaiting_review);
+}
+
+#[test]
+fn y_accepts_the_work_and_marks_the_task_done_after_closing() {
+    let (repo, mut app, task_id, session, _clock, _workspace) =
+        waiting_app(std::time::Duration::from_secs(10));
+    assert!(app.agent_panel_view().unwrap().awaiting_review);
+
+    assert!(app.handle_agent_key(KeyCode::Char('y'), KeyModifiers::NONE));
+
+    assert_eq!(app.take_session_close(), Some(session.clone()));
+    assert_eq!(
+        repo.get_task(task_id).unwrap().status,
+        Status::InReview,
+        "the task is marked done only after the session closes"
+    );
+    assert!(!app.agent_panel_view().unwrap().awaiting_review);
+
+    app.agent_session_closed(&crate::tui::events::AgentSessionClosed {
+        session,
+        task_id,
+        status: AgentRunStatus::Finished,
+        summary: "closed".to_string(),
+        turns: 2,
+        finish_error: None,
+    });
+
+    assert_eq!(repo.get_task(task_id).unwrap().status, Status::Done);
+    assert!(app.agent_run().is_none());
+    assert_eq!(app.error(), None);
+    assert!(
+        app.toasts()
+            .iter()
+            .any(|toast| toast.message.contains("Status set to Done")),
+        "{:?}",
+        app.toasts()
+            .iter()
+            .map(|toast| toast.message.as_str())
+            .collect::<Vec<_>>()
+    );
+}
+
+#[test]
+fn y_does_not_accept_from_the_composer_or_other_panel_modes() {
+    let (repo, mut app, task_id, _session, _clock, _workspace) =
+        waiting_app(std::time::Duration::from_secs(10));
+
+    // History overlay handles the key itself.
+    assert!(app.handle_agent_key(KeyCode::Char('h'), KeyModifiers::NONE));
+    assert!(app.handle_agent_key(KeyCode::Char('y'), KeyModifiers::NONE));
+    assert!(app.agent_panel_view().unwrap().history_open);
+    assert_eq!(app.take_session_close(), None);
+    assert_eq!(repo.get_task(task_id).unwrap().status, Status::InReview);
+    assert!(app.handle_agent_key(KeyCode::Esc, KeyModifiers::NONE));
+
+    // In the composer y is ordinary text.
+    assert!(app.handle_agent_key(KeyCode::Char('i'), KeyModifiers::NONE));
+    assert!(app.handle_agent_key(KeyCode::Char('y'), KeyModifiers::NONE));
+    assert_eq!(app.agent_panel_view().unwrap().follow_up.unwrap().text, "y");
+    assert_eq!(app.take_session_close(), None);
+    assert_eq!(repo.get_task(task_id).unwrap().status, Status::InReview);
+    // Leave the composer and clear the draft.
+    assert!(app.handle_agent_key(KeyCode::Esc, KeyModifiers::NONE));
+    assert!(app.handle_agent_key(KeyCode::Char('i'), KeyModifiers::NONE));
+    assert!(app.handle_agent_key(KeyCode::Backspace, KeyModifiers::NONE));
+    assert!(app.handle_agent_key(KeyCode::Esc, KeyModifiers::NONE));
+
+    // A working session is not intercepted and keeps its normal confirmation
+    // behaviour when marking done through the explicit dashboard action.
+    app.active_run.as_mut().unwrap().state = AgentRunState::Running;
+    assert!(app.handle_agent_key(KeyCode::Char('y'), KeyModifiers::NONE));
+    assert_eq!(app.take_session_close(), None);
+    assert_eq!(repo.get_task(task_id).unwrap().status, Status::InReview);
+    assert_eq!(app.agent_confirmation(), None);
+    let task = repo.get_task(task_id).unwrap();
+    app.dispatch(Action::Navigate(Screen::ProjectDashboard {
+        project_id: task.project_id,
+    }));
+    app.dispatch(Action::UpdateTaskStatus {
+        task_id,
+        new_status: Status::Done,
+    });
+    let question = app
+        .agent_confirmation()
+        .expect("a working turn still asks before cancelling");
+    assert!(question.contains("cancels the turn"), "{question}");
+    assert_eq!(app.take_session_close(), None);
+    assert_eq!(repo.get_task(task_id).unwrap().status, Status::InReview);
+}
+
+#[test]
+fn a_follow_up_hides_the_accept_hint_until_the_next_turn_finishes() {
+    let (repo, mut app, task_id, session, _clock, _workspace) =
+        waiting_app(std::time::Duration::from_secs(10));
+    assert!(app.agent_panel_view().unwrap().awaiting_review);
+
+    assert!(app.handle_agent_key(KeyCode::Char('i'), KeyModifiers::NONE));
+    for character in "more".chars() {
+        app.handle_agent_key(KeyCode::Char(character), KeyModifiers::NONE);
+    }
+    assert!(app.handle_agent_key(KeyCode::Enter, KeyModifiers::NONE));
+    assert!(app.take_follow_up().is_some());
+    assert_eq!(app.agent_run().unwrap().state, AgentRunState::Running);
+    assert!(!app.agent_panel_view().unwrap().awaiting_review);
+
+    // The loop calls mark_started before the follow-up turn starts.
+    repo.update_task_status(task_id, Status::InProgress)
+        .unwrap();
+    app.agent_turn_started(&crate::tui::events::AgentTurnStarted {
+        session: session.clone(),
+        agent: "claude".to_string(),
+        task_id,
+        turn: 2,
+    });
+    assert!(!app.agent_panel_view().unwrap().awaiting_review);
+
+    app.finish_agent_turn(&turn(
+        task_id,
+        &session,
+        7,
+        2,
+        crate::tui::events::AgentRunOutcome::finished("end_turn"),
+        false,
+    ));
+    assert_eq!(repo.get_task(task_id).unwrap().status, Status::InReview);
+    assert_eq!(app.agent_run().unwrap().state, AgentRunState::WaitingReply);
+    assert!(app.agent_panel_view().unwrap().awaiting_review);
+}
+
+#[test]
+fn accepting_with_y_respects_incomplete_dependencies() {
+    let (repo, mut app, task_id, session, _clock, _workspace) =
+        waiting_app(std::time::Duration::from_secs(10));
+    let task = repo.get_task(task_id).unwrap();
+    let blocker = repo
+        .create_task(
+            task.project_id,
+            task.version_id,
+            "Blocker",
+            "",
+            Status::Todo,
+            Priority::Medium,
+        )
+        .unwrap()
+        .id
+        .unwrap();
+    repo.add_dependency(task_id, blocker).unwrap();
+
+    assert!(app.agent_panel_view().unwrap().awaiting_review);
+    assert!(app.handle_agent_key(KeyCode::Char('y'), KeyModifiers::NONE));
+    assert_eq!(app.take_session_close(), Some(session.clone()));
+    app.agent_session_closed(&crate::tui::events::AgentSessionClosed {
+        session,
+        task_id,
+        status: AgentRunStatus::Finished,
+        summary: "closed".to_string(),
+        turns: 2,
+        finish_error: None,
+    });
+
+    assert!(app.agent_run().is_none(), "the session closed");
+    assert_eq!(repo.get_task(task_id).unwrap().status, Status::InReview);
+    assert_eq!(
+        app.error(),
+        Some("Cannot mark task as done: it has incomplete dependencies")
+    );
+    assert!(!app.agent_panel_view().unwrap().awaiting_review);
+}
+
+#[test]
+fn closing_without_accepting_leaves_the_task_in_review_for_the_list() {
+    let (repo, mut app, task_id, session, _clock, _workspace) =
+        waiting_app(std::time::Duration::from_secs(10));
+
+    assert!(app.handle_agent_key(KeyCode::Char('d'), KeyModifiers::CONTROL));
+    assert_eq!(app.take_session_close(), Some(session.clone()));
+    app.agent_session_closed(&crate::tui::events::AgentSessionClosed {
+        session,
+        task_id,
+        status: AgentRunStatus::Finished,
+        summary: "closed".to_string(),
+        turns: 1,
+        finish_error: None,
+    });
+
+    assert!(app.agent_run().is_none());
+    assert_eq!(repo.get_task(task_id).unwrap().status, Status::InReview);
+    let task = repo.get_task(task_id).unwrap();
+    app.dispatch(Action::Navigate(Screen::ProjectDashboard {
+        project_id: task.project_id,
+    }));
+    app.dispatch(Action::UpdateTaskStatus {
+        task_id,
+        new_status: Status::Done,
+    });
+    assert_eq!(repo.get_task(task_id).unwrap().status, Status::Done);
+}
+
+#[test]
+fn an_idle_timeout_close_without_accepting_leaves_the_task_in_review() {
+    let (repo, mut app, task_id, session, clock, _workspace) =
+        waiting_app(std::time::Duration::from_secs(10));
+    set_millis(&clock, 10_000);
+    app.tick();
+    assert_eq!(app.take_session_close(), Some(session.clone()));
+
+    app.agent_session_closed(&crate::tui::events::AgentSessionClosed {
+        session,
+        task_id,
+        status: AgentRunStatus::Finished,
+        summary: "closed".to_string(),
+        turns: 1,
+        finish_error: None,
+    });
+    assert_eq!(repo.get_task(task_id).unwrap().status, Status::InReview);
+}
+
+#[test]
 fn t_toggles_the_thinking_of_the_chat_and_resets_the_scroll() {
     let (_repo, mut app, task_id, _workspace) = ready_app(&[("claude", "unused")]);
     app.dispatch(Action::ImplementTask { task_id });

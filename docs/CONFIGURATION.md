@@ -400,8 +400,10 @@ for its own task (`completion_requires_user`), so an external
 `update_task_status(done)` gets `task_has_active_run` while PMP still runs it,
 and the user marking the task done from the TUI closes the session first
 (orderly close when idle; a confirmation that cancels the turn when it is still
-running); retrying `finish` is safe, so the
-note is never duplicated. The note is deterministic and brief (at most 2 KiB):
+running). In the agent panel, `y` accepts an idle live session on an
+`in_review` task through the same path, closing the session before applying
+`done` (incomplete dependencies still reject it with `dependency_blocked`);
+retrying `finish` is safe, so the note is never duplicated. The note is deterministic and brief (at most 2 KiB):
 it prefers the `pmp-summary` block the implementation prompt asks the agent to
 end with, renders it as `Result`, `Changes` (up to five bullets), `Verification`
 and `Next`, and references the run and its transcript. Without that block it

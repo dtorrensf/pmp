@@ -51,7 +51,12 @@
   `running` PMP run returns `task_has_active_run` without changing state.
   Marking a task done from the TUI closes its session first: orderly close
   when waiting, or a confirmation that explains the cancellation when a turn
-  is still running; rejecting it changes nothing.
+  is still running; rejecting it changes nothing. In the agent panel, `y`
+  accepts an idle live session on an `in_review` task: it closes the session
+  with the same deferred-done path and marks the task `done` as an explicit
+  user action, still refusing incomplete dependencies; it is ignored in the
+  follow-up composer and in other panel modes, and headless/MCP flows keep
+  their existing rules.
 - Idle ACP sessions close themselves after 120 s waiting for a reply
   (`[agent] idle_timeout_secs`, `0` disables; `PMP_AGENT_IDLE_TIMEOUT_SECS`).
   The strip and the detail show the countdown, any draft or focused composer
