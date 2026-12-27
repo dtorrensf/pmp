@@ -1758,6 +1758,59 @@ fn t_toggles_the_thinking_of_the_chat_and_resets_the_scroll() {
 }
 
 #[test]
+fn a_tool_call_closes_a_trailing_thought_without_hiding_it() {
+    let (_repo, mut app, task_id, _workspace) = ready_app(&[("claude", "unused")]);
+    app.dispatch(Action::ImplementTask { task_id });
+    let session = SessionId::new("sess-1");
+    app.agent_session_started(session.clone(), None);
+    app.record_agent_event(AgentEvent {
+        session: session.clone(),
+        agent: "claude".to_string(),
+        event: AcpEvent::Update(SessionUpdateNotification {
+            session_id: session.clone(),
+            update: SessionUpdate::AgentThoughtChunk {
+                content: ContentBlock::text("Internal reasoning."),
+                message_id: None,
+            },
+        }),
+    });
+    let view = app.agent_panel_view().unwrap();
+    assert_eq!(
+        view.active.unwrap().messages.last().unwrap().kind,
+        crate::tui::transcript::MessageKind::Thought
+    );
+
+    app.record_agent_event(AgentEvent {
+        session: session.clone(),
+        agent: "claude".to_string(),
+        event: AcpEvent::Update(SessionUpdateNotification {
+            session_id: session,
+            update: SessionUpdate::ToolCall {
+                tool_call_id: "call-1".to_string(),
+                title: Some("Run cargo test".to_string()),
+                kind: Some(ToolKind::from("execute")),
+                status: Some(ToolCallStatus::from("in_progress")),
+                content: Vec::new(),
+                locations: Vec::new(),
+                raw_input: None,
+            },
+        }),
+    });
+    let view = app.agent_panel_view().unwrap();
+    let messages = view.active.unwrap().messages;
+    assert!(
+        messages
+            .iter()
+            .any(|message| message.kind == crate::tui::transcript::MessageKind::Thought),
+        "{messages:?}"
+    );
+    assert_ne!(
+        messages.last().unwrap().kind,
+        crate::tui::transcript::MessageKind::Thought
+    );
+}
+
+#[test]
 fn initial_zero_usage_stays_hidden_until_a_real_report_arrives() {
     let (_repo, mut app, task_id, _workspace) = ready_app(&[("claude", "unused")]);
     app.dispatch(Action::ImplementTask { task_id });

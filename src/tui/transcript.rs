@@ -272,6 +272,53 @@ pub fn messages(jsonl: &str) -> Vec<Message> {
     messages
 }
 
+/// Whether the transcript ends while the agent is thinking: its latest
+/// activity is a non-empty thought chunk, not an answer, a tool call or the end
+/// of the turn.
+pub fn ends_in_thinking(jsonl: &str) -> bool {
+    let mut thinking = false;
+    for entry in parse(jsonl) {
+        match entry {
+            Parsed::Update(notification) => update_thinking(&mut thinking, &notification),
+            Parsed::Entry(entry) => match entry.entry_type {
+                EntryType::SessionUpdate => {
+                    if let Ok(notification) =
+                        serde_json::from_value::<SessionUpdateNotification>(entry.payload)
+                    {
+                        update_thinking(&mut thinking, &notification);
+                    }
+                }
+                EntryType::SessionOpen
+                | EntryType::Prompt
+                | EntryType::FollowUp
+                | EntryType::TurnEnd
+                | EntryType::Permission
+                | EntryType::SessionClose => thinking = false,
+            },
+        }
+    }
+    thinking
+}
+
+fn update_thinking(thinking: &mut bool, notification: &SessionUpdateNotification) {
+    match &notification.update {
+        crate::acp::SessionUpdate::AgentThoughtChunk { .. } => {
+            if notification.text().is_some_and(|text| !text.is_empty()) {
+                *thinking = true;
+            }
+        }
+        crate::acp::SessionUpdate::AgentMessageChunk { .. }
+        | crate::acp::SessionUpdate::UserMessageChunk { .. } => {
+            if notification.text().is_some_and(|text| !text.is_empty()) {
+                *thinking = false;
+            }
+        }
+        crate::acp::SessionUpdate::ToolCall { .. }
+        | crate::acp::SessionUpdate::ToolCallUpdate { .. } => *thinking = false,
+        _ => {}
+    }
+}
+
 fn notification_message(notification: &SessionUpdateNotification) -> Option<Message> {
     let actor = match notification.update {
         crate::acp::SessionUpdate::UserMessageChunk { .. } => Actor::User,
@@ -409,7 +456,10 @@ mod tests {
 
     use crate::acp::{ContentBlock, SessionId, SessionUpdate, SessionUpdateNotification};
 
-    use super::{Actor, EntryType, MessageKind, Writer, conversation, extract, messages, read};
+    use super::{
+        Actor, EntryType, MessageKind, Writer, conversation, ends_in_thinking, extract, messages,
+        read,
+    };
 
     fn legacy(update: SessionUpdate) -> String {
         serde_json::to_string(&SessionUpdateNotification {
@@ -686,6 +736,38 @@ mod tests {
                 ),
             ]
         );
+    }
+
+    #[test]
+    fn ends_in_thinking_tracks_the_latest_activity() {
+        let thought = legacy(SessionUpdate::AgentThoughtChunk {
+            content: ContentBlock::text("Checking the tests."),
+            message_id: None,
+        });
+        assert!(ends_in_thinking(&thought));
+
+        let with_plan = format!(
+            "{thought}\n{}",
+            legacy(SessionUpdate::Plan { entries: vec![] })
+        );
+        assert!(ends_in_thinking(&with_plan));
+
+        let with_answer = format!("{thought}\n{}", legacy(text_update("Done.")));
+        assert!(!ends_in_thinking(&with_answer));
+
+        let with_tool = format!(
+            "{thought}\n{}",
+            legacy(SessionUpdate::ToolCall {
+                tool_call_id: "call-1".to_string(),
+                title: Some("Run cargo test".to_string()),
+                kind: None,
+                status: None,
+                content: Vec::new(),
+                locations: Vec::new(),
+                raw_input: None,
+            })
+        );
+        assert!(!ends_in_thinking(&with_tool));
     }
 
     #[test]

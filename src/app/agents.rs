@@ -1704,6 +1704,12 @@ impl App {
                     ),
                     _ => {}
                 }
+                if matches!(
+                    &notification.update,
+                    SessionUpdate::ToolCall { .. } | SessionUpdate::ToolCallUpdate { .. }
+                ) {
+                    close_thought(activity);
+                }
                 if let Some(text) = notification.text() {
                     append_output(activity, text);
                     let actor = match notification.update {
@@ -1856,6 +1862,23 @@ fn byte_index(text: &str, char_index: usize) -> usize {
     text.char_indices()
         .nth(char_index)
         .map_or(text.len(), |(index, _)| index)
+}
+
+/// Marks the end of a trailing thought when a tool call arrives, so the view
+/// stops treating the agent as thinking while the tool runs. The marker carries
+/// no text and is not displayed; the thought block is kept for the toggle.
+fn close_thought(activity: &mut AgentActivity) {
+    if activity
+        .messages
+        .last()
+        .is_some_and(|message| message.kind == MessageKind::Thought)
+    {
+        activity.messages.push(Message {
+            actor: Actor::System,
+            kind: MessageKind::Event,
+            text: String::new(),
+        });
+    }
 }
 
 /// Appends a message to the live conversation, merging consecutive chunks of

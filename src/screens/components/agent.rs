@@ -529,18 +529,36 @@ fn render_output(frame: &mut Frame, area: Rect, panel: &AgentPanelView<'_>, ui: 
     // transcript and the closing note keep every block.
     let visible: Vec<&Message> = messages
         .iter()
+        .filter(|message| !message.text.is_empty())
         .filter(|message| panel.show_thinking || message.kind != MessageKind::Thought)
         .collect();
-    let hidden = messages.len() - visible.len();
+    let hidden = if panel.show_thinking {
+        0
+    } else {
+        messages
+            .iter()
+            .filter(|message| message.kind == MessageKind::Thought)
+            .count()
+    };
+    let thinking = !panel.show_thinking && is_thinking(panel, messages);
+    let ellipsis = if ui.glyphs().is_ascii() { "..." } else { "…" };
+    let blocks = if hidden == 1 { "block" } else { "blocks" };
     if visible.is_empty() {
-        let blocks = if hidden == 1 { "block" } else { "blocks" };
-        frame.render_widget(
-            Paragraph::new(format!(
+        let placeholder = if thinking {
+            format!(
+                "Agent is thinking{ellipsis} Press t to show it \
+                 ({hidden} hidden {blocks})."
+            )
+        } else {
+            format!(
                 "The agent has only been thinking so far ({hidden} hidden {blocks}). \
                  Press t to show it."
-            ))
-            .style(ui.muted_style())
-            .wrap(Wrap { trim: false }),
+            )
+        };
+        frame.render_widget(
+            Paragraph::new(placeholder)
+                .style(ui.muted_style())
+                .wrap(Wrap { trim: false }),
             area,
         );
         return;
@@ -549,8 +567,6 @@ fn render_output(frame: &mut Frame, area: Rect, panel: &AgentPanelView<'_>, ui: 
     // A compact line reports the hidden blocks without flooding the screen.
     let mut body_area = area;
     if hidden > 0 && area.height > 1 {
-        let ellipsis = if ui.glyphs().is_ascii() { "..." } else { "…" };
-        let blocks = if hidden == 1 { "block" } else { "blocks" };
         frame.render_widget(
             Paragraph::new(Line::styled(
                 format!("{ellipsis} {hidden} thinking {blocks} hidden · t shows them"),
@@ -565,7 +581,15 @@ fn render_output(frame: &mut Frame, area: Rect, panel: &AgentPanelView<'_>, ui: 
         };
     }
 
-    let text = conversation_text(&visible, ui);
+    let mut lines = conversation_lines(&visible, ui);
+    if thinking {
+        lines.push(Line::default());
+        lines.push(Line::styled(
+            format!("Agent is thinking{ellipsis} Press t to show it"),
+            ui.muted_style().add_modifier(Modifier::ITALIC),
+        ));
+    }
+    let text = ratatui::text::Text::from(lines);
     let total_lines = wrapped_line_count(&text.to_string(), body_area.width);
     frame.render_widget(
         Paragraph::new(text)
@@ -575,10 +599,27 @@ fn render_output(frame: &mut Frame, area: Rect, panel: &AgentPanelView<'_>, ui: 
     );
 }
 
-/// Builds the styled conversation. The label, marker and spacing tell the
-/// participants apart even with colors disabled or the ASCII glyph set.
+/// Whether the agent is currently thinking: its last message is a hidden
+/// thought, and a live run has not ended the turn or moved to a tool call.
+fn is_thinking(panel: &AgentPanelView<'_>, messages: &[Message]) -> bool {
+    if !messages
+        .last()
+        .is_some_and(|message| message.kind == MessageKind::Thought)
+    {
+        return false;
+    }
+    if panel.show_live {
+        return panel
+            .active
+            .is_some_and(|active| active.state == AgentRunState::Running);
+    }
+    panel.transcript.is_some_and(transcript::ends_in_thinking)
+}
+
+/// Builds the styled conversation lines. The label, marker and spacing tell
+/// the participants apart even with colors disabled or the ASCII glyph set.
 /// Thinking bodies are muted and italic, apart from the agent's answers.
-fn conversation_text(messages: &[&Message], ui: &UiContext) -> ratatui::text::Text<'static> {
+fn conversation_lines(messages: &[&Message], ui: &UiContext) -> Vec<Line<'static>> {
     let mut lines: Vec<Line<'static>> = Vec::new();
     for (index, message) in messages.iter().enumerate() {
         if index > 0 {
@@ -599,7 +640,7 @@ fn conversation_text(messages: &[&Message], ui: &UiContext) -> ratatui::text::Te
             lines.push(Line::styled(format!("  {line}"), body_style));
         }
     }
-    ratatui::text::Text::from(lines)
+    lines
 }
 
 fn message_style(message: &Message, ui: &UiContext) -> (&'static str, &'static str, Style) {
@@ -1507,10 +1548,89 @@ mod tests {
             &UiContext::default(),
         );
 
-        assert!(text.contains("only been thinking so far"), "{text}");
+        assert!(
+            text.contains("Agent is thinking… Press t to show it"),
+            "{text}"
+        );
         assert!(text.contains("1 hidden block"), "{text}");
-        assert!(text.contains("Press t to show it"), "{text}");
         assert!(!text.contains("Still reasoning."), "{text}");
+    }
+
+    #[test]
+    fn visible_brief_and_prompt_keep_the_thinking_placeholder() {
+        let messages = vec![
+            Message {
+                actor: Actor::Pmp,
+                kind: MessageKind::Message,
+                text: "Implement the task.".to_string(),
+            },
+            Message {
+                actor: Actor::User,
+                kind: MessageKind::Message,
+                text: "Please continue.".to_string(),
+            },
+            thought("Still reasoning."),
+        ];
+        let text = render_panel_text(
+            &output_panel(&messages, false),
+            90,
+            24,
+            &UiContext::default(),
+        );
+
+        assert!(text.contains("Implement the task."), "{text}");
+        assert!(text.contains("Please continue."), "{text}");
+        assert!(text.contains("1 thinking block hidden"), "{text}");
+        assert!(
+            text.contains("Agent is thinking… Press t to show it"),
+            "{text}"
+        );
+        assert!(!text.contains("Still reasoning."), "{text}");
+
+        let shown = render_panel_text(
+            &output_panel(&messages, true),
+            90,
+            24,
+            &UiContext::default(),
+        );
+        assert!(shown.contains("Still reasoning."), "{shown}");
+        assert!(!shown.contains("Agent is thinking"), "{shown}");
+    }
+
+    #[test]
+    fn thinking_placeholder_disappears_when_an_answer_or_the_turn_arrives() {
+        let mut messages = vec![
+            Message {
+                actor: Actor::Pmp,
+                kind: MessageKind::Message,
+                text: "Implement the task.".to_string(),
+            },
+            thought("Streaming thought."),
+        ];
+        let streaming = render_panel_text(
+            &output_panel(&messages, false),
+            90,
+            24,
+            &UiContext::default(),
+        );
+        assert!(streaming.contains("Agent is thinking"), "{streaming}");
+
+        messages.push(answer("Here is the answer."));
+        let answered = render_panel_text(
+            &output_panel(&messages, false),
+            90,
+            24,
+            &UiContext::default(),
+        );
+        assert!(answered.contains("Here is the answer."), "{answered}");
+        assert!(!answered.contains("Agent is thinking"), "{answered}");
+
+        messages.pop();
+        let mut finished_panel = output_panel(&messages, false);
+        finished_panel.active.as_mut().unwrap().state = AgentRunState::WaitingReply;
+        let finished = render_panel_text(&finished_panel, 90, 24, &UiContext::default());
+        assert!(finished.contains("Implement the task."), "{finished}");
+        assert!(!finished.contains("Agent is thinking"), "{finished}");
     }
 
     #[test]
@@ -1544,6 +1664,66 @@ mod tests {
         let shown = render_panel_text(&panel, 90, 24, &UiContext::default());
         assert!(shown.contains("Internal reasoning."), "{shown}");
         assert!(shown.contains("AGENT · THINKING"), "{shown}");
+    }
+
+    #[test]
+    fn saved_transcripts_show_the_thinking_placeholder_until_visible_activity() {
+        let prompt_line = serde_json::to_string(&crate::acp::SessionUpdateNotification {
+            session_id: crate::acp::SessionId::new("sess-1"),
+            update: crate::acp::SessionUpdate::UserMessageChunk {
+                content: crate::acp::ContentBlock::text("Please continue."),
+                message_id: None,
+            },
+        })
+        .unwrap();
+        let thought_line = serde_json::to_string(&crate::acp::SessionUpdateNotification {
+            session_id: crate::acp::SessionId::new("sess-1"),
+            update: crate::acp::SessionUpdate::AgentThoughtChunk {
+                content: crate::acp::ContentBlock::text("Internal reasoning."),
+                message_id: None,
+            },
+        })
+        .unwrap();
+        let tool_line = serde_json::to_string(&crate::acp::SessionUpdateNotification {
+            session_id: crate::acp::SessionId::new("sess-1"),
+            update: crate::acp::SessionUpdate::ToolCall {
+                tool_call_id: "call-1".to_string(),
+                title: Some("Run cargo test".to_string()),
+                kind: None,
+                status: None,
+                content: Vec::new(),
+                locations: Vec::new(),
+                raw_input: None,
+            },
+        })
+        .unwrap();
+        let thinking_jsonl = format!("{prompt_line}\n{thought_line}");
+        let tool_jsonl = format!("{thinking_jsonl}\n{tool_line}");
+        let history = vec![history_run(
+            "claude",
+            crate::domain::agent_run::AgentRunStatus::Finished,
+            "done",
+        )];
+        let mut panel = output_panel(&[], false);
+        panel.active = None;
+        panel.show_live = false;
+        panel.history = &history;
+        panel.transcript = Some(&thinking_jsonl);
+
+        let thinking = render_panel_text(&panel, 90, 24, &UiContext::default());
+        assert!(thinking.contains("Please continue."), "{thinking}");
+        assert!(thinking.contains("1 thinking block hidden"), "{thinking}");
+        assert!(
+            thinking.contains("Agent is thinking… Press t to show it"),
+            "{thinking}"
+        );
+        assert!(!thinking.contains("Internal reasoning."), "{thinking}");
+
+        panel.transcript = Some(&tool_jsonl);
+        let tool = render_panel_text(&panel, 90, 24, &UiContext::default());
+        assert!(tool.contains("Please continue."), "{tool}");
+        assert!(!tool.contains("Agent is thinking"), "{tool}");
+        assert!(tool.contains("1 thinking block hidden"), "{tool}");
     }
 
     #[test]
