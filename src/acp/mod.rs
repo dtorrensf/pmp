@@ -39,9 +39,10 @@ pub use models::{ModelChoice, ModelPicker, effective_model, resolve_requested};
 pub use permissions::{Allowlist, Decision, PermissionRequest, Rule};
 pub use protocol::{
     AgentCapabilities, AuthMethod, CancelNotification, ContentBlock, Cost, Implementation,
-    InitializeResponse, McpCapabilities, McpServer, NewSessionRequest, PROTOCOL_VERSION, PlanEntry,
-    PromptCapabilities, PromptRequest, PromptResponse, SessionConfigOption, SessionId,
-    SessionUpdate, SessionUpdateNotification, StopReason, ToolCallStatus, ToolKind, Usage,
+    InitializeResponse, LoadSessionRequest, LoadSessionResponse, McpCapabilities, McpServer,
+    NewSessionRequest, PROTOCOL_VERSION, PlanEntry, PromptCapabilities, PromptRequest,
+    PromptResponse, SessionConfigOption, SessionId, SessionUpdate, SessionUpdateNotification,
+    StopReason, ToolCallStatus, ToolKind, Usage,
 };
 pub use tasks::send_implement_task;
 pub use transport::{Incoming, RequestId, RpcError, TransportError};

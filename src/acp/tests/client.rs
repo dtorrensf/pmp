@@ -6,7 +6,7 @@
 
 use std::path::Path;
 use std::sync::{Arc, Mutex};
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use serde_json::json;
 
@@ -740,5 +740,239 @@ async fn garbage_mid_prompt_fails_the_turn_and_closes_the_connection() {
         error.user_message()
     );
     assert!(client.is_closed());
+    client.shutdown().await;
+}
+
+#[tokio::test]
+async fn load_session_replays_history_in_order_and_returns_config_options() {
+    let options = SimOptions {
+        load_updates: vec![
+            json!({
+                "sessionUpdate": "user_message_chunk",
+                "content": { "type": "text", "text": "the question" },
+            }),
+            json!({
+                "sessionUpdate": "agent_thought_chunk",
+                "content": { "type": "text", "text": "checking context" },
+            }),
+            json!({
+                "sessionUpdate": "agent_message_chunk",
+                "content": { "type": "text", "text": "the answer" },
+            }),
+        ],
+        config_options: vec![json!({
+            "id": "model",
+            "name": "Model",
+            "category": "model",
+            "type": "select",
+            "currentValue": "opus",
+            "options": [
+                { "value": "sonnet", "name": "Sonnet" },
+                { "value": "opus", "name": "Opus" }
+            ]
+        })],
+        ..SimOptions::default()
+    };
+    let (client, agent) = sim::spawn(options).await;
+    client.initialize().await.unwrap();
+    let workspace = workspace();
+    let session = SessionId::new("sess-existing");
+    let mut events = client.subscribe();
+
+    let response = client
+        .load_session_response(&session, workspace.path())
+        .await
+        .expect("the session reopens");
+    let model = crate::acp::protocol::model_option(&response.config_options).unwrap();
+    assert_eq!(model.current_text(), Some("opus"));
+
+    let updates: Vec<_> = drain(&mut events)
+        .into_iter()
+        .map(|event| match event {
+            AcpEvent::Update(notification) => notification,
+            other => panic!("unexpected event: {other:?}"),
+        })
+        .collect();
+    let kinds: Vec<&str> = updates.iter().map(|u| u.update.kind()).collect();
+    assert_eq!(
+        kinds,
+        [
+            "user_message_chunk",
+            "agent_thought_chunk",
+            "agent_message_chunk"
+        ]
+    );
+    assert!(updates.iter().all(|update| update.session_id == session));
+    assert_eq!(updates[0].text(), Some("the question"));
+    assert_eq!(updates[2].text(), Some("the answer"));
+
+    let params = agent.load_session_params().expect("session/load was sent");
+    let expected = std::path::absolute(workspace.path()).unwrap();
+    assert_eq!(params["sessionId"], "sess-existing");
+    assert_eq!(params["cwd"], expected.to_string_lossy().as_ref());
+    assert!(
+        params.get("mcpServers").is_none(),
+        "no servers are injected yet"
+    );
+    assert!(
+        agent.prompt_params().is_none(),
+        "loading a session never sends a prompt"
+    );
+    client.shutdown().await;
+}
+
+#[tokio::test]
+async fn load_session_with_reconnects_mcp_servers_and_accepts_no_config_options() {
+    use crate::acp::{LoadSessionRequest, McpServer};
+
+    let (client, agent) = sim::spawn(SimOptions::default()).await;
+    client.initialize().await.unwrap();
+    let workspace = workspace();
+    let request = LoadSessionRequest {
+        session_id: SessionId::new("sess-existing"),
+        cwd: workspace.path().to_string_lossy().into_owned(),
+        mcp_servers: vec![McpServer {
+            name: "pmp".to_string(),
+            command: "/usr/local/bin/pmp".to_string(),
+            args: vec!["mcp".to_string()],
+            env: Vec::new(),
+        }],
+    };
+    let response = client
+        .load_session_response_with(request)
+        .await
+        .expect("the session reopens");
+    assert!(response.config_options.is_empty());
+
+    let params = agent.load_session_params().expect("session/load was sent");
+    assert_eq!(params["sessionId"], "sess-existing");
+    assert_eq!(params["mcpServers"][0]["name"], "pmp");
+    assert_eq!(params["mcpServers"][0]["command"], "/usr/local/bin/pmp");
+    assert!(agent.prompt_params().is_none());
+    client.shutdown().await;
+}
+
+#[tokio::test]
+async fn load_session_requires_the_agent_capability_without_falling_back() {
+    let (client, agent) = sim::spawn(SimOptions {
+        load_session: false,
+        ..SimOptions::default()
+    })
+    .await;
+    let initialization = client.initialize().await.unwrap();
+    assert!(!initialization.agent_capabilities.load_session);
+    let workspace = workspace();
+
+    let error = client
+        .load_session_response(&SessionId::new("sess-existing"), workspace.path())
+        .await
+        .expect_err("the agent cannot load sessions");
+    assert_eq!(error.code(), ErrorCode::AgentFailed);
+    assert!(!error.is_retryable());
+    assert!(
+        error.user_message().contains("loadSession")
+            && error.user_message().contains("start a new session"),
+        "{}",
+        error.user_message()
+    );
+    assert!(agent.load_session_params().is_none());
+    assert!(
+        agent.session_params().is_none(),
+        "there is no silent fallback to session/new"
+    );
+    client.shutdown().await;
+}
+
+#[tokio::test]
+async fn load_session_surfaces_the_agent_error() {
+    let (client, agent) = sim::spawn(SimOptions {
+        fail_load_session: Some("unknown session sess-existing".to_string()),
+        ..SimOptions::default()
+    })
+    .await;
+    client.initialize().await.unwrap();
+    let workspace = workspace();
+
+    let error = client
+        .load_session_response(&SessionId::new("sess-existing"), workspace.path())
+        .await
+        .expect_err("the agent rejected the load");
+    assert_eq!(error.code(), ErrorCode::AgentFailed);
+    assert!(
+        error.user_message().contains("unknown session"),
+        "{}",
+        error.user_message()
+    );
+    assert_eq!(
+        agent.load_session_params().unwrap()["sessionId"],
+        "sess-existing"
+    );
+    assert!(agent.prompt_params().is_none());
+    client.shutdown().await;
+}
+
+#[tokio::test]
+async fn load_session_rejects_an_empty_session_id_without_contacting_the_agent() {
+    let (client, agent) = sim::spawn(SimOptions::default()).await;
+    client.initialize().await.unwrap();
+    let workspace = workspace();
+
+    for id in ["", "   "] {
+        let error = client
+            .load_session_response(&SessionId::new(id), workspace.path())
+            .await
+            .expect_err("an empty session id is rejected");
+        assert_eq!(error.code(), ErrorCode::Validation);
+    }
+    assert!(agent.load_session_params().is_none());
+    assert!(agent.prompt_params().is_none());
+    client.shutdown().await;
+}
+
+#[tokio::test]
+async fn load_session_rejects_a_working_directory_that_is_not_one() {
+    let (client, agent) = sim::spawn(SimOptions::default()).await;
+    client.initialize().await.unwrap();
+
+    let error = client
+        .load_session_response(
+            &SessionId::new("sess-existing"),
+            Path::new("/definitely/not/a/pmp/workspace"),
+        )
+        .await
+        .expect_err("the directory does not exist");
+    assert_eq!(error.code(), ErrorCode::Validation);
+    assert!(agent.load_session_params().is_none());
+    client.shutdown().await;
+}
+
+#[tokio::test]
+async fn load_session_uses_the_prompt_timeout() {
+    let (client, _agent) = sim::spawn(SimOptions {
+        hang_on_load: true,
+        ..SimOptions::default()
+    })
+    .await;
+    let client = client
+        .with_request_timeout(Duration::from_secs(5))
+        .with_prompt_timeout(Duration::from_millis(40));
+    client.initialize().await.unwrap();
+    let workspace = workspace();
+
+    let started = Instant::now();
+    let error = client
+        .load_session_response(&SessionId::new("sess-existing"), workspace.path())
+        .await
+        .expect_err("the replay deadline fires");
+    assert_eq!(error.code(), ErrorCode::AgentFailed);
+    assert!(
+        error.user_message().contains("timed out after 40ms"),
+        "{}",
+        error.user_message()
+    );
+    assert!(
+        started.elapsed() < Duration::from_secs(1),
+        "session/load must not wait for the short request timeout"
+    );
     client.shutdown().await;
 }
