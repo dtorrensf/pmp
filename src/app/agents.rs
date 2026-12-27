@@ -23,7 +23,7 @@ use crate::acp::{
 };
 use crate::app::App;
 use crate::application::assistant::{FormDraft, PreparedAssistant};
-use crate::application::runs::{self, CleanupOptions, PreparedRun};
+use crate::application::runs::{self, CleanupOptions, PreparedResume, PreparedRun};
 use crate::config::AgentProfile;
 use crate::domain::agent_run::{AgentRun as RunRecord, AgentRunStatus, CleanupState};
 use crate::domain::error::AppError;
@@ -34,6 +34,7 @@ use crate::screens::components::agent::{
 use crate::tui::events::{
     AgentEvent, AgentSessionClosed, AgentTurnFinished, AgentTurnStarted, PermissionAsk,
 };
+use crate::tui::sessions::ResumedRun;
 use crate::tui::transcript::{self, Actor, Message, MessageKind};
 
 /// The decision behind each choice of the permission dialog, in the order of
@@ -694,9 +695,143 @@ impl App {
         self.pending_agent_request.take()
     }
 
+    /// The closed run the loop must reopen, exactly once.
+    pub fn take_agent_resume(&mut self) -> Option<PreparedResume> {
+        self.pending_agent_resume.take()
+    }
+
     /// The session to cancel, exactly once.
     pub fn take_cancel_request(&mut self) -> Option<SessionId> {
         self.pending_cancel.take()
+    }
+
+    /// Validates the run selected in the panel and queues reopening its ACP
+    /// session. Every refusal is a toast and leaves the panel unchanged.
+    pub(crate) fn request_resume_selected(&mut self) {
+        if self.pending_agent_resume.is_some() {
+            return;
+        }
+        if self.active_run.is_some() {
+            self.push_error("an agent session is already active; close it before reopening a run");
+            return;
+        }
+        let Some(run_id) = self
+            .agent_panel
+            .as_ref()
+            .and_then(|panel| panel.history.get(panel.selected_run))
+            .and_then(|run| run.id)
+        else {
+            self.push_error("no run is selected in the history");
+            return;
+        };
+        match runs::prepare_resume(self.repo.as_ref(), run_id, &self.agent_profiles) {
+            Ok(prepared) => self.pending_agent_resume = Some(prepared),
+            Err(error) => self.push_error(error.user_message()),
+        }
+    }
+
+    /// A closed run was reopened: follow it live with its replayed history and
+    /// an empty composer, keeping the persisted row terminal until the first
+    /// follow-up.
+    pub(crate) fn agent_session_resumed(
+        &mut self,
+        prepared: &PreparedResume,
+        resumed: &ResumedRun,
+    ) {
+        let timeout = self.agent_idle_timeout;
+        let now = (self.clock)();
+        self.agents.remove(&resumed.session);
+        self.active_run = Some(AgentRun {
+            task_id: prepared.task_id,
+            task_name: prepared.task_name.clone(),
+            version_id: prepared.version_id,
+            agent: prepared.agent.clone(),
+            prompt: String::new(),
+            session: Some(resumed.session.clone()),
+            run_id: Some(prepared.run_id),
+            turn: 0,
+            queued: 0,
+            state: AgentRunState::WaitingReply,
+            model: resumed.model.clone(),
+            cancel_requested: false,
+            last_turn_cancelled: false,
+            idle_deadline: if timeout.is_zero() {
+                None
+            } else {
+                now.checked_add(timeout)
+            },
+            idle_keep_open: false,
+            idle_paused_since: None,
+            closing: false,
+        });
+        for notification in &resumed.replay {
+            self.record_agent_event(AgentEvent {
+                session: resumed.session.clone(),
+                agent: prepared.agent.clone(),
+                event: AcpEvent::Update(notification.clone()),
+            });
+        }
+        self.agents
+            .entry(resumed.session.clone())
+            .or_insert_with(|| AgentActivity {
+                agent: prepared.agent.clone(),
+                output: "[agent] ".to_string(),
+                ..AgentActivity::default()
+            });
+        self.agent_drafts.remove(&prepared.task_id);
+        if self
+            .agent_panel
+            .as_ref()
+            .is_some_and(|panel| panel.task_id == prepared.task_id)
+        {
+            self.refresh_agent_panel(prepared.task_id);
+        } else {
+            self.open_agent_panel(prepared.task_id);
+        }
+        if let Some(panel) = self.agent_panel.as_mut() {
+            panel.show_live = true;
+            panel.history_open = false;
+            panel.cleanup = None;
+            panel.scroll = 0;
+            panel.input_focused = false;
+        }
+        self.sync_active_agent_indicator();
+        self.push_success(format!(
+            "Agent {} reopened run #{}",
+            prepared.agent, prepared.run_id
+        ));
+        if let Some(warning) = &resumed.warning {
+            self.push_info(warning.clone());
+        }
+    }
+
+    /// Reopening failed: report it and leave the panel showing persisted
+    /// history, with no live session and no changes to the row or worktree.
+    pub(crate) fn agent_resume_failed(&mut self, message: impl Into<String>) {
+        self.push_error(message.into());
+        self.sync_active_agent_indicator();
+    }
+
+    /// A follow-up could not reopen the persisted row: the session stays open
+    /// and idle so the user can retry, with the error as a toast.
+    pub(crate) fn agent_follow_up_rejected(&mut self, message: impl Into<String>) {
+        self.push_error(message.into());
+        let timeout = self.agent_idle_timeout;
+        let now = (self.clock)();
+        if let Some(run) = self.active_run.as_mut() {
+            run.state = AgentRunState::WaitingReply;
+            run.cancel_requested = false;
+            run.last_turn_cancelled = false;
+            run.idle_keep_open = false;
+            run.idle_paused_since = None;
+            run.idle_deadline = if timeout.is_zero() {
+                None
+            } else {
+                now.checked_add(timeout)
+            };
+            run.closing = false;
+        }
+        self.sync_active_agent_indicator();
     }
 
     /// The session exists: the run moves from starting to running, or asks for
@@ -1221,6 +1356,7 @@ impl App {
         let mut open_transcript = false;
         let mut open_cleanup = false;
         let mut open_editor = false;
+        let mut open_resume = false;
         if let Some(panel) = self.agent_panel.as_mut() {
             match code {
                 KeyCode::Esc | KeyCode::Char('h') => panel.history_open = false,
@@ -1245,6 +1381,13 @@ impl App {
                     panel.transcript = None;
                     open_transcript = true;
                 }
+                KeyCode::Char('r')
+                    if matches!(modifiers, KeyModifiers::NONE | KeyModifiers::SHIFT)
+                        && panel.history.get(panel.selected_run).is_some() =>
+                {
+                    panel.history_open = false;
+                    open_resume = true;
+                }
                 KeyCode::Char('c') => {
                     panel.history_open = false;
                     open_cleanup = true;
@@ -1265,6 +1408,9 @@ impl App {
         }
         if open_editor {
             self.open_agent_worktree();
+        }
+        if open_resume {
+            self.request_resume_selected();
         }
     }
 
@@ -1334,6 +1480,16 @@ impl App {
                     .is_some_and(|panel| panel.input_focused)
                     && self.handle_follow_up_input(code, modifiers)
                 {
+                    return true;
+                }
+                if code == KeyCode::Char('r')
+                    && modifiers == KeyModifiers::NONE
+                    && self
+                        .agent_panel
+                        .as_ref()
+                        .is_some_and(|panel| !panel.show_live && !panel.history_open)
+                {
+                    self.request_resume_selected();
                     return true;
                 }
                 if code == KeyCode::Char('y') && modifiers == KeyModifiers::NONE {

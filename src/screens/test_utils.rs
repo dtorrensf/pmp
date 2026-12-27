@@ -420,6 +420,9 @@ impl crate::db::repository::RunRepository for FaultyRepository {
     ) -> Result<(), AppError> {
         unexpected!("set_agent_run_cleanup_state")
     }
+    fn reopen_agent_run(&self, _: i64) -> Result<crate::domain::agent_run::AgentRun, AppError> {
+        unexpected!("reopen_agent_run")
+    }
     fn finish_agent_run(
         &self,
         _: i64,

@@ -80,6 +80,8 @@ pub struct Message {
 pub enum EntryType {
     /// The ACP session was created.
     SessionOpen,
+    /// A closed ACP session was reopened over its retained worktree.
+    SessionResume,
     /// The first prompt of the session (the PMP implementation prompt).
     Prompt,
     /// A follow-up written by the user in the panel.
@@ -98,6 +100,7 @@ impl EntryType {
     pub fn as_str(self) -> &'static str {
         match self {
             Self::SessionOpen => "session_open",
+            Self::SessionResume => "session_resume",
             Self::Prompt => "prompt",
             Self::FollowUp => "follow_up",
             Self::SessionUpdate => "session_update",
@@ -289,6 +292,7 @@ pub fn ends_in_thinking(jsonl: &str) -> bool {
                     }
                 }
                 EntryType::SessionOpen
+                | EntryType::SessionResume
                 | EntryType::Prompt
                 | EntryType::FollowUp
                 | EntryType::TurnEnd
@@ -352,6 +356,11 @@ fn entry_message(entry: &Entry) -> Option<Message> {
             Actor::System,
             MessageKind::Event,
             format!("session {} opened", text_of(payload, "session")),
+        ),
+        EntryType::SessionResume => (
+            Actor::System,
+            MessageKind::Event,
+            format!("session {} reopened", text_of(payload, "session")),
         ),
         EntryType::TurnEnd => {
             let outcome = text_of(payload, "outcome");

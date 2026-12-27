@@ -12,7 +12,7 @@ use crate::db::repository::{
 };
 use crate::db::sqlite::SqliteRepository;
 use crate::db::stub::StubRepository;
-use crate::domain::agent_run::AgentRunStatus;
+use crate::domain::agent_run::{AgentRunStatus, CleanupState, RunWorkspace};
 use crate::domain::error::{AppError, ErrorCode};
 use crate::domain::project::Project;
 use crate::domain::task::{Priority, Status, Task};
@@ -1879,6 +1879,137 @@ fn an_agent_run_cannot_finish_while_running() {
             repo.get_agent_run(run.id.unwrap()).unwrap().status,
             AgentRunStatus::Running,
             "{name}"
+        );
+    });
+}
+
+fn run_workspace(path: &str) -> RunWorkspace {
+    RunWorkspace {
+        repository_path: "/tmp/checkout".to_string(),
+        path: path.to_string(),
+        branch: "pmp/task-1-run-1".to_string(),
+        base_commit: "abcdef1234567890".to_string(),
+        state: CleanupState::Active,
+    }
+}
+
+#[test]
+fn reopening_an_agent_run_only_accepts_terminal_retained_workspaces() {
+    for_each_repo(|name, repo| {
+        let task_id = create_task(repo);
+        let running = repo.begin_agent_run(task_id, "claude", "sess-run").unwrap();
+        let run_id = running.id.unwrap();
+        repo.attach_agent_run_workspace(run_id, &run_workspace("/tmp/worktrees/run-1"))
+            .unwrap();
+
+        let error = repo
+            .reopen_agent_run(run_id)
+            .expect_err("a running row cannot be reopened");
+        assert!(
+            matches!(error, AppError::Validation(_)),
+            "{name}: expected validation, got {error:?}"
+        );
+        assert_eq!(
+            repo.get_agent_run(run_id).unwrap().status,
+            AgentRunStatus::Running,
+            "{name}"
+        );
+
+        let finished = repo
+            .finish_agent_run(
+                run_id,
+                AgentRunStatus::Finished,
+                Some("end_turn"),
+                "first summary",
+                "first note",
+            )
+            .unwrap();
+        assert_eq!(
+            finished.workspace.unwrap().state,
+            CleanupState::Retained,
+            "{name}"
+        );
+        let notes_before = repo.list_task_notes(task_id).unwrap().len();
+        let reopened = repo.reopen_agent_run(run_id).unwrap_or_else(|error| {
+            panic!("{name}: cannot reopen a terminal retained run: {error}")
+        });
+        assert_eq!(reopened.status, AgentRunStatus::Running, "{name}");
+        assert_eq!(
+            reopened.workspace.as_ref().map(|workspace| workspace.state),
+            Some(CleanupState::Active),
+            "{name}"
+        );
+        assert!(reopened.finished_at.is_none(), "{name}");
+        assert!(reopened.stop_reason.is_none(), "{name}");
+        assert!(reopened.summary.is_none(), "{name}");
+        assert_eq!(
+            repo.list_task_notes(task_id).unwrap().len(),
+            notes_before,
+            "{name}: reopening does not write a note"
+        );
+
+        let finished_again = repo
+            .finish_agent_run(
+                run_id,
+                AgentRunStatus::Finished,
+                Some("end_turn"),
+                "second summary",
+                "second note",
+            )
+            .unwrap_or_else(|error| panic!("{name}: cannot finish reopened run: {error}"));
+        assert_eq!(finished_again.status, AgentRunStatus::Finished, "{name}");
+        assert_eq!(
+            finished_again
+                .workspace
+                .as_ref()
+                .map(|workspace| workspace.state),
+            Some(CleanupState::Retained),
+            "{name}"
+        );
+        assert_eq!(
+            repo.list_task_notes(task_id).unwrap().len(),
+            notes_before + 1,
+            "{name}: the next finish writes one note"
+        );
+
+        for state in [CleanupState::Removed, CleanupState::BranchRemoved] {
+            repo.set_agent_run_cleanup_state(run_id, state).unwrap();
+            let error = repo
+                .reopen_agent_run(run_id)
+                .expect_err("only retained worktrees can be reopened");
+            assert!(
+                matches!(error, AppError::Validation(_)),
+                "{name}: {state:?} should be rejected, got {error:?}"
+            );
+            assert_eq!(
+                repo.get_agent_run(run_id).unwrap().status,
+                AgentRunStatus::Finished,
+                "{name}: a refused reopen leaves the row unchanged"
+            );
+        }
+
+        let bare = repo
+            .begin_agent_run(task_id, "claude", "sess-bare")
+            .unwrap_or_else(|error| panic!("{name}: cannot begin bare run: {error}"));
+        repo.finish_agent_run(
+            bare.id.unwrap(),
+            AgentRunStatus::Failed,
+            None,
+            "failed",
+            "failed note",
+        )
+        .unwrap();
+        let error = repo
+            .reopen_agent_run(bare.id.unwrap())
+            .expect_err("a run without a worktree cannot be reopened");
+        assert!(
+            matches!(error, AppError::Validation(_)),
+            "{name}: expected validation, got {error:?}"
+        );
+        assert_eq!(
+            repo.resume_agent_run(bare.id.unwrap()).unwrap_err().code(),
+            ErrorCode::Validation,
+            "{name}: resume alias uses the same transition"
         );
     });
 }

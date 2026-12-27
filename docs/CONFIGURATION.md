@@ -431,7 +431,7 @@ checkout or with `--discard-commits`. The review flow is described in
 
 The transcript at `<data dir>/runs/<run id>.jsonl` is versioned JSONL. Each
 line is `{ v: 2, run_id, turn, ts, actor: pmp|user|agent|system, type:
-session_open|prompt|follow_up|session_update|turn_end|permission|session_close,
+session_open|session_resume|prompt|follow_up|session_update|turn_end|permission|session_close,
 payload }`, with the profile's secret `env` values redacted and the file/directory created
 with restrictive permissions. Older bare `session/update` transcripts are
 still readable. The note keeps only the agent's text (never the prompts).
@@ -441,15 +441,38 @@ not in task notes; the implementation prompt also asks the agent to use
 `add_task_note` only for milestones, decisions and verification, never to repeat
 the closing summary.
 
+**Reopening a closed run (`r`).** A terminal (`finished`, `failed` or
+`cancelled`) run with a real ACP session id, `cleanup_state = retained` and an
+existing worktree directory can be reopened from the history overlay or a saved
+run view as long as its task is not `done`, its saved profile is still
+configured and no other session is active. PMP launches the profile with the
+worktree as cwd, requires `agentCapabilities.loadSession`, subscribes before
+calling `session/load` with the saved `sessionId`, exact `cwd` and the same
+PMP MCP server (`project_id`, `run_id`, `task_id`, data dir), and captures the
+replayed updates for the live conversation without rewriting them into the
+historical JSONL. The JSONL gets a `session_resume` marker; later turns keep
+the same `transcript_path`. The saved model is applied when the agent returns
+`configOptions` and still offers it; otherwise the restored model is kept with
+a warning. The session waits for a reply without sending a prompt, the panel
+opens live with the follow-up box (`reopened` instead of turn 0) and the first
+follow-up starts turn 1. The persisted row stays terminal/retained while idle
+and only moves back to `running`/`active` when that first follow-up is sent;
+closing without sending one changes neither the row nor notes. If the row
+transition fails no prompt is sent and the session stays open with an error.
+Any resume failure shuts the agent down and leaves the row, worktree and
+transcript untouched; the agent must still have the session stored (or
+`session/load` fails with a clear error).
+
 Inspect with **a** (TUI full-screen agent chat: compact run context with run
 number, agent, state and worktree branch, plus context tokens when the agent
 reports `usage_update`; conversation attributed per participant —PMP, agent,
 agent thinking, you and system—, thinking hidden by default with a compact
 hidden-block count and `t` to show/hide it, newest saved transcript loaded
 automatically when there is no live session, `h` opens the run history overlay
-(`↑/↓`, **Enter** loads a transcript, `c` cleans up), `↑/↓`, `PgUp/PgDn`,
-`End`, `l` returns to the live session, `i` + **Enter** for a follow-up,
-`Ctrl+x`, `Ctrl+d`, `Esc` closes the overlay or returns and keeps the draft),
+(`↑/↓`, **Enter** loads a transcript, `r` reopens the selected closed run, `c`
+cleans up), `↑/↓`, `PgUp/PgDn`, `End`, `l` returns to the live session, `i` +
+**Enter** for a follow-up, `Ctrl+x`, `Ctrl+d`, `Esc` closes the overlay or
+returns and keeps the draft),
 `list_agent_runs` (MCP), `pmp task` output, `pmp doctor`. See
 [Sending a task to an agent](../README.md#sending-a-task-to-an-agent).
 

@@ -26,6 +26,7 @@ pub mod transcript;
 use crate::app::App;
 use crate::app::agents::AgentRequest;
 use crate::app::assistant::AssistantRequest;
+use crate::application::runs::PreparedResume;
 use crate::config::{AppearanceConfig, Config};
 use crate::editor;
 use crate::screens::components::agent;
@@ -372,7 +373,11 @@ where
         if let Some((session, text)) = app.take_follow_up()
             && let Err(error) = sessions.send_follow_up(&session, text)
         {
-            app.agent_follow_up_failed(error.user_message());
+            if sessions.awaiting_reopen(&session) {
+                app.agent_follow_up_rejected(error.user_message());
+            } else {
+                app.agent_follow_up_failed(error.user_message());
+            }
         }
         if let Some(session) = app.take_session_close() {
             match sessions.close(&session).await {
@@ -418,6 +423,9 @@ where
         }
         if let Some(request) = app.take_agent_request() {
             start_agent_run(app, sessions, request).await;
+        }
+        if let Some(prepared) = app.take_agent_resume() {
+            resume_agent_run(app, sessions, prepared).await;
         }
         if let Some((session, text)) = app.take_assistant_follow_up()
             && let Err(error) = sessions.send_assistant_follow_up(&session, text)
@@ -537,6 +545,22 @@ async fn start_agent_run(app: &mut App, sessions: &mut AgentSessions, request: A
             app.dispatch(Action::Refresh);
         }
         Err(error) => app.agent_start_failed(error.user_message()),
+    }
+}
+
+/// Reopens a closed run over its retained worktree. A failure leaves the
+/// history view and the persisted row, worktree and transcript untouched and
+/// becomes an error toast.
+async fn resume_agent_run(app: &mut App, sessions: &mut AgentSessions, prepared: PreparedResume) {
+    let repo = app.repo.clone();
+    match sessions.resume_task(&prepared, repo).await {
+        Ok(resumed) => {
+            app.agent_session_resumed(&prepared, &resumed);
+            // Show the restored task state without waiting for the dashboard's
+            // periodic refresh.
+            app.dispatch(Action::Refresh);
+        }
+        Err(error) => app.agent_resume_failed(error.user_message()),
     }
 }
 
@@ -2147,6 +2171,414 @@ mod tests {
         assert_eq!(repo.get_task(task_id).unwrap().status, Status::InProgress);
         assert!(app.agent_run().is_none(), "the loop recovers");
         assert!(sessions.is_empty(), "the hung child is shut down");
+        assert!(agent.finished().await);
+    }
+
+    /// A terminal run with a retained worktree, real session id and linked
+    /// transcript, ready for the TUI resume flow.
+    fn retained_sim_run(
+        repo: &Arc<StubRepository>,
+        task_id: i64,
+        worktrees: &std::path::Path,
+        runs_dir: &std::path::Path,
+        model: Option<&str>,
+    ) -> (i64, std::path::PathBuf) {
+        use crate::application::runs;
+        let prepared = runs::prepare(repo.as_ref(), task_id).unwrap();
+        let run = runs::begin(repo.as_ref(), task_id, "sim", "sess-old").unwrap();
+        let run_id = run.id.unwrap();
+        let workspace = runs::provision(repo.as_ref(), run_id, &prepared, worktrees).unwrap();
+        if let Some(model) = model {
+            runs::attach_model(repo.as_ref(), run_id, Some(model)).unwrap();
+        }
+        let transcript = runs_dir.join(format!("{run_id}.jsonl"));
+        std::fs::write(&transcript, "").unwrap();
+        runs::attach_transcript(repo.as_ref(), run_id, transcript.to_str().unwrap()).unwrap();
+        repo.finish_agent_run(
+            run_id,
+            AgentRunStatus::Finished,
+            Some("end_turn"),
+            "old summary",
+            "old note",
+        )
+        .unwrap();
+        (run_id, workspace.path)
+    }
+
+    fn resume_test_sessions(
+        sender: tokio::sync::mpsc::UnboundedSender<TuiEvent>,
+        client: crate::acp::AcpClient,
+        runs_dir: &std::path::Path,
+    ) -> AgentSessions {
+        AgentSessions::new(sender)
+            .with_runs_dir(runs_dir)
+            .with_mcp_executable("/usr/bin/pmp")
+            .with_mcp_data_dir(runs_dir)
+            .with_test_client(client)
+    }
+
+    #[tokio::test]
+    async fn r_reopens_a_retained_run_live_with_replay_and_reopened_state() {
+        let (repo, mut app, _workspace, task_id) = agent_app();
+        let worktrees = tempfile::tempdir().unwrap();
+        let runs_dir = tempfile::tempdir().unwrap();
+        let (run_id, _path) = retained_sim_run(
+            &repo,
+            task_id,
+            worktrees.path(),
+            runs_dir.path(),
+            Some("gone"),
+        );
+        app.open_agent_panel(task_id);
+        let before = render_app_to_string(&mut app);
+        assert!(before.contains("r reopen"), "{before}");
+        assert!(before.contains("run #1"), "{before}");
+
+        let (client, mut agent) = sim::spawn(SimOptions {
+            load_updates: vec![serde_json::json!({
+                "sessionUpdate": "agent_message_chunk",
+                "content": { "type": "text", "text": "replayed history" },
+            })],
+            config_options: vec![serde_json::json!({
+                "id": "model",
+                "name": "Model",
+                "category": "model",
+                "type": "select",
+                "currentValue": "sonnet",
+                "options": [
+                    { "value": "sonnet", "name": "Sonnet" },
+                    { "value": "opus", "name": "Opus" }
+                ]
+            })],
+            ..SimOptions::default()
+        })
+        .await;
+        let (sender, receiver) = tokio::sync::mpsc::unbounded_channel();
+        let mut sessions = resume_test_sessions(sender, client, runs_dir.path());
+        let stop = Arc::new(AtomicBool::new(false));
+        let mut source =
+            VecEventSource::with_stop(vec![key_event(KeyCode::Char('r'))], stop.clone());
+        let mut terminal = Terminal::new(TestBackend::new(100, 30)).unwrap();
+
+        drive(
+            &mut app,
+            &mut terminal,
+            &mut source,
+            &stop,
+            &UiContext::default(),
+            &mut sessions,
+        )
+        .await
+        .unwrap();
+        drop(receiver);
+
+        let session = crate::acp::SessionId::new("sess-old");
+        assert!(sessions.contains(&session));
+        let run = app.agent_run().expect("the resumed session is live");
+        assert_eq!(
+            run.state,
+            crate::screens::components::agent::AgentRunState::WaitingReply
+        );
+        assert_eq!(run.turn, 0, "no prompt was sent automatically");
+        assert_eq!(run.run_id, Some(run_id));
+        assert_eq!(run.model.as_deref(), Some("sonnet"));
+        let view = app.agent_panel_view().expect("panel stays open");
+        assert!(view.show_live);
+        assert!(!view.history_open);
+        assert!(view.follow_up.is_some());
+        assert_eq!(view.history[0].status, AgentRunStatus::Finished);
+        assert_eq!(
+            view.history[0]
+                .workspace
+                .as_ref()
+                .map(|workspace| workspace.state),
+            Some(crate::domain::agent_run::CleanupState::Retained)
+        );
+        let messages = app
+            .agent_activity()
+            .get(&session)
+            .expect("the replay seeded the live activity")
+            .messages
+            .iter()
+            .map(|message| message.text.as_str())
+            .collect::<Vec<_>>();
+        assert!(
+            messages
+                .iter()
+                .any(|text| text.contains("replayed history")),
+            "{messages:?}"
+        );
+        let after = render_app_to_string(&mut app);
+        assert!(after.contains("reopened"), "{after}");
+        assert!(!after.contains("turn 0"), "{after}");
+        assert!(
+            app.toasts()
+                .iter()
+                .any(|toast| toast.message.contains("gone") && toast.message.contains("sonnet")),
+            "{:?}",
+            app.toasts()
+                .iter()
+                .map(|toast| toast.message.as_str())
+                .collect::<Vec<_>>()
+        );
+        let transcript =
+            std::fs::read_to_string(runs_dir.path().join(format!("{run_id}.jsonl"))).unwrap();
+        assert!(
+            transcript.contains("\"type\":\"session_resume\""),
+            "{transcript}"
+        );
+        assert!(!transcript.contains("replayed history"), "{transcript}");
+
+        let closed = sessions.close(&session).await.expect("closes");
+        app.agent_session_closed(&closed);
+        let row = repo.get_agent_run(run_id).unwrap();
+        assert_eq!(row.status, AgentRunStatus::Finished);
+        assert_eq!(row.summary.as_deref(), Some("old summary"));
+        assert_eq!(
+            row.workspace.as_ref().map(|workspace| workspace.state),
+            Some(crate::domain::agent_run::CleanupState::Retained)
+        );
+        assert_eq!(repo.list_task_notes(task_id).unwrap().len(), 1);
+        assert!(agent.finished().await);
+    }
+
+    #[tokio::test]
+    async fn full_loop_reopens_follows_up_and_closes_with_note_and_retained() {
+        let (repo, mut app, _workspace, task_id) = agent_app();
+        let worktrees = tempfile::tempdir().unwrap();
+        let runs_dir = tempfile::tempdir().unwrap();
+        let (run_id, _path) =
+            retained_sim_run(&repo, task_id, worktrees.path(), runs_dir.path(), None);
+        app.open_agent_panel(task_id);
+
+        let (client, mut agent) = sim::spawn(SimOptions {
+            load_updates: vec![serde_json::json!({
+                "sessionUpdate": "agent_message_chunk",
+                "content": { "type": "text", "text": "old replay" },
+            })],
+            updates: vec![serde_json::json!({
+                "sessionUpdate": "agent_message_chunk",
+                "content": { "type": "text", "text": "new output" },
+            })],
+            ..SimOptions::default()
+        })
+        .await;
+        let (sender, receiver) = tokio::sync::mpsc::unbounded_channel();
+        let mut sessions = resume_test_sessions(sender.clone(), client, runs_dir.path());
+        for event in [
+            key_event(KeyCode::Char('r')),
+            key_event(KeyCode::Char('i')),
+            key_event(KeyCode::Char('g')),
+            key_event(KeyCode::Char('o')),
+            key_event(KeyCode::Enter),
+        ] {
+            sender.send(TuiEvent::Input(event)).unwrap();
+        }
+        let stop = Arc::new(AtomicBool::new(false));
+        let mut source = ChannelSource {
+            receiver,
+            sender,
+            stop: stop.clone(),
+            cancel_on_first_update: false,
+        };
+        let mut terminal = Terminal::new(TestBackend::new(100, 30)).unwrap();
+
+        drive(
+            &mut app,
+            &mut terminal,
+            &mut source,
+            &stop,
+            &UiContext::default(),
+            &mut sessions,
+        )
+        .await
+        .unwrap();
+
+        let session = crate::acp::SessionId::new("sess-old");
+        let run = app.agent_run().expect("the session stays open");
+        assert_eq!(
+            run.state,
+            crate::screens::components::agent::AgentRunState::WaitingReply
+        );
+        assert_eq!(run.turn, 1, "the first follow-up starts turn 1");
+        assert!(sessions.contains(&session));
+        assert_eq!(agent.prompt_params().unwrap()["prompt"][0]["text"], "go");
+        let activity = app.agent_activity().get(&session).unwrap();
+        let text = activity
+            .messages
+            .iter()
+            .map(|message| message.text.as_str())
+            .collect::<Vec<_>>()
+            .join("\n");
+        assert!(text.contains("old replay"), "{text}");
+        assert!(text.contains("new output"), "{text}");
+        let running = repo.get_agent_run(run_id).unwrap();
+        assert_eq!(running.status, AgentRunStatus::Running);
+        assert_eq!(
+            running.workspace.as_ref().map(|workspace| workspace.state),
+            Some(crate::domain::agent_run::CleanupState::Active)
+        );
+
+        let closed = sessions.close(&session).await.expect("closes");
+        app.agent_session_closed(&closed);
+        assert_eq!(closed.status, AgentRunStatus::Finished);
+        assert_eq!(closed.turns, 1);
+        let row = repo.get_agent_run(run_id).unwrap();
+        assert_eq!(row.status, AgentRunStatus::Finished);
+        assert_eq!(
+            row.workspace.as_ref().map(|workspace| workspace.state),
+            Some(crate::domain::agent_run::CleanupState::Retained)
+        );
+        assert_ne!(row.summary.as_deref(), Some("old summary"));
+        let notes = repo.list_task_notes(task_id).unwrap();
+        assert_eq!(notes.len(), 2, "{notes:?}");
+        assert!(
+            notes.iter().any(|note| note.content.contains("new output")),
+            "{notes:?}"
+        );
+        assert!(agent.finished().await);
+    }
+
+    #[tokio::test]
+    async fn reopening_rejections_become_toasts_and_leave_the_run_untouched() {
+        for options in [
+            SimOptions {
+                load_session: false,
+                ..SimOptions::default()
+            },
+            SimOptions {
+                fail_load_session: Some("unknown session sess-old".to_string()),
+                ..SimOptions::default()
+            },
+        ] {
+            let (repo, mut app, _workspace, task_id) = agent_app();
+            let worktrees = tempfile::tempdir().unwrap();
+            let runs_dir = tempfile::tempdir().unwrap();
+            let (run_id, path) =
+                retained_sim_run(&repo, task_id, worktrees.path(), runs_dir.path(), None);
+            let transcript_path = runs_dir.path().join(format!("{run_id}.jsonl"));
+            std::fs::write(&transcript_path, "{\"historical\":true}\n").unwrap();
+            let before = std::fs::read_to_string(&transcript_path).unwrap();
+            app.open_agent_panel(task_id);
+
+            let (client, mut agent) = sim::spawn(options).await;
+            let (sender, _receiver) = tokio::sync::mpsc::unbounded_channel();
+            let mut sessions = resume_test_sessions(sender, client, runs_dir.path());
+            let stop = Arc::new(AtomicBool::new(false));
+            let mut source =
+                VecEventSource::with_stop(vec![key_event(KeyCode::Char('r'))], stop.clone());
+            let mut terminal = Terminal::new(TestBackend::new(100, 30)).unwrap();
+
+            drive(
+                &mut app,
+                &mut terminal,
+                &mut source,
+                &stop,
+                &UiContext::default(),
+                &mut sessions,
+            )
+            .await
+            .unwrap();
+
+            assert!(app.agent_run().is_none(), "no live session is left");
+            assert!(sessions.is_empty());
+            let error = app.error().unwrap_or_default();
+            assert!(
+                error.contains("loadSession") || error.contains("unknown session"),
+                "{error}"
+            );
+            let row = repo.get_agent_run(run_id).unwrap();
+            assert_eq!(row.status, AgentRunStatus::Finished);
+            assert_eq!(row.summary.as_deref(), Some("old summary"));
+            assert_eq!(
+                row.workspace.as_ref().map(|workspace| workspace.state),
+                Some(crate::domain::agent_run::CleanupState::Retained)
+            );
+            assert!(path.is_dir());
+            assert_eq!(
+                std::fs::read_to_string(&transcript_path).unwrap(),
+                before,
+                "a failed reopen leaves the transcript intact"
+            );
+            assert_eq!(repo.list_task_notes(task_id).unwrap().len(), 1);
+            assert!(agent.finished().await);
+        }
+    }
+
+    #[tokio::test]
+    async fn a_failed_row_reopen_leaves_the_session_open_with_a_toast() {
+        let (repo, mut app, _workspace, task_id) = agent_app();
+        let worktrees = tempfile::tempdir().unwrap();
+        let runs_dir = tempfile::tempdir().unwrap();
+        let (run_id, _path) =
+            retained_sim_run(&repo, task_id, worktrees.path(), runs_dir.path(), None);
+        app.open_agent_panel(task_id);
+
+        let (client, mut agent) = sim::spawn(SimOptions::default()).await;
+        let (sender, _receiver) = tokio::sync::mpsc::unbounded_channel();
+        let mut sessions = resume_test_sessions(sender, client, runs_dir.path());
+        let stop = Arc::new(AtomicBool::new(false));
+        let mut source =
+            VecEventSource::with_stop(vec![key_event(KeyCode::Char('r'))], stop.clone());
+        let mut terminal = Terminal::new(TestBackend::new(100, 30)).unwrap();
+        drive(
+            &mut app,
+            &mut terminal,
+            &mut source,
+            &stop,
+            &UiContext::default(),
+            &mut sessions,
+        )
+        .await
+        .unwrap();
+        let session = crate::acp::SessionId::new("sess-old");
+        assert!(sessions.contains(&session));
+
+        // The retained worktree disappears between opening the live session
+        // and its first follow-up, so the persisted row cannot be reopened.
+        repo.set_agent_run_cleanup_state(run_id, crate::domain::agent_run::CleanupState::Removed)
+            .unwrap();
+        let stop = Arc::new(AtomicBool::new(false));
+        let mut source = VecEventSource::with_stop(
+            vec![
+                key_event(KeyCode::Char('i')),
+                key_event(KeyCode::Char('g')),
+                key_event(KeyCode::Char('o')),
+                key_event(KeyCode::Enter),
+            ],
+            stop.clone(),
+        );
+        drive(
+            &mut app,
+            &mut terminal,
+            &mut source,
+            &stop,
+            &UiContext::default(),
+            &mut sessions,
+        )
+        .await
+        .unwrap();
+
+        assert!(sessions.contains(&session), "the session stays open");
+        assert!(agent.prompt_params().is_none(), "no prompt was sent");
+        let run = app.agent_run().expect("the session stays visible");
+        assert_eq!(
+            run.state,
+            crate::screens::components::agent::AgentRunState::WaitingReply
+        );
+        assert_eq!(run.turn, 0);
+        assert!(
+            app.error().unwrap_or_default().contains("retained"),
+            "{:?}",
+            app.error()
+        );
+        let row = repo.get_agent_run(run_id).unwrap();
+        assert_eq!(row.status, AgentRunStatus::Finished);
+        assert_eq!(
+            row.workspace.as_ref().map(|workspace| workspace.state),
+            Some(crate::domain::agent_run::CleanupState::Removed)
+        );
+        sessions.close(&session).await;
         assert!(agent.finished().await);
     }
 }

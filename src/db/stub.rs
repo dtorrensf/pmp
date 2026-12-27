@@ -1110,6 +1110,38 @@ impl RunRepository for StubRepository {
         Ok(())
     }
 
+    fn reopen_agent_run(&self, run_id: i64) -> Result<AgentRun, AppError> {
+        let mut runs = self.agent_runs.lock().unwrap_or_else(|e| e.into_inner());
+        let run = runs
+            .iter_mut()
+            .find(|run| run.id == Some(run_id))
+            .ok_or(AppError::NotFound)?;
+        if !run.status.is_terminal() {
+            return Err(AppError::Validation(format!(
+                "run #{run_id} is still running; only a finished run can be reopened"
+            )));
+        }
+        let Some(workspace) = run.workspace.as_ref() else {
+            return Err(AppError::Validation(format!(
+                "run #{run_id} has no retained worktree to reopen"
+            )));
+        };
+        if workspace.state != CleanupState::Retained {
+            return Err(AppError::Validation(format!(
+                "run #{run_id} has no retained worktree to reopen (state: {})",
+                workspace.state.as_str()
+            )));
+        }
+        run.status = AgentRunStatus::Running;
+        run.finished_at = None;
+        run.stop_reason = None;
+        run.summary = None;
+        if let Some(workspace) = run.workspace.as_mut() {
+            workspace.state = CleanupState::Active;
+        }
+        Ok(run.clone())
+    }
+
     fn finish_agent_run(
         &self,
         run_id: i64,

@@ -1162,6 +1162,36 @@ impl RunRepository for SqliteRepository {
         )
     }
 
+    fn reopen_agent_run(&self, run_id: i64) -> Result<AgentRun, AppError> {
+        self.write_transaction(|tx| {
+            let run = agent_run_by_id(tx, run_id)?;
+            if !run.status.is_terminal() {
+                return Err(AppError::Validation(format!(
+                    "run #{run_id} is still running; only a finished run can be reopened"
+                )));
+            }
+            let Some(workspace) = run.workspace.as_ref() else {
+                return Err(AppError::Validation(format!(
+                    "run #{run_id} has no retained worktree to reopen"
+                )));
+            };
+            if workspace.state != CleanupState::Retained {
+                return Err(AppError::Validation(format!(
+                    "run #{run_id} has no retained worktree to reopen (state: {})",
+                    workspace.state.as_str()
+                )));
+            }
+            tx.execute(
+                "UPDATE agent_runs
+                 SET status = 'running', finished_at = NULL, stop_reason = NULL,
+                     summary = NULL, cleanup_state = 'active'
+                 WHERE id = ?1 AND status <> 'running' AND cleanup_state = 'retained'",
+                params![run_id],
+            )?;
+            agent_run_by_id(tx, run_id)
+        })
+    }
+
     fn finish_agent_run(
         &self,
         run_id: i64,

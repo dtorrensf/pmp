@@ -19,7 +19,7 @@ so AI assistants can read and update your projects and tasks.
 - ✅ **Tasks**: priorities, statuses (Todo, InProgress, InReview, Done), dependencies and versions.
 - 🔗 **AI Integration**: expose your data to AI assistants through `pmp mcp`, or send a task
   directly to an ACP agent from the TUI (`i`) or the CLI (`pmp task run`).
-- 🤖 **ACP agents**: runs happen in isolated Git worktrees with a reviewable transcript.
+- 🤖 **ACP agents**: runs happen in isolated Git worktrees with a reviewable transcript; reopen a closed session from the history with `r`.
 - 🔒 **Private**: everything is stored locally in SQLite.
 - 🧊 **Versions**: follow version progress, freeze released versions into compacted
   summaries, and generate release notes.

@@ -11,8 +11,10 @@
 //! The worktree is provisioned here, kept after the run ends for review and
 //! removed only by the explicit [`cleanup`] action.
 
+use std::collections::BTreeMap;
 use std::path::{Path, PathBuf};
 
+use crate::config::AgentProfile;
 use crate::db::repository::Repository;
 use crate::domain::agent_run::{AgentRun, AgentRunStatus, CleanupState, RunOutcome};
 use crate::domain::error::AppError;
@@ -105,6 +107,109 @@ pub fn prepare(repo: &dyn Repository, task_id: i64) -> Result<PreparedRun, AppEr
         checkout,
         prompt: prompts::implement_task(&detail, &dependencies),
     })
+}
+
+/// Everything needed to reopen a closed agent session over its retained
+/// worktree. Unlike [`PreparedRun`], it carries no implementation prompt and
+/// does not validate dependencies: the task is not being launched again.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct PreparedResume {
+    pub run_id: i64,
+    pub task_id: i64,
+    pub task_name: String,
+    pub project_id: i64,
+    pub version_id: i64,
+    /// Profile name recorded in `agent_runs.agent_profile`.
+    pub agent: String,
+    /// Resolved profile from the current configuration.
+    pub profile: AgentProfile,
+    /// ACP session id stored when the run was created.
+    pub session_id: String,
+    /// Existing directory of the retained worktree.
+    pub workspace: PathBuf,
+    /// Effective model the session used, when one was recorded.
+    pub model: Option<String>,
+    /// Transcript already linked to the run, when it was written.
+    pub transcript_path: Option<PathBuf>,
+}
+
+/// Validates and prepares reopening a terminal run over its retained worktree.
+///
+/// The run must exist, be terminal (`finished`, `failed` or `cancelled`), have
+/// a real ACP session id (never `unstarted`), keep `cleanup_state = retained`
+/// and still have its worktree directory on disk. The task must exist and not
+/// be `done`, and the profile recorded in the run must still be configured.
+/// Dependencies and the implementation prompt are not checked because no new
+/// task launch is performed.
+pub fn prepare_resume(
+    repo: &dyn Repository,
+    run_id: i64,
+    profiles: &BTreeMap<String, AgentProfile>,
+) -> Result<PreparedResume, AppError> {
+    let run = repo.get_agent_run(run_id)?;
+    if !run.status.is_terminal() {
+        return Err(AppError::Validation(format!(
+            "run #{run_id} is still running; close its session before reopening it"
+        )));
+    }
+    if run.session_id.trim().is_empty() || run.session_id == UNSTARTED_SESSION {
+        return Err(AppError::Validation(format!(
+            "run #{run_id} has no reopened agent session: its session id is unstarted"
+        )));
+    }
+    let workspace = run.workspace.as_ref().ok_or_else(|| {
+        AppError::Validation(format!("run #{run_id} has no retained worktree to reopen"))
+    })?;
+    if workspace.state != CleanupState::Retained {
+        return Err(AppError::Validation(format!(
+            "run #{run_id} has no retained worktree to reopen (state: {})",
+            workspace.state.as_str()
+        )));
+    }
+    let worktree = PathBuf::from(&workspace.path);
+    if !worktree.is_dir() {
+        return Err(AppError::Validation(format!(
+            "the worktree of run #{run_id} no longer exists at '{}'",
+            worktree.display()
+        )));
+    }
+    let task = repo.get_task(run.task_id)?;
+    if task.status == Status::Done {
+        return Err(AppError::Validation(format!(
+            "task #{} is already done; reopen it before reopening its agent run",
+            task.id.unwrap_or(run.task_id)
+        )));
+    }
+    let agent = run.agent_profile.trim();
+    if agent.is_empty() {
+        return Err(AppError::Validation(format!(
+            "run #{run_id} has no saved agent profile to reopen"
+        )));
+    }
+    let Some(profile) = profiles.get(agent).cloned() else {
+        return Err(AppError::Validation(format!(
+            "the agent profile '{agent}' of run #{run_id} is not configured; add [agents.{agent}] to config.toml or restore the profile"
+        )));
+    };
+    Ok(PreparedResume {
+        run_id,
+        task_id: run.task_id,
+        task_name: task.name,
+        project_id: task.project_id,
+        version_id: task.version_id,
+        agent: agent.to_string(),
+        profile,
+        session_id: run.session_id,
+        workspace: worktree,
+        model: run.model,
+        transcript_path: run.transcript_path.map(PathBuf::from),
+    })
+}
+
+/// Reopens the persisted row of a retained terminal run for its first new
+/// follow-up. Does not write a note or touch the task status.
+pub fn reopen(repo: &dyn Repository, run_id: i64) -> Result<AgentRun, AppError> {
+    repo.reopen_agent_run(run_id)
 }
 
 /// Creates the isolated worktree of run `run_id` and stores its metadata.
@@ -1188,10 +1293,12 @@ mod closing_tests {
 
 #[cfg(test)]
 mod workspace_tests {
+    use std::collections::BTreeMap;
     use std::path::PathBuf;
 
+    use crate::config::AgentProfile;
     use crate::db::repository::{
-        ProjectRepository, RepositoryPolicy, RunRepository, TaskRepository,
+        DependencyRepository, ProjectRepository, RepositoryPolicy, RunRepository, TaskRepository,
     };
     use crate::db::stub::StubRepository;
     use crate::domain::agent_run::{AgentRunStatus, CleanupState};
@@ -1199,7 +1306,7 @@ mod workspace_tests {
     use crate::domain::task::{Priority, Status};
     use crate::workspace::test_support::{git_in, repo_with_commit};
 
-    use super::{CleanupOptions, cleanup, fail_run, prepare, provision};
+    use super::{CleanupOptions, cleanup, fail_run, prepare, prepare_resume, provision};
 
     /// A project bound to a clean repository with one commit, one task, and a
     /// separate directory where worktrees are created.
@@ -1539,5 +1646,192 @@ mod workspace_tests {
                 .workspace
                 .is_none()
         );
+    }
+
+    fn profiles() -> BTreeMap<String, AgentProfile> {
+        BTreeMap::from([(
+            "claude".to_string(),
+            AgentProfile {
+                command: "claude-agent-acp".to_string(),
+                args: Vec::new(),
+                env: BTreeMap::new(),
+                model: None,
+            },
+        )])
+    }
+
+    /// A failed run whose worktree is retained and whose directory exists.
+    fn retained_run() -> (Fixture, i64, crate::workspace::Workspace) {
+        let fixture = fixture();
+        let (run_id, workspace) = start(&fixture);
+        fixture
+            .repo
+            .set_agent_run_session(run_id, "sess-old")
+            .unwrap();
+        fixture
+            .repo
+            .finish_agent_run(
+                run_id,
+                AgentRunStatus::Failed,
+                None,
+                "Agent run failed.",
+                "Agent run failed.\n\nStopped.",
+            )
+            .unwrap();
+        (fixture, run_id, workspace)
+    }
+
+    #[test]
+    fn prepare_resume_accepts_a_terminal_retained_run_without_checking_dependencies() {
+        let (fixture, run_id, workspace) = retained_run();
+        fixture
+            .repo
+            .set_agent_run_transcript(run_id, "/tmp/runs/1.jsonl")
+            .unwrap();
+        fixture
+            .repo
+            .set_agent_run_model(run_id, Some("sonnet"))
+            .unwrap();
+        let blocker = fixture
+            .repo
+            .create_task(
+                fixture.repo.get_task(fixture.task_id).unwrap().project_id,
+                fixture.repo.get_task(fixture.task_id).unwrap().version_id,
+                "Still todo blocker",
+                "",
+                Status::Todo,
+                Priority::Medium,
+            )
+            .unwrap()
+            .id
+            .unwrap();
+        fixture
+            .repo
+            .add_dependency(fixture.task_id, blocker)
+            .unwrap();
+
+        let prepared = prepare_resume(&fixture.repo, run_id, &profiles()).unwrap();
+
+        assert_eq!(prepared.run_id, run_id);
+        assert_eq!(prepared.task_id, fixture.task_id);
+        assert_eq!(prepared.task_name, "Implement C22");
+        assert_eq!(prepared.agent, "claude");
+        assert_eq!(prepared.profile.command, "claude-agent-acp");
+        assert_eq!(prepared.session_id, "sess-old");
+        assert_eq!(prepared.workspace, workspace.path);
+        assert_eq!(prepared.model.as_deref(), Some("sonnet"));
+        assert_eq!(
+            prepared.transcript_path.as_deref(),
+            Some(std::path::Path::new("/tmp/runs/1.jsonl"))
+        );
+    }
+
+    #[test]
+    fn prepare_resume_rejects_unknown_running_and_unstarted_runs() {
+        let fixture = fixture();
+        assert!(matches!(
+            prepare_resume(&fixture.repo, 999, &profiles()),
+            Err(AppError::NotFound)
+        ));
+
+        let (running_id, _workspace) = start(&fixture);
+        assert!(matches!(
+            prepare_resume(&fixture.repo, running_id, &profiles()),
+            Err(AppError::Validation(message)) if message.contains("still running")
+        ));
+
+        // The retained row records the real ACP session id once one exists.
+        fixture
+            .repo
+            .set_agent_run_session(running_id, "sess-real")
+            .unwrap();
+        fixture
+            .repo
+            .finish_agent_run(
+                running_id,
+                AgentRunStatus::Cancelled,
+                Some("cancelled"),
+                "cancelled",
+                "cancelled note",
+            )
+            .unwrap();
+        fixture
+            .repo
+            .set_agent_run_session(running_id, "unstarted")
+            .unwrap();
+        assert!(matches!(
+            prepare_resume(&fixture.repo, running_id, &profiles()),
+            Err(AppError::Validation(message)) if message.contains("unstarted")
+        ));
+    }
+
+    #[test]
+    fn prepare_resume_rejects_missing_or_removed_worktrees() {
+        let (fixture, run_id, workspace) = retained_run();
+        fixture
+            .repo
+            .set_agent_run_cleanup_state(run_id, CleanupState::Removed)
+            .unwrap();
+        assert!(matches!(
+            prepare_resume(&fixture.repo, run_id, &profiles()),
+            Err(AppError::Validation(message)) if message.contains("retained")
+        ));
+        fixture
+            .repo
+            .set_agent_run_cleanup_state(run_id, CleanupState::BranchRemoved)
+            .unwrap();
+        assert!(matches!(
+            prepare_resume(&fixture.repo, run_id, &profiles()),
+            Err(AppError::Validation(message)) if message.contains("retained")
+        ));
+        drop(workspace);
+
+        let (fixture, run_id, workspace) = retained_run();
+        std::fs::remove_dir_all(&workspace.path).unwrap();
+        assert!(matches!(
+            prepare_resume(&fixture.repo, run_id, &profiles()),
+            Err(AppError::Validation(message))
+                if message.contains("no longer exists")
+        ));
+
+        let bare = fixture
+            .repo
+            .begin_agent_run(fixture.task_id, "claude", "sess-1")
+            .unwrap();
+        fixture
+            .repo
+            .finish_agent_run(
+                bare.id.unwrap(),
+                AgentRunStatus::Failed,
+                None,
+                "failed",
+                "failed note",
+            )
+            .unwrap();
+        assert!(matches!(
+            prepare_resume(&fixture.repo, bare.id.unwrap(), &profiles()),
+            Err(AppError::Validation(message)) if message.contains("no retained worktree")
+        ));
+    }
+
+    #[test]
+    fn prepare_resume_rejects_done_tasks_and_missing_profiles() {
+        let (fixture, run_id, _workspace) = retained_run();
+        fixture
+            .repo
+            .update_task_status(fixture.task_id, Status::Done)
+            .unwrap();
+        assert!(matches!(
+            prepare_resume(&fixture.repo, run_id, &profiles()),
+            Err(AppError::Validation(message))
+                if message.contains("already done") && message.contains("reopen it")
+        ));
+
+        let (fixture, run_id, _workspace) = retained_run();
+        assert!(matches!(
+            prepare_resume(&fixture.repo, run_id, &BTreeMap::new()),
+            Err(AppError::Validation(message))
+                if message.contains("claude") && message.contains("not configured")
+        ));
     }
 }

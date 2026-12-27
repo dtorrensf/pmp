@@ -31,7 +31,7 @@ mod summary_actions;
 mod task_actions;
 mod version_actions;
 
-use crate::application::runs::PreparedRun;
+use crate::application::runs::{PreparedResume, PreparedRun};
 use agents::{AgentActivity, AgentConfirmation, AgentPicker, AgentRequest, AgentRun};
 use outcome::Outcome;
 
@@ -96,6 +96,8 @@ pub struct App {
     agent_drafts: BTreeMap<i64, agents::AgentDraft>,
     /// Validated run waiting for the loop to launch it.
     pending_agent_request: Option<AgentRequest>,
+    /// Validated closed run waiting for the loop to reopen its session.
+    pending_agent_resume: Option<PreparedResume>,
     /// Session the loop must ask to stop.
     pending_cancel: Option<SessionId>,
     /// Follow-up the loop must send to the live session.
@@ -176,6 +178,7 @@ impl App {
             agent_panel: None,
             agent_drafts: BTreeMap::new(),
             pending_agent_request: None,
+            pending_agent_resume: None,
             pending_cancel: None,
             pending_follow_up: None,
             pending_session_close: None,
@@ -399,6 +402,11 @@ impl App {
     pub(crate) fn push_success(&mut self, message: impl Into<String>) {
         let now = (self.clock)();
         self.toasts.push(Severity::Success, message, now);
+    }
+
+    pub(crate) fn push_info(&mut self, message: impl Into<String>) {
+        let now = (self.clock)();
+        self.toasts.push(Severity::Info, message, now);
     }
 
     /// Context of the active screen as breadcrumb segments, outermost first.

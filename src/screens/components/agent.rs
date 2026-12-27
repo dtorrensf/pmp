@@ -301,6 +301,11 @@ fn render_panel_header(frame: &mut Frame, area: Rect, panel: &AgentPanelView<'_>
                     .run_id
                     .map(|id| format!("run #{id}"))
                     .unwrap_or_else(|| "run pending".to_string());
+                let turn = if active.turn == 0 && active.run_id.is_some() {
+                    "reopened".to_string()
+                } else {
+                    format!("turn {}", active.turn)
+                };
                 vec![
                     Line::from(vec![
                         Span::styled(format!("{glyph} "), style),
@@ -316,10 +321,7 @@ fn render_panel_header(frame: &mut Frame, area: Rect, panel: &AgentPanelView<'_>
                     ]),
                     Line::from(vec![
                         Span::styled(panel.task_name.to_string(), ui.muted_style()),
-                        Span::styled(
-                            format!(" · turn {}{queued}{closed}", active.turn),
-                            ui.muted_style(),
-                        ),
+                        Span::styled(format!(" · {turn}{queued}{closed}"), ui.muted_style()),
                         Span::styled(
                             idle_label(active.idle)
                                 .map(|label| format!(" · {label}"))
@@ -399,6 +401,9 @@ fn render_panel_footer(frame: &mut Frame, area: Rect, panel: &AgentPanelView<'_>
     };
     if panel.scroll > 0 {
         hints.push("End follow");
+    }
+    if !panel.show_live && !focused && selected_run_resumable(panel) {
+        hints.push("r reopen");
     }
     if panel.active.is_some() && !panel.show_live {
         hints.push("l live");
@@ -824,12 +829,31 @@ fn render_history_overlay(
         }
         frame.render_widget(Paragraph::new(lines), list_area);
     }
+    let hint = if selected_run_resumable(panel) {
+        "↑↓ select · Enter open · r reopen · E editor · c clean up · Esc close"
+    } else {
+        "↑↓ select · Enter open · E editor · c clean up · Esc close"
+    };
     frame.render_widget(
-        Paragraph::new("↑↓ select · Enter open · E editor · c clean up · Esc close")
+        Paragraph::new(hint)
             .style(ui.muted_style())
             .alignment(Alignment::Center),
         chunks[1],
     );
+}
+
+/// Whether the selected history row can be reopened from the UI: a terminal
+/// run with a real ACP session that still keeps its worktree.
+fn selected_run_resumable(panel: &AgentPanelView<'_>) -> bool {
+    let Some(run) = panel.history.get(panel.selected_run) else {
+        return false;
+    };
+    run.status.is_terminal()
+        && !run.session_id.trim().is_empty()
+        && run.session_id != crate::application::runs::UNSTARTED_SESSION
+        && run.workspace.as_ref().is_some_and(|workspace| {
+            workspace.state == crate::domain::agent_run::CleanupState::Retained
+        })
 }
 
 fn workspace_context(workspace: &RunWorkspace) -> String {
@@ -2012,6 +2036,101 @@ mod tests {
         assert!(text.contains("claude"), "{text}");
         assert!(text.contains("gemini"), "{text}");
         assert!(text.contains("Enter start"), "{text}");
+    }
+
+    #[test]
+    fn historical_panel_shows_the_reopen_hint_only_for_a_resumable_run() {
+        let mut run = history_run(
+            "claude",
+            crate::domain::agent_run::AgentRunStatus::Finished,
+            "Agent run finished with claude (end_turn).",
+        );
+        run.workspace = Some(RunWorkspace {
+            repository_path: "/repo/alpha".to_string(),
+            path: "/data/worktrees/1".to_string(),
+            branch: "pmp/task-208-run-1".to_string(),
+            base_commit: "abcdef1234567890".to_string(),
+            state: crate::domain::agent_run::CleanupState::Retained,
+        });
+        let history = vec![run];
+        let panel = AgentPanelView {
+            task_id: 208,
+            task_name: "Task",
+            active: None,
+            history: &history,
+            selected_run: 0,
+            transcript: Some(""),
+            follow_up: None,
+            cleanup: None,
+            awaiting_review: false,
+            show_live: false,
+            history_open: false,
+            scroll: 0,
+            show_thinking: false,
+        };
+        let text = render_panel_text(&panel, 100, 24, &UiContext::default());
+        assert!(text.contains("r reopen"), "{text}");
+
+        let mut removed = history.clone();
+        removed[0].workspace.as_mut().unwrap().state =
+            crate::domain::agent_run::CleanupState::Removed;
+        let panel = AgentPanelView {
+            history: &removed,
+            ..panel
+        };
+        let text = render_panel_text(&panel, 100, 24, &UiContext::default());
+        assert!(!text.contains("r reopen"), "{text}");
+    }
+
+    #[test]
+    fn resumed_panel_says_reopened_instead_of_turn_zero() {
+        let messages = vec![Message {
+            actor: Actor::Agent,
+            kind: MessageKind::Message,
+            text: "Replayed conversation.".to_string(),
+        }];
+        let active = ActiveSession {
+            agent: "claude",
+            state: AgentRunState::WaitingReply,
+            run_id: Some(42),
+            workspace: None,
+            usage: None,
+            model: Some("sonnet"),
+            closed: false,
+            turn: 0,
+            queued: 0,
+            output: "",
+            messages: &messages,
+            idle: None,
+        };
+        let panel = AgentPanelView {
+            task_id: 208,
+            task_name: "Task",
+            active: Some(active),
+            history: &[],
+            selected_run: 0,
+            transcript: None,
+            show_live: true,
+            history_open: false,
+            scroll: 0,
+            show_thinking: false,
+            follow_up: Some(FollowUpView {
+                text: "",
+                cursor: 0,
+                focused: false,
+                queued: 0,
+                turn: 0,
+                idle: true,
+            }),
+            cleanup: None,
+            awaiting_review: false,
+        };
+        let text = render_panel_text(&panel, 100, 24, &UiContext::default());
+        assert!(text.contains("reopened"), "{text}");
+        assert!(text.contains("follow-up"), "{text}");
+        assert!(text.contains("starts turn 1"), "{text}");
+        assert!(!text.contains("turn 0"), "{text}");
+        assert!(text.contains("Replayed conversation."), "{text}");
     }
 }
 

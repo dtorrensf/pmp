@@ -287,6 +287,18 @@ pub trait RunRepository {
         workspace: &RunWorkspace,
     ) -> Result<(), AppError>;
 
+    /// Reopens a terminal run that still keeps its worktree: only a terminal
+    /// row with `cleanup_state = retained` can go back to `running` with
+    /// `cleanup_state = active`. The cleared terminal fields make the row
+    /// consistent with a live run; no note is written.
+    fn reopen_agent_run(&self, run_id: i64) -> Result<AgentRun, AppError>;
+
+    /// Alias of [`RunRepository::reopen_agent_run`] for callers that name the
+    /// operation after the resumed session.
+    fn resume_agent_run(&self, run_id: i64) -> Result<AgentRun, AppError> {
+        self.reopen_agent_run(run_id)
+    }
+
     /// Changes where the work of a run is kept after its cleanup.
     fn set_agent_run_cleanup_state(&self, run_id: i64, state: CleanupState)
     -> Result<(), AppError>;

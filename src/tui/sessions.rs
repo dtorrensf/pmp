@@ -29,11 +29,11 @@ use tokio::sync::mpsc::UnboundedSender;
 use tokio::task::JoinHandle;
 
 use crate::acp::{
-    AcpClient, AcpEvent, Decision, McpServer, ModelPicker, NewSessionRequest, PermissionHandler,
-    PermissionRequest, SessionConfigOption, SessionId, SessionUpdate, SessionUpdateNotification,
-    models, pmp_mcp_server,
+    AcpClient, AcpEvent, Decision, LoadSessionRequest, McpServer, ModelPicker, NewSessionRequest,
+    PermissionHandler, PermissionRequest, SessionConfigOption, SessionId, SessionUpdate,
+    SessionUpdateNotification, models, pmp_mcp_server,
 };
-use crate::application::runs::{self, PreparedRun};
+use crate::application::runs::{self, PreparedResume, PreparedRun};
 use crate::config::AgentProfile;
 use crate::db::repository::Repository;
 use crate::domain::agent_run::{AgentRunStatus, RunOutcome, RunWorkspace};
@@ -70,6 +70,22 @@ pub struct StartedRun {
     /// Set when the agent announced models and the caller must ask the user
     /// before the prompt. The first turn has **not** started yet.
     pub model_picker: Option<ModelPicker>,
+}
+
+/// A closed run whose session was reopened over its retained worktree. The
+/// replay is returned for the live conversation and never rewritten into the
+/// historical JSONL transcript.
+#[derive(Debug, Clone)]
+pub struct ResumedRun {
+    pub session: SessionId,
+    pub run_id: i64,
+    pub task_id: i64,
+    /// Effective model after restoring/applying the saved one.
+    pub model: Option<String>,
+    /// Non-fatal notice, e.g. when the saved model is no longer available.
+    pub warning: Option<String>,
+    /// `session/update` notifications replayed by `session/load`, in order.
+    pub replay: Vec<SessionUpdateNotification>,
 }
 
 /// One streaming session: the client, the profile it came from and the task
@@ -127,6 +143,9 @@ struct TurnState {
     config_options: Vec<SessionConfigOption>,
     /// Effective model of the session, once applied.
     model: Option<String>,
+    /// This session was reopened over a terminal row; the row only goes back
+    /// to `running`/`active` when the first follow-up is actually sent.
+    needs_reopen: bool,
 }
 
 impl TurnState {
@@ -165,6 +184,9 @@ pub struct AgentSessions {
     worktrees_dir: Option<PathBuf>,
     /// Form-assistant sessions: no task, no run and no MCP server (C20).
     assistants: crate::tui::assistant::AssistantSessions,
+    /// Test seam: replaces the launched process with an in-memory client.
+    #[cfg(test)]
+    test_client: Option<AcpClient>,
 }
 
 impl AgentSessions {
@@ -178,7 +200,17 @@ impl AgentSessions {
             mcp_data_dir: None,
             worktrees_dir: None,
             assistants: crate::tui::assistant::AssistantSessions::new(sender),
+            #[cfg(test)]
+            test_client: None,
         }
+    }
+
+    /// Injects an already-connected client for resume tests instead of
+    /// spawning the profile's process.
+    #[cfg(test)]
+    pub(crate) fn with_test_client(mut self, client: AcpClient) -> Self {
+        self.test_client = Some(client);
+        self
     }
 
     /// Creates the isolated worktree of every run under `dir`.
@@ -354,6 +386,192 @@ impl AgentSessions {
             model,
             model_picker: picker,
         })
+    }
+
+    /// Reopens a closed run over its retained worktree: launches the saved
+    /// profile in the worktree, initializes ACP, checks `loadSession`, subscribes
+    /// to events before `session/load`, reconnects the original PMP MCP server
+    /// and restores the conversation and model. The session is left waiting
+    /// for a reply without sending a prompt; the run row stays terminal until
+    /// the first follow-up. Any failure shuts the agent down and leaves the
+    /// row, worktree and transcript untouched.
+    pub async fn resume_task(
+        &mut self,
+        prepared: &PreparedResume,
+        repo: Arc<dyn Repository>,
+    ) -> Result<ResumedRun, AppError> {
+        let mcp_executable = self.mcp_executable()?;
+        let client = self
+            .launch_resume_client(&prepared.profile, &prepared.workspace)
+            .await?;
+        let secrets: Vec<String> = prepared.profile.env.values().cloned().collect();
+        let transcript_path = prepared.transcript_path.clone().or_else(|| {
+            self.runs_dir
+                .as_deref()
+                .map(|dir| dir.join(format!("{}.jsonl", prepared.run_id)))
+        });
+        let mcp_server = pmp_mcp_server(
+            &mcp_executable,
+            prepared.project_id,
+            prepared.run_id,
+            prepared.task_id,
+            self.mcp_data_dir.as_deref(),
+        );
+        let sender = self.sender.clone();
+        let session = SessionId::new(prepared.session_id.clone());
+
+        let outcome = async {
+            let initialization = client.initialize().await?;
+            if !initialization.agent_capabilities.load_session {
+                return Err(AppError::AgentFailed(
+                    "the agent does not support loading sessions: it did not advertise \
+                     agentCapabilities.loadSession; start a new session instead"
+                        .to_string(),
+                ));
+            }
+            let mut events = client.subscribe();
+            let request = LoadSessionRequest {
+                session_id: session.clone(),
+                cwd: prepared.workspace.to_string_lossy().into_owned(),
+                mcp_servers: vec![mcp_server],
+            };
+            let mut replay = Vec::new();
+            let load = client.load_session_response_with(request);
+            tokio::pin!(load);
+            let response = loop {
+                tokio::select! {
+                    result = &mut load => break result,
+                    event = events.recv() => match event {
+                        Ok(AcpEvent::Update(update)) => replay.push(update),
+                        Ok(_) | Err(RecvError::Lagged(_)) => {}
+                        Err(RecvError::Closed) => break (&mut load).await,
+                    },
+                }
+            }?;
+            while let Ok(event) = events.try_recv() {
+                if let AcpEvent::Update(update) = event {
+                    replay.push(update);
+                }
+            }
+
+            let mut config_options = response.config_options;
+            let restored = models::effective_model(&config_options);
+            let mut warning = None;
+            let model = match prepared
+                .model
+                .as_deref()
+                .map(str::trim)
+                .filter(|model| !model.is_empty())
+            {
+                Some(saved) if models::is_announced(&config_options, saved) => {
+                    let applied = models::apply_selection(
+                        &client,
+                        &session,
+                        config_options,
+                        Some(saved),
+                    )
+                    .await?;
+                    config_options = applied.config_options;
+                    applied.model
+                }
+                Some(saved) => {
+                    let restored_label = restored
+                        .clone()
+                        .unwrap_or_else(|| "agent default".to_string());
+                    warning = Some(format!(
+                        "saved model '{saved}' is no longer available; keeping the restored model ({restored_label})"
+                    ));
+                    restored
+                }
+                None => restored,
+            };
+
+            let ctx = Arc::new(SessionContext {
+                agent: prepared.agent.clone(),
+                session: session.clone(),
+                task_id: prepared.task_id,
+                project_id: prepared.project_id,
+                run_id: prepared.run_id,
+                sender,
+                repo,
+                client: client.clone(),
+                transcript_path: transcript_path.clone(),
+                secrets: secrets.clone(),
+                prompt: String::new(),
+                state: StdMutex::new(TurnState {
+                    config_options,
+                    model: model.clone(),
+                    needs_reopen: true,
+                    ..TurnState::default()
+                }),
+            });
+            // The marker is written only after every fallible step succeeded,
+            // so a failed reopen leaves the transcript untouched. The replay
+            // itself stays in the live conversation, never in the JSONL.
+            if let Some(path) = &transcript_path {
+                match transcript::Writer::open(path, prepared.run_id, secrets.clone()) {
+                    Ok(mut writer) => writer.append(
+                        0,
+                        Actor::System,
+                        EntryType::SessionResume,
+                        json!({
+                            "agent": prepared.agent,
+                            "session": session.as_str(),
+                        }),
+                    ),
+                    Err(error) => tracing::warn!(
+                        %error,
+                        path = %path.display(),
+                        "cannot record the session resume marker"
+                    ),
+                }
+            }
+            Ok::<_, AppError>((ctx, replay, model, warning))
+        }
+        .await;
+
+        match outcome {
+            Ok((ctx, replay, model, warning)) => {
+                client.on_permission_request(permission_handler(ctx.clone()));
+                self.install(ctx, client);
+                Ok(ResumedRun {
+                    session,
+                    run_id: prepared.run_id,
+                    task_id: prepared.task_id,
+                    model,
+                    warning,
+                    replay,
+                })
+            }
+            Err(error) => {
+                client.shutdown().await;
+                Err(error)
+            }
+        }
+    }
+
+    async fn launch_resume_client(
+        &mut self,
+        profile: &AgentProfile,
+        workspace: &Path,
+    ) -> Result<AcpClient, AppError> {
+        #[cfg(test)]
+        if let Some(client) = self.test_client.take() {
+            return Ok(client);
+        }
+        AcpClient::launch_in(profile, workspace).await
+    }
+
+    /// Whether `session` was reopened and still waits for its first follow-up
+    /// to move the persisted row back to `running`.
+    pub(crate) fn awaiting_reopen(&self, session: &SessionId) -> bool {
+        self.sessions
+            .get(session)
+            .and_then(|handle| handle.ctx.as_ref())
+            .is_some_and(|ctx| {
+                let state = lock(&ctx.state);
+                state.needs_reopen && !state.closing && !state.finished
+            })
     }
 
     /// Applies the model chosen for a session that was waiting for it and
@@ -580,6 +798,31 @@ impl AgentSessions {
                 "a follow-up cannot be empty".to_string(),
             ));
         }
+        let needs_reopen = {
+            let mut state = lock(&ctx.state);
+            if state.closing || state.finished {
+                return Err(AppError::Validation(
+                    "the agent session is closed".to_string(),
+                ));
+            }
+            if state.active {
+                state.queue.push_back(text.clone());
+                return Ok(FollowUp::Queued);
+            }
+            state.needs_reopen
+        };
+        if needs_reopen {
+            // The row transition happens only when the first follow-up is
+            // actually sent; a failure leaves the session open and idle.
+            runs::reopen(ctx.repo.as_ref(), ctx.run_id)?;
+            let mut state = lock(&ctx.state);
+            if state.closing || state.finished {
+                return Err(AppError::Validation(
+                    "the agent session is closed".to_string(),
+                ));
+            }
+            state.needs_reopen = false;
+        }
         let active = {
             let mut state = lock(&ctx.state);
             if state.closing || state.finished {
@@ -635,7 +878,7 @@ impl AgentSessions {
             handle.client.shutdown().await;
             return None;
         };
-        let (status, stop_reason, summary, note, turns, was_active) = {
+        let (status, stop_reason, summary, note, turns, was_active, untouched_reopen) = {
             let mut state = lock(&ctx.state);
             state.closing = true;
             state.queue.clear();
@@ -663,13 +906,39 @@ impl AgentSessions {
                     .as_deref()
                     .and_then(|path| path.to_str()),
             );
+            // A reopened session closed before sending any follow-up must not
+            // touch its terminal row, worktree or note.
+            let untouched_reopen = state.needs_reopen && turns == 0;
             state.finished = true;
-            (status, stop_reason, summary, note, turns, was_active)
+            (
+                status,
+                stop_reason,
+                summary,
+                note,
+                turns,
+                was_active,
+                untouched_reopen,
+            )
         };
         if was_active || turns > 0 {
             let _ = handle.client.cancel(&ctx.session).await;
         }
         handle.client.shutdown().await;
+        if untouched_reopen {
+            let existing = ctx.repo.get_agent_run(ctx.run_id).ok();
+            let status = existing.as_ref().map_or(status, |run| run.status);
+            let summary = existing
+                .and_then(|run| run.summary)
+                .unwrap_or_else(|| format!("Agent {} closed without new turns.", ctx.agent));
+            return Some(AgentSessionClosed {
+                session: ctx.session.clone(),
+                task_id: ctx.task_id,
+                status,
+                summary,
+                turns: 0,
+                finish_error: None,
+            });
+        }
         if let Some(path) = &ctx.transcript_path
             && let Ok(mut writer) = transcript::Writer::open(path, ctx.run_id, ctx.secrets.clone())
         {
@@ -1159,6 +1428,7 @@ fn lock<T>(mutex: &StdMutex<T>) -> MutexGuard<'_, T> {
 
 #[cfg(test)]
 mod tests {
+    use std::collections::BTreeMap;
     use std::time::Duration;
 
     use serde_json::json;
@@ -1168,7 +1438,7 @@ mod tests {
         NoteRepository, ProjectRepository, RepositoryPolicy, RunRepository, TaskRepository,
     };
     use crate::db::stub::StubRepository;
-    use crate::domain::agent_run::AgentRunStatus;
+    use crate::domain::agent_run::{AgentRunStatus, CleanupState};
     use crate::domain::task::{Priority, Status};
     use crate::tui::events::{EventSource, TuiEvent, TuiEvents};
 
@@ -2035,6 +2305,484 @@ mod tests {
         let note = &repo.list_task_notes(task_id).unwrap()[0].content;
         assert!(note.contains("Ran the tests."), "{note}");
         assert_eq!(finished.turn, 1);
+        assert!(agent.finished().await);
+    }
+
+    struct ResumeFixture {
+        repo: Arc<StubRepository>,
+        task_id: i64,
+        run_id: i64,
+        prepared: PreparedResume,
+        workspace_path: PathBuf,
+        transcript_path: PathBuf,
+        _checkout: tempfile::TempDir,
+        _worktrees: tempfile::TempDir,
+        _runs: tempfile::TempDir,
+    }
+
+    /// A terminal, retained run with an existing worktree, a real session id
+    /// and a linked transcript path, ready to be resumed.
+    fn resume_fixture_with_model(model: Option<&str>) -> ResumeFixture {
+        let (repo, task_id, checkout) = workspace_task();
+        let worktrees = tempfile::tempdir().unwrap();
+        let runs = tempfile::tempdir().unwrap();
+        let prepared_run = runs::prepare(repo.as_ref(), task_id).unwrap();
+        let run = runs::begin(repo.as_ref(), task_id, "sim", "sess-old").unwrap();
+        let run_id = run.id.unwrap();
+        let workspace =
+            runs::provision(repo.as_ref(), run_id, &prepared_run, worktrees.path()).unwrap();
+        if let Some(model) = model {
+            repo.set_agent_run_model(run_id, Some(model)).unwrap();
+        }
+        let transcript_path = runs.path().join(format!("{run_id}.jsonl"));
+        repo.set_agent_run_transcript(run_id, transcript_path.to_str().unwrap())
+            .unwrap();
+        repo.finish_agent_run(
+            run_id,
+            AgentRunStatus::Failed,
+            None,
+            "old summary",
+            "old note",
+        )
+        .unwrap();
+        let profiles = BTreeMap::from([(
+            "sim".to_string(),
+            AgentProfile {
+                command: "unused".to_string(),
+                args: Vec::new(),
+                env: BTreeMap::new(),
+                model: None,
+            },
+        )]);
+        let prepared = runs::prepare_resume(repo.as_ref(), run_id, &profiles).unwrap();
+        ResumeFixture {
+            repo,
+            task_id,
+            run_id,
+            prepared,
+            workspace_path: workspace.path,
+            transcript_path,
+            _checkout: checkout,
+            _worktrees: worktrees,
+            _runs: runs,
+        }
+    }
+
+    fn resume_fixture() -> ResumeFixture {
+        resume_fixture_with_model(None)
+    }
+
+    fn resume_sessions(events: &TuiEvents, client: AcpClient, data_dir: &Path) -> AgentSessions {
+        AgentSessions::new(events.sender())
+            .with_runs_dir(data_dir)
+            .with_mcp_executable("/usr/bin/pmp")
+            .with_mcp_data_dir(data_dir)
+            .with_test_client(client)
+    }
+
+    #[tokio::test]
+    async fn resume_task_replays_the_conversation_and_reconnects_the_same_mcp_server() {
+        let fixture = resume_fixture();
+        let load_updates = vec![
+            json!({
+                "sessionUpdate": "user_message_chunk",
+                "content": { "type": "text", "text": "the old question" },
+            }),
+            json!({
+                "sessionUpdate": "agent_message_chunk",
+                "content": { "type": "text", "text": "the old answer" },
+            }),
+        ];
+        let (client, mut agent) = sim::spawn(SimOptions {
+            load_updates,
+            ..SimOptions::default()
+        })
+        .await;
+        let events = TuiEvents::detached(None, deadline());
+        let data_dir = tempfile::tempdir().unwrap();
+        let mut sessions = resume_sessions(&events, client, data_dir.path());
+
+        let resumed = sessions
+            .resume_task(&fixture.prepared, fixture.repo.clone())
+            .await
+            .expect("the run reopens");
+
+        assert_eq!(resumed.session.as_str(), "sess-old");
+        assert_eq!(resumed.run_id, fixture.run_id);
+        assert_eq!(resumed.task_id, fixture.task_id);
+        assert_eq!(resumed.replay.len(), 2);
+        assert_eq!(resumed.replay[1].text(), Some("the old answer"));
+        assert!(resumed.warning.is_none());
+        assert!(sessions.contains(&resumed.session));
+        assert!(sessions.awaiting_reopen(&resumed.session));
+        assert!(
+            agent.prompt_params().is_none(),
+            "reopening never sends a prompt automatically"
+        );
+
+        let params = agent.load_session_params().expect("session/load was sent");
+        assert_eq!(params["sessionId"], "sess-old");
+        let expected_cwd = std::path::absolute(&fixture.workspace_path).unwrap();
+        assert_eq!(params["cwd"], expected_cwd.to_string_lossy().as_ref());
+        let server = &params["mcpServers"][0];
+        assert_eq!(server["name"], "pmp");
+        assert_eq!(server["command"], "/usr/bin/pmp");
+        assert_eq!(
+            server["args"],
+            json!([
+                "mcp",
+                "--project",
+                fixture.prepared.project_id.to_string(),
+                "--run-id",
+                fixture.run_id.to_string(),
+                "--task-id",
+                fixture.task_id.to_string(),
+            ])
+        );
+        assert_eq!(
+            server["env"],
+            json!([{
+                "name": "PMP_DATA_DIR",
+                "value": data_dir.path().to_string_lossy(),
+            }])
+        );
+
+        // The idle reopened session leaves its persisted row, worktree and
+        // note history untouched.
+        let row = fixture.repo.get_agent_run(fixture.run_id).unwrap();
+        assert_eq!(row.status, AgentRunStatus::Failed);
+        assert_eq!(row.summary.as_deref(), Some("old summary"));
+        assert_eq!(
+            row.workspace.as_ref().map(|workspace| workspace.state),
+            Some(CleanupState::Retained)
+        );
+        assert_eq!(
+            fixture.repo.list_task_notes(fixture.task_id).unwrap().len(),
+            1
+        );
+
+        // The transcript gets the resume marker, never the replayed updates.
+        let transcript = std::fs::read_to_string(&fixture.transcript_path).unwrap();
+        assert!(
+            transcript.contains("\"type\":\"session_resume\""),
+            "{transcript}"
+        );
+        assert!(
+            transcript.contains("\"session\":\"sess-old\""),
+            "{transcript}"
+        );
+        assert!(!transcript.contains("the old answer"), "{transcript}");
+        assert!(!transcript.contains("the old question"), "{transcript}");
+
+        // Closing before any follow-up writes no note and changes nothing.
+        let closed = sessions.close(&resumed.session).await.expect("closes");
+        assert_eq!(closed.turns, 0);
+        assert_eq!(closed.status, AgentRunStatus::Failed);
+        assert_eq!(closed.summary, "old summary");
+        let row = fixture.repo.get_agent_run(fixture.run_id).unwrap();
+        assert_eq!(row.status, AgentRunStatus::Failed);
+        assert_eq!(row.summary.as_deref(), Some("old summary"));
+        assert_eq!(
+            row.workspace.as_ref().map(|workspace| workspace.state),
+            Some(CleanupState::Retained)
+        );
+        assert_eq!(
+            fixture.repo.list_task_notes(fixture.task_id).unwrap().len(),
+            1
+        );
+        assert_eq!(
+            std::fs::read_to_string(&fixture.transcript_path).unwrap(),
+            transcript,
+            "closing without a follow-up does not append a close entry"
+        );
+        assert!(agent.finished().await);
+    }
+
+    fn model_config_options(current: &str, values: &[&str]) -> Vec<serde_json::Value> {
+        vec![json!({
+            "id": "model",
+            "name": "Model",
+            "category": "model",
+            "type": "select",
+            "currentValue": current,
+            "options": values
+                .iter()
+                .map(|value| json!({ "value": value, "name": value }))
+                .collect::<Vec<_>>(),
+        })]
+    }
+
+    #[tokio::test]
+    async fn resume_task_applies_the_saved_model_when_still_available() {
+        let fixture = resume_fixture_with_model(Some("opus"));
+        let (client, mut agent) = sim::spawn(SimOptions {
+            config_options: model_config_options("sonnet", &["sonnet", "opus"]),
+            ..SimOptions::default()
+        })
+        .await;
+        let events = TuiEvents::detached(None, deadline());
+        let data_dir = tempfile::tempdir().unwrap();
+        let mut sessions = resume_sessions(&events, client, data_dir.path());
+
+        let resumed = sessions
+            .resume_task(&fixture.prepared, fixture.repo.clone())
+            .await
+            .expect("the run reopens");
+
+        assert_eq!(resumed.model.as_deref(), Some("opus"));
+        assert!(resumed.warning.is_none());
+        let sent = agent.set_config_params();
+        assert_eq!(sent.len(), 1);
+        assert_eq!(sent[0]["configId"], "model");
+        assert_eq!(sent[0]["value"], "opus");
+        let row = fixture.repo.get_agent_run(fixture.run_id).unwrap();
+        assert_eq!(row.model.as_deref(), Some("opus"));
+        assert_eq!(row.status, AgentRunStatus::Failed);
+        assert_eq!(
+            row.workspace.as_ref().map(|workspace| workspace.state),
+            Some(CleanupState::Retained)
+        );
+
+        sessions.close(&resumed.session).await;
+        assert!(agent.finished().await);
+    }
+
+    #[tokio::test]
+    async fn resume_task_keeps_the_restored_model_and_warns_when_saved_is_gone() {
+        let fixture = resume_fixture_with_model(Some("gone"));
+        let (client, mut agent) = sim::spawn(SimOptions {
+            config_options: model_config_options("sonnet", &["sonnet", "opus"]),
+            ..SimOptions::default()
+        })
+        .await;
+        let events = TuiEvents::detached(None, deadline());
+        let data_dir = tempfile::tempdir().unwrap();
+        let mut sessions = resume_sessions(&events, client, data_dir.path());
+
+        let resumed = sessions
+            .resume_task(&fixture.prepared, fixture.repo.clone())
+            .await
+            .expect("the run reopens with the restored model");
+
+        assert_eq!(resumed.model.as_deref(), Some("sonnet"));
+        let warning = resumed.warning.expect("the fallback is reported");
+        assert!(
+            warning.contains("gone") && warning.contains("sonnet"),
+            "{warning}"
+        );
+        assert!(agent.set_config_params().is_empty());
+        let row = fixture.repo.get_agent_run(fixture.run_id).unwrap();
+        assert_eq!(row.model.as_deref(), Some("gone"));
+        assert_eq!(row.status, AgentRunStatus::Failed);
+        assert_eq!(
+            row.workspace.as_ref().map(|workspace| workspace.state),
+            Some(CleanupState::Retained)
+        );
+
+        sessions.close(&resumed.session).await;
+        assert!(agent.finished().await);
+    }
+
+    #[tokio::test]
+    async fn a_failed_resume_shuts_the_agent_down_without_touching_anything() {
+        for options in [
+            SimOptions {
+                fail_load_session: Some("unknown session sess-old".to_string()),
+                ..SimOptions::default()
+            },
+            SimOptions {
+                load_session: false,
+                ..SimOptions::default()
+            },
+            SimOptions {
+                config_options: model_config_options("sonnet", &["sonnet", "opus"]),
+                fail_set_config: Some("model rejected".to_string()),
+                ..SimOptions::default()
+            },
+        ] {
+            let fixture = resume_fixture_with_model(if options.fail_set_config.is_some() {
+                Some("opus")
+            } else {
+                None
+            });
+            std::fs::write(&fixture.transcript_path, "{\"historical\":true}\n").unwrap();
+            let before = std::fs::read_to_string(&fixture.transcript_path).unwrap();
+            let (client, mut agent) = sim::spawn(options).await;
+            let events = TuiEvents::detached(None, deadline());
+            let data_dir = tempfile::tempdir().unwrap();
+            let mut sessions = resume_sessions(&events, client, data_dir.path());
+
+            let error = sessions
+                .resume_task(&fixture.prepared, fixture.repo.clone())
+                .await
+                .expect_err("the reopen fails");
+            let message = error.user_message();
+            assert!(
+                message.contains("unknown session")
+                    || message.contains("loadSession")
+                    || message.contains("model rejected"),
+                "{message}"
+            );
+            assert!(sessions.is_empty(), "a failed session is not registered");
+            assert!(agent.finished().await, "the agent process is closed");
+            let row = fixture.repo.get_agent_run(fixture.run_id).unwrap();
+            assert_eq!(row.status, AgentRunStatus::Failed);
+            assert_eq!(row.summary.as_deref(), Some("old summary"));
+            assert_eq!(
+                row.workspace.as_ref().map(|workspace| workspace.state),
+                Some(CleanupState::Retained)
+            );
+            assert!(
+                fixture.transcript_path.exists()
+                    && std::fs::read_to_string(&fixture.transcript_path).unwrap() == before,
+                "a failed reopen leaves the transcript intact"
+            );
+            assert!(fixture.workspace_path.is_dir());
+            assert_eq!(
+                fixture.repo.list_task_notes(fixture.task_id).unwrap().len(),
+                1
+            );
+        }
+    }
+
+    #[tokio::test]
+    async fn the_first_follow_up_reopens_the_row_and_closing_writes_the_new_note() {
+        let fixture = resume_fixture();
+        let load_updates = vec![json!({
+            "sessionUpdate": "agent_message_chunk",
+            "content": { "type": "text", "text": "old replay" },
+        })];
+        let updates = vec![json!({
+            "sessionUpdate": "agent_message_chunk",
+            "content": { "type": "text", "text": "new answer" },
+        })];
+        let (client, mut agent) = sim::spawn(SimOptions {
+            load_updates,
+            updates,
+            ..SimOptions::default()
+        })
+        .await;
+        let mut events = TuiEvents::detached(None, deadline());
+        let data_dir = tempfile::tempdir().unwrap();
+        let mut sessions = resume_sessions(&events, client, data_dir.path());
+        let resumed = sessions
+            .resume_task(&fixture.prepared, fixture.repo.clone())
+            .await
+            .expect("reopens");
+
+        let idle = fixture.repo.get_agent_run(fixture.run_id).unwrap();
+        assert_eq!(idle.status, AgentRunStatus::Failed);
+        assert_eq!(
+            idle.workspace.as_ref().map(|workspace| workspace.state),
+            Some(CleanupState::Retained)
+        );
+
+        assert_eq!(
+            sessions
+                .send_follow_up(&resumed.session, "please continue")
+                .unwrap(),
+            FollowUp::Sent
+        );
+        let running = fixture.repo.get_agent_run(fixture.run_id).unwrap();
+        assert_eq!(running.status, AgentRunStatus::Running);
+        assert_eq!(
+            running.workspace.as_ref().map(|workspace| workspace.state),
+            Some(CleanupState::Active)
+        );
+        assert!(running.summary.is_none());
+        assert_eq!(
+            fixture.repo.list_task_notes(fixture.task_id).unwrap().len(),
+            1,
+            "reopening the row writes no note"
+        );
+
+        let finished = next_finished(&mut events).await;
+        assert_eq!(finished.turn, 1, "the resumed session starts at turn 1");
+        assert_eq!(finished.transcript, "new answer");
+        assert_eq!(
+            agent.prompt_params().unwrap()["prompt"][0]["text"],
+            "please continue"
+        );
+
+        let transcript = std::fs::read_to_string(&fixture.transcript_path).unwrap();
+        assert!(
+            transcript.contains("\"type\":\"session_resume\""),
+            "{transcript}"
+        );
+        assert!(
+            transcript.contains("\"type\":\"follow_up\""),
+            "{transcript}"
+        );
+        assert!(transcript.contains("new answer"), "{transcript}");
+        assert!(
+            !transcript.contains("old replay"),
+            "replay is not rewritten to the historical JSONL: {transcript}"
+        );
+
+        let closed = sessions.close(&resumed.session).await.expect("closes");
+        assert_eq!(closed.turns, 1);
+        assert_eq!(closed.status, AgentRunStatus::Finished);
+        let row = fixture.repo.get_agent_run(fixture.run_id).unwrap();
+        assert_eq!(row.status, AgentRunStatus::Finished);
+        assert_eq!(
+            row.workspace.as_ref().map(|workspace| workspace.state),
+            Some(CleanupState::Retained)
+        );
+        assert_ne!(row.summary.as_deref(), Some("old summary"));
+        let notes = fixture.repo.list_task_notes(fixture.task_id).unwrap();
+        assert_eq!(notes.len(), 2, "{notes:?}");
+        assert!(
+            notes.iter().any(|note| note.content.contains("new answer")),
+            "{notes:?}"
+        );
+        assert!(
+            notes
+                .iter()
+                .all(|note| !note.content.contains("old replay")),
+            "{notes:?}"
+        );
+        assert!(agent.finished().await);
+    }
+
+    #[tokio::test]
+    async fn a_failed_row_reopen_keeps_the_session_open_without_sending_a_prompt() {
+        let fixture = resume_fixture();
+        let (client, mut agent) = sim::spawn(SimOptions::default()).await;
+        let events = TuiEvents::detached(None, deadline());
+        let data_dir = tempfile::tempdir().unwrap();
+        let mut sessions = resume_sessions(&events, client, data_dir.path());
+        let resumed = sessions
+            .resume_task(&fixture.prepared, fixture.repo.clone())
+            .await
+            .expect("reopens");
+        fixture
+            .repo
+            .set_agent_run_cleanup_state(fixture.run_id, CleanupState::Removed)
+            .unwrap();
+
+        let error = sessions
+            .send_follow_up(&resumed.session, "please continue")
+            .expect_err("the row cannot be reopened");
+        assert!(error.user_message().contains("retained"), "{error:?}");
+        assert!(agent.prompt_params().is_none(), "no prompt is sent");
+        assert!(
+            sessions.contains(&resumed.session),
+            "the reopened session stays open"
+        );
+        assert!(sessions.awaiting_reopen(&resumed.session));
+        let row = fixture.repo.get_agent_run(fixture.run_id).unwrap();
+        assert_eq!(row.status, AgentRunStatus::Failed);
+        assert_eq!(
+            row.workspace.as_ref().map(|workspace| workspace.state),
+            Some(CleanupState::Removed)
+        );
+
+        let closed = sessions.close(&resumed.session).await.expect("closes");
+        assert_eq!(closed.turns, 0);
+        assert_eq!(
+            fixture.repo.list_task_notes(fixture.task_id).unwrap().len(),
+            1
+        );
         assert!(agent.finished().await);
     }
 }

@@ -414,6 +414,10 @@ impl crate::db::repository::RunRepository for FailingRepository {
         unimplemented!()
     }
 
+    fn reopen_agent_run(&self, _: i64) -> Result<crate::domain::agent_run::AgentRun, AppError> {
+        unimplemented!()
+    }
+
     fn finish_agent_run(
         &self,
         _: i64,

@@ -1364,6 +1364,160 @@ fn clean_agent_app() -> (Arc<StubRepository>, App, tempfile::TempDir, i64) {
     (repo, app, workspace, task_id)
 }
 
+#[test]
+fn r_prepares_the_selected_run_from_the_history_overlay_and_historical_view() {
+    let (repo, mut app, workspace, task_id) = clean_agent_app();
+    let worktrees = tempfile::tempdir().unwrap();
+    let (run_id, path) = kept_run(&repo, task_id, worktrees.path(), false);
+
+    history_panel(&mut app, task_id);
+    assert!(app.handle_agent_key(KeyCode::Char('r'), KeyModifiers::NONE));
+    assert!(
+        !app.agent_panel_view().unwrap().history_open,
+        "pressing r leaves the overlay"
+    );
+    let prepared = app.take_agent_resume().expect("the reopen is queued");
+    assert_eq!(prepared.run_id, run_id);
+    assert_eq!(prepared.task_id, task_id);
+    assert_eq!(prepared.agent, "claude");
+    assert_eq!(prepared.session_id, "sess-keep");
+    assert_eq!(prepared.workspace, path);
+    assert!(app.take_agent_resume().is_none(), "consumed once");
+
+    app.open_agent_panel(task_id);
+    let view = app.agent_panel_view().unwrap();
+    assert!(!view.show_live);
+    assert!(!view.history_open);
+    assert!(app.handle_agent_key(KeyCode::Char('r'), KeyModifiers::NONE));
+    assert!(app.take_agent_resume().is_some());
+    drop(workspace);
+}
+
+#[test]
+fn reopening_rejects_an_active_session_worktree_profile_and_done_task() {
+    // An active session blocks reopening even if the selected history run is
+    // otherwise resumable.
+    let (repo, mut app, workspace, task_id) = clean_agent_app();
+    let worktrees = tempfile::tempdir().unwrap();
+    let _ = kept_run(&repo, task_id, worktrees.path(), false);
+    app.dispatch(Action::ImplementTask { task_id });
+    assert!(app.agent_run().is_some());
+    app.open_agent_panel(task_id);
+    assert!(app.handle_agent_key(KeyCode::Char('h'), KeyModifiers::NONE));
+    assert!(app.handle_agent_key(KeyCode::Char('r'), KeyModifiers::NONE));
+    assert!(app.take_agent_resume().is_none());
+    assert!(
+        app.error().unwrap_or_default().contains("already active"),
+        "{:?}",
+        app.error()
+    );
+    drop(workspace);
+
+    // A deleted worktree directory is rejected.
+    let (repo, mut app, workspace, task_id) = clean_agent_app();
+    let worktrees = tempfile::tempdir().unwrap();
+    let (_run_id, path) = kept_run(&repo, task_id, worktrees.path(), false);
+    std::fs::remove_dir_all(&path).unwrap();
+    history_panel(&mut app, task_id);
+    assert!(app.handle_agent_key(KeyCode::Char('r'), KeyModifiers::NONE));
+    assert!(app.take_agent_resume().is_none());
+    assert!(
+        app.error().unwrap_or_default().contains("no longer exists"),
+        "{:?}",
+        app.error()
+    );
+    drop(workspace);
+
+    // A cleaned-up run is no longer retained.
+    let (repo, mut app, workspace, task_id) = clean_agent_app();
+    let worktrees = tempfile::tempdir().unwrap();
+    let (run_id, _path) = kept_run(&repo, task_id, worktrees.path(), false);
+    crate::application::runs::cleanup(
+        repo.as_ref(),
+        run_id,
+        crate::application::runs::CleanupOptions::default(),
+    )
+    .unwrap();
+    history_panel(&mut app, task_id);
+    assert!(app.handle_agent_key(KeyCode::Char('r'), KeyModifiers::NONE));
+    assert!(app.take_agent_resume().is_none());
+    assert!(
+        app.error().unwrap_or_default().contains("retained"),
+        "{:?}",
+        app.error()
+    );
+    drop(workspace);
+
+    // The saved profile is no longer configured.
+    let (repo, mut app, task_id, _workspace) = ready_app(&[]);
+    let worktrees = tempfile::tempdir().unwrap();
+    let _ = kept_run(&repo, task_id, worktrees.path(), false);
+    history_panel(&mut app, task_id);
+    assert!(app.handle_agent_key(KeyCode::Char('r'), KeyModifiers::NONE));
+    assert!(app.take_agent_resume().is_none());
+    let error = app.error().unwrap_or_default();
+    assert!(
+        error.contains("claude") && error.contains("not configured"),
+        "{error}"
+    );
+
+    // A done task must be reopened first.
+    let (repo, mut app, workspace, task_id) = clean_agent_app();
+    let worktrees = tempfile::tempdir().unwrap();
+    let _ = kept_run(&repo, task_id, worktrees.path(), false);
+    repo.update_task_status(task_id, Status::Done).unwrap();
+    history_panel(&mut app, task_id);
+    assert!(app.handle_agent_key(KeyCode::Char('r'), KeyModifiers::NONE));
+    assert!(app.take_agent_resume().is_none());
+    let error = app.error().unwrap_or_default();
+    assert!(
+        error.contains("already done") && error.contains("reopen it"),
+        "{error}"
+    );
+    drop(workspace);
+}
+
+#[test]
+fn reopening_rejects_a_row_that_is_still_running() {
+    let (repo, mut app, workspace, task_id) = clean_agent_app();
+    let worktrees = tempfile::tempdir().unwrap();
+    let prepared = crate::application::runs::prepare(repo.as_ref(), task_id).unwrap();
+    let run =
+        crate::application::runs::begin(repo.as_ref(), task_id, "claude", "sess-live").unwrap();
+    crate::application::runs::provision(
+        repo.as_ref(),
+        run.id.unwrap(),
+        &prepared,
+        worktrees.path(),
+    )
+    .unwrap();
+    history_panel(&mut app, task_id);
+    assert!(app.handle_agent_key(KeyCode::Char('r'), KeyModifiers::NONE));
+    assert!(app.take_agent_resume().is_none());
+    assert!(
+        app.error().unwrap_or_default().contains("still running"),
+        "{:?}",
+        app.error()
+    );
+    drop(workspace);
+}
+
+#[test]
+fn a_rejected_follow_up_leaves_the_session_open_and_idle() {
+    let (_repo, mut app, task_id, _workspace) = ready_app(&[("claude", "unused")]);
+    app.dispatch(Action::ImplementTask { task_id });
+    let session = SessionId::new("sess-1");
+    app.agent_session_started(session.clone(), None);
+    app.finish_agent_turn(&finished(task_id, &session, 7, "Done."));
+    assert_eq!(app.agent_run().unwrap().state, AgentRunState::WaitingReply);
+
+    app.agent_follow_up_rejected("the run row cannot be reopened");
+
+    assert!(app.agent_run().is_some(), "the session stays open");
+    assert_eq!(app.agent_run().unwrap().state, AgentRunState::WaitingReply);
+    assert_eq!(app.error(), Some("The run row cannot be reopened"));
+}
+
 /// Sends a task to an agent and leaves the session waiting for a reply.
 fn waiting_app(
     timeout: std::time::Duration,

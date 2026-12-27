@@ -29,6 +29,14 @@
 
 ### Added
 
+- Reopen a closed agent session from the TUI (C26): terminal retained runs can
+  be resumed from the history overlay or saved history view with `r` over
+  their existing worktree. PMP restores the conversation with `session/load`,
+  reconnects the same project/run MCP server, reapplies the saved model when
+  available (warning otherwise), records a resume marker and keeps the
+  historical transcript. The row stays terminal/retained until the first
+  follow-up moves it to `running`/`active`, new turns start at turn 1, and
+  closing without a follow-up writes no note.
 - Cross-platform data directory (CI-1): `PMP_DATA_DIR` pins the complete PMP
   data directory, and the MCP server injected into ACP sessions receives it so
   parent and child always open the same database on Linux, macOS and Windows.
