@@ -90,6 +90,7 @@ fn active_run(app: &mut App, task_id: i64, version_id: i64, run_id: i64) {
         state: AgentRunState::Running,
         model: None,
         cancel_requested: false,
+        last_turn_cancelled: false,
         idle_deadline: None,
         idle_keep_open: false,
         idle_paused_since: None,

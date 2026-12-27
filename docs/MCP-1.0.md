@@ -278,7 +278,10 @@ violations, …) instead return a JSON-RPC `error` — see
 - Task `status` (`update_task_status`, `list_tasks` filter): `todo`,
   `in_progress`, `in_review`, `done`. A successfully finished ACP turn moves
   its task from `in_progress` to `in_review`; failed or cancelled turns leave
-  it `in_progress`.
+  it `in_progress`. In the TUI agent panel, `y` accepts an idle live session on
+  an `in_review` task: it closes the session and marks the task `done` as an
+  explicit user action (the same `dependency_blocked` validation applies). It
+  does not change the injected MCP server, external writers or headless runs.
 - Task `priority` **input** for `create_task`, `update_task_priority`,
   `list_tasks` filter: string `Low | Medium | High` (capitalized; output is
   integer `1|2|3`). `create_task` priority defaults to `Medium`.
