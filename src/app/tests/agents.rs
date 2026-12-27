@@ -40,6 +40,21 @@ fn chunk(session: &str, text: &str) -> AgentEvent {
     }
 }
 
+fn usage_event(session: &str, used: u64, size: u64) -> AgentEvent {
+    AgentEvent {
+        session: SessionId::new(session),
+        agent: "claude".to_string(),
+        event: AcpEvent::Update(SessionUpdateNotification {
+            session_id: SessionId::new(session),
+            update: SessionUpdate::UsageUpdate {
+                used,
+                size,
+                cost: None,
+            },
+        }),
+    }
+}
+
 #[test]
 fn agent_activity_starts_empty_and_records_the_profile() {
     let mut app = App::new(Arc::new(StubRepository::default()));
@@ -1740,6 +1755,159 @@ fn t_toggles_the_thinking_of_the_chat_and_resets_the_scroll() {
     // Back in the chat, t hides it again.
     assert!(app.handle_agent_key(KeyCode::Char('t'), KeyModifiers::NONE));
     assert!(!app.agent_panel_view().unwrap().show_thinking);
+}
+
+#[test]
+fn initial_zero_usage_stays_hidden_until_a_real_report_arrives() {
+    let (_repo, mut app, task_id, _workspace) = ready_app(&[("claude", "unused")]);
+    app.dispatch(Action::ImplementTask { task_id });
+    let session = SessionId::new("sess-1");
+    app.agent_session_started(session.clone(), None);
+
+    // pi-acp announces the window size at session open with used = 0.
+    app.record_agent_event(usage_event("sess-1", 0, 1_000_000));
+    assert_eq!(app.agent_status().unwrap().usage, None);
+    assert_eq!(app.agent_panel_view().unwrap().active.unwrap().usage, None);
+
+    let expected = Usage {
+        used: 318_300,
+        size: 1_000_000,
+        cost: None,
+    };
+    app.record_agent_event(usage_event("sess-1", 318_300, 1_000_000));
+    assert_eq!(app.agent_status().unwrap().usage, Some(&expected));
+    assert_eq!(
+        app.agent_panel_view().unwrap().active.unwrap().usage,
+        Some(&expected)
+    );
+}
+
+#[test]
+fn latest_usage_survives_turns_follow_ups_and_zero_reports() {
+    let (repo, mut app, task_id, _workspace) = ready_app(&[("claude", "unused")]);
+    app.dispatch(Action::ImplementTask { task_id });
+    let session = SessionId::new("sess-1");
+    app.agent_session_started(session.clone(), None);
+    repo.update_task_status(task_id, Status::InProgress)
+        .unwrap();
+
+    let expected = Usage {
+        used: 12_300,
+        size: 200_000,
+        cost: None,
+    };
+    app.record_agent_event(usage_event("sess-1", 12_300, 200_000));
+    app.finish_agent_turn(&finished(task_id, &session, 7, "Done."));
+    assert_eq!(app.agent_status().unwrap().usage, Some(&expected));
+    assert_eq!(
+        app.agent_panel_view().unwrap().active.unwrap().usage,
+        Some(&expected)
+    );
+
+    // A follow-up starts a new turn without resetting the known usage.
+    app.agent_turn_started(&crate::tui::events::AgentTurnStarted {
+        session: session.clone(),
+        agent: "claude".to_string(),
+        task_id,
+        turn: 2,
+    });
+    assert_eq!(app.agent_status().unwrap().usage, Some(&expected));
+
+    // Another initial zero report does not clear the last real value.
+    app.record_agent_event(usage_event("sess-1", 0, 1_000_000));
+    assert_eq!(app.agent_status().unwrap().usage, Some(&expected));
+
+    // Periodic in-turn reports are reflected as soon as they arrive.
+    let updated = Usage {
+        used: 54_321,
+        size: 1_000_000,
+        cost: None,
+    };
+    app.record_agent_event(usage_event("sess-1", 54_321, 1_000_000));
+    assert_eq!(app.agent_status().unwrap().usage, Some(&updated));
+    assert_eq!(
+        app.agent_panel_view().unwrap().active.unwrap().usage,
+        Some(&updated)
+    );
+
+    // And the last value is retained after the turn ends.
+    app.finish_agent_turn(&turn(
+        task_id,
+        &session,
+        7,
+        2,
+        crate::tui::events::AgentRunOutcome::finished("end_turn"),
+        false,
+    ));
+    assert_eq!(app.agent_status().unwrap().usage, Some(&updated));
+}
+
+#[test]
+fn usage_is_isolated_per_session_and_selected_run() {
+    let (repo, mut app, task_id, _workspace) = ready_app(&[("claude", "unused")]);
+    let project_id = repo.list_projects().unwrap()[0].id.unwrap();
+    let version_id = repo.default_version_id(project_id).unwrap();
+    let other_task = repo
+        .create_task(
+            project_id,
+            version_id,
+            "Other task",
+            "",
+            Status::Todo,
+            Priority::Medium,
+        )
+        .unwrap()
+        .id
+        .unwrap();
+    let old_run = repo.begin_agent_run(task_id, "claude", "sess-old").unwrap();
+    repo.finish_agent_run(
+        old_run.id.unwrap(),
+        AgentRunStatus::Finished,
+        Some("end_turn"),
+        "old",
+        "old note",
+    )
+    .unwrap();
+
+    app.dispatch(Action::ImplementTask { task_id });
+    let live = SessionId::new("sess-live");
+    app.agent_session_started(live.clone(), None);
+    let expected = Usage {
+        used: 12_300,
+        size: 200_000,
+        cost: None,
+    };
+    app.record_agent_event(usage_event("sess-live", 12_300, 200_000));
+
+    // A report from another session is recorded separately and never leaks.
+    app.record_agent_event(usage_event("sess-other", 99_000, 1_000_000));
+    assert_eq!(app.agent_status().unwrap().usage, Some(&expected));
+    assert_eq!(
+        app.agent_panel_view().unwrap().active.unwrap().usage,
+        Some(&expected)
+    );
+    assert_eq!(
+        app.agent_activity()[&SessionId::new("sess-other")].usage,
+        Some(Usage {
+            used: 99_000,
+            size: 1_000_000,
+            cost: None,
+        })
+    );
+
+    // Opening another task shows no live session or usage from task one.
+    app.open_agent_panel(other_task);
+    let view = app.agent_panel_view().unwrap();
+    assert!(view.active.is_none());
+    assert!(!view.show_live);
+
+    // Selecting the saved run of task one leaves the live session behind.
+    app.open_agent_panel(task_id);
+    assert!(app.handle_agent_key(KeyCode::Char('h'), KeyModifiers::NONE));
+    assert!(app.handle_agent_key(KeyCode::Enter, KeyModifiers::NONE));
+    let view = app.agent_panel_view().unwrap();
+    assert!(!view.show_live);
+    assert_eq!(view.history[view.selected_run].session_id, "sess-old");
 }
 
 #[test]

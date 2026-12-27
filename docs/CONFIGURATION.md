@@ -451,6 +451,17 @@ automatically when there is no live session, `h` opens the run history overlay
 `list_agent_runs` (MCP), `pmp task` output, `pmp doctor`. See
 [Sending a task to an agent](../README.md#sending-a-task-to-an-agent).
 
+**Context token usage** comes only from ACP `usage_update`; PMP never
+estimates it or reads agent-private files/extensions. Whether updates arrive
+during a turn depends on the agent: with the current agents (pi-acp, opencode
+acp) the report arrives when the turn ends, so the UI shows the last reported
+value, keeps it across turns and follow-ups of the same session, and hides it
+when another session/task or saved run is shown. An initial `usage_update` with
+`used = 0` (sent when the session opens or the model changes) is not a
+consumption report and keeps the indicator hidden until a `used > 0` value
+arrives. Context sizes of 1,000,000 tokens or more are shown as `M` (`1M`,
+`2M`).
+
 ---
 
 ## External editor (`E`)

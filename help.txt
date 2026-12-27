@@ -41,7 +41,9 @@ Sending a task to an agent:
        must be done; PMP marks it in_progress, injects a project-scoped `pmp`
        MCP server and opens the full-screen agent chat (breadcrumb + compact
        run context: run #, agent, state, worktree branch, and context tokens
-       from usage_update when the agent reports them; conversation labelled per
+       from usage_update when the agent reports them — the timing depends on
+       the agent, current agents report at turn end and PMP shows the last
+       report while ignoring an initial 0; conversation labelled per
        participant: PMP/agent/thinking/you/system; thinking is hidden by default
        with a compact hidden-block count, t shows/hides it; the newest saved
        transcript loads automatically without a live session; ↑/↓ scroll

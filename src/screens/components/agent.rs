@@ -791,6 +791,7 @@ fn workspace_context(workspace: &RunWorkspace) -> String {
 
 fn usage_label(usage: Option<&Usage>) -> String {
     usage
+        .filter(|usage| usage.used > 0)
         .map(|usage| {
             format!(
                 " · {}/{} tokens",
@@ -805,9 +806,14 @@ fn format_tokens(tokens: u64) -> String {
     if tokens < 1_000 {
         return tokens.to_string();
     }
-    let value = format!("{:.1}", tokens as f64 / 1_000.0);
+    let (scaled, suffix) = if tokens < 1_000_000 {
+        (tokens as f64 / 1_000.0, "k")
+    } else {
+        (tokens as f64 / 1_000_000.0, "M")
+    };
+    let value = format!("{scaled:.1}");
     let trimmed = value.trim_end_matches('0').trim_end_matches('.');
-    format!("{trimmed}k")
+    format!("{trimmed}{suffix}")
 }
 
 /// Renders the question asked before closing a waiting session to start
@@ -1086,12 +1092,33 @@ mod tests {
     }
 
     #[test]
-    fn token_counts_use_compact_k_units() {
+    fn token_counts_use_compact_k_and_m_units() {
         assert_eq!(format_tokens(0), "0");
         assert_eq!(format_tokens(999), "999");
         assert_eq!(format_tokens(1_000), "1k");
         assert_eq!(format_tokens(12_300), "12.3k");
         assert_eq!(format_tokens(200_000), "200k");
+        assert_eq!(format_tokens(1_000_000), "1M");
+        assert_eq!(format_tokens(1_500_000), "1.5M");
+        assert_eq!(format_tokens(2_000_000), "2M");
+    }
+
+    #[test]
+    fn usage_label_hides_zero_used_and_formats_megawindows() {
+        assert_eq!(usage_label(None), "");
+        let pending = Usage {
+            used: 0,
+            size: 1_000_000,
+            cost: None,
+        };
+        assert_eq!(usage_label(Some(&pending)), "");
+
+        let reported = Usage {
+            used: 12_300,
+            size: 1_000_000,
+            cost: None,
+        };
+        assert_eq!(usage_label(Some(&reported)), " · 12.3k/1M tokens");
     }
 
     #[test]

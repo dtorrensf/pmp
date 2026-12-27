@@ -46,7 +46,11 @@ const PERMISSION_DECISIONS: [Decision; 3] =
 pub struct AgentActivity {
     /// Profile the session was launched with.
     pub agent: String,
-    /// Latest context-window usage reported by the agent, when it sent one.
+    /// Latest meaningful context-window usage reported by the agent.
+    ///
+    /// Initial `used = 0` reports only announce the window size, so they are
+    /// never stored here; the last positive report of the session is kept
+    /// across turns and follow-ups.
     pub usage: Option<Usage>,
     /// Every streamed text chunk, capped so a long turn stays bounded.
     pub output: String,
@@ -1651,11 +1655,17 @@ impl App {
             AcpEvent::Update(notification) => {
                 match &notification.update {
                     SessionUpdate::UsageUpdate { used, size, cost } => {
-                        activity.usage = Some(Usage {
-                            used: *used,
-                            size: *size,
-                            cost: cost.clone(),
-                        });
+                        // An initial `used = 0` only announces the window size
+                        // (when a session opens or changes model). It is not a
+                        // consumption report: keep the indicator unset or the
+                        // last known positive value of this session.
+                        if *used > 0 {
+                            activity.usage = Some(Usage {
+                                used: *used,
+                                size: *size,
+                                cost: cost.clone(),
+                            });
+                        }
                     }
                     SessionUpdate::Plan { entries } => {
                         activity.plan = entries
