@@ -67,10 +67,11 @@ use crate::domain::error::AppError;
 
 use super::permissions::{Decision, PermissionRequest};
 use super::protocol::{
-    CancelNotification, ContentBlock, InitializeRequest, InitializeResponse, NewSessionRequest,
-    NewSessionResponse, PROTOCOL_VERSION, PermissionOutcome, PromptRequest, PromptResponse,
-    RequestPermissionResponse, SessionConfigOption, SessionId, SessionUpdateNotification,
-    SetSessionConfigOptionRequest, SetSessionConfigOptionResponse, StopReason,
+    CancelNotification, ContentBlock, InitializeRequest, InitializeResponse, LoadSessionRequest,
+    LoadSessionResponse, NewSessionRequest, NewSessionResponse, PROTOCOL_VERSION,
+    PermissionOutcome, PromptRequest, PromptResponse, RequestPermissionResponse,
+    SessionConfigOption, SessionId, SessionUpdateNotification, SetSessionConfigOptionRequest,
+    SetSessionConfigOptionResponse, StopReason,
 };
 use super::transport::{self, Incoming, RequestId, RpcError};
 
@@ -78,8 +79,9 @@ use super::transport::{self, Incoming, RequestId, RpcError};
 /// `initialize` or `session/new` in this time is not usable.
 pub const DEFAULT_REQUEST_TIMEOUT: Duration = Duration::from_secs(30);
 
-/// Deadline for one prompt turn. A turn runs an agent against a real
-/// repository, so it is measured in minutes; the user can still cancel it.
+/// Deadline for one prompt turn or a `session/load` replay. A turn runs an
+/// agent against a real repository and a replay may stream a long history, so
+/// both are measured in minutes; the user can still cancel a prompt.
 pub const DEFAULT_PROMPT_TIMEOUT: Duration = Duration::from_secs(30 * 60);
 
 /// How long an agent has to exit after its stdin is closed before it is killed.
@@ -146,6 +148,9 @@ struct Inner {
     events: broadcast::Sender<AcpEvent>,
     request_timeout_ms: AtomicU64,
     prompt_timeout_ms: AtomicU64,
+    /// Whether the agent advertised `agentCapabilities.loadSession` in its
+    /// last successful `initialize`.
+    load_session: AtomicBool,
     closed: AtomicBool,
     /// Why the connection ended, once it did. A subscriber that arrives late
     /// (an agent that died before the UI started listening) can still tell
@@ -236,6 +241,7 @@ impl AcpClient {
             events,
             request_timeout_ms: AtomicU64::new(millis(DEFAULT_REQUEST_TIMEOUT)),
             prompt_timeout_ms: AtomicU64::new(millis(DEFAULT_PROMPT_TIMEOUT)),
+            load_session: AtomicBool::new(false),
             closed: AtomicBool::new(false),
             closed_reason: StdMutex::new(None),
             permission_handler: StdMutex::new(None),
@@ -255,7 +261,7 @@ impl AcpClient {
         self
     }
 
-    /// Uses `timeout` for one prompt turn.
+    /// Uses `timeout` for one prompt turn or `session/load` replay.
     pub fn with_prompt_timeout(self, timeout: Duration) -> Self {
         set_timeout(&self.inner.prompt_timeout_ms, timeout, "prompt");
         self
@@ -300,6 +306,9 @@ impl AcpClient {
                 response.protocol_version
             )));
         }
+        self.inner
+            .load_session
+            .store(response.agent_capabilities.load_session, Ordering::SeqCst);
         tracing::debug!(
             agent = %response.agent_label(),
             load_session = response.agent_capabilities.load_session,
@@ -354,6 +363,52 @@ impl AcpClient {
                 "the agent returned an empty session id".to_string(),
             ));
         }
+        Ok(response)
+    }
+
+    /// Reopens an existing session in `cwd` and returns its configuration
+    /// state. The agent replays the conversation through `session/update`
+    /// notifications before answering, so subscribe to events first if the
+    /// history matters.
+    ///
+    /// Requires `agentCapabilities.loadSession` from `initialize`; there is no
+    /// silent fallback to a new session.
+    pub async fn load_session_response(
+        &self,
+        session_id: &SessionId,
+        cwd: &Path,
+    ) -> Result<LoadSessionResponse, AppError> {
+        self.load_session_response_with(LoadSessionRequest {
+            session_id: session_id.clone(),
+            cwd: absolute_dir(cwd)?,
+            mcp_servers: Vec::new(),
+        })
+        .await
+    }
+
+    /// Reopens a session with a caller-built request, including the MCP
+    /// servers that must be reconnected for the existing conversation.
+    pub async fn load_session_response_with(
+        &self,
+        mut request: LoadSessionRequest,
+    ) -> Result<LoadSessionResponse, AppError> {
+        if request.session_id.as_str().trim().is_empty() {
+            return Err(AppError::Validation(
+                "a session id to load cannot be empty".to_string(),
+            ));
+        }
+        request.cwd = absolute_dir(Path::new(&request.cwd))?;
+        if !self.inner.load_session.load(Ordering::SeqCst) {
+            return Err(AppError::AgentFailed(
+                "the agent does not support loading sessions: it did not advertise \
+                 agentCapabilities.loadSession; start a new session instead"
+                    .to_string(),
+            ));
+        }
+        let params = to_params("session/load", &request)?;
+        let result = self.request("session/load", params).await?;
+        let response: LoadSessionResponse = serde_json::from_value(result)
+            .map_err(|error| protocol_error("session/load", &error))?;
         Ok(response)
     }
 
@@ -569,7 +624,7 @@ impl Inner {
     }
 
     fn timeout_for(&self, method: &str) -> Duration {
-        let millis = if method == "session/prompt" {
+        let millis = if matches!(method, "session/prompt" | "session/load") {
             self.prompt_timeout_ms.load(Ordering::SeqCst)
         } else {
             self.request_timeout_ms.load(Ordering::SeqCst)

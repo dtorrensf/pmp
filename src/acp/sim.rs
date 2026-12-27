@@ -64,6 +64,14 @@ pub struct SimOptions {
     /// Answer `session/set_config_option` with an empty `configOptions` list,
     /// like agents that apply the value but do not echo the new state.
     pub empty_set_config_response: bool,
+    /// Whether `initialize` advertises `agentCapabilities.loadSession`.
+    pub load_session: bool,
+    /// `session/update` payloads replayed before the `session/load` response.
+    pub load_updates: Vec<Value>,
+    /// Answer `session/load` with this error instead of replaying/responding.
+    pub fail_load_session: Option<String>,
+    /// Never answer `session/load` until the client gives up.
+    pub hang_on_load: bool,
 }
 
 impl Default for SimOptions {
@@ -84,6 +92,10 @@ impl Default for SimOptions {
             config_options: Vec::new(),
             fail_set_config: None,
             empty_set_config_response: false,
+            load_session: true,
+            load_updates: Vec::new(),
+            fail_load_session: None,
+            hang_on_load: false,
         }
     }
 }
@@ -134,6 +146,7 @@ pub struct SimAgent {
     answers: Arc<Mutex<Vec<Answer>>>,
     cancelled: Arc<AtomicBool>,
     session_params: Arc<Mutex<Option<Value>>>,
+    load_session_params: Arc<Mutex<Option<Value>>>,
     prompt_params: Arc<Mutex<Option<Value>>>,
     set_config_params: Arc<Mutex<Vec<Value>>>,
 }
@@ -156,6 +169,15 @@ impl SimAgent {
     /// asked the agent to work on.
     pub fn session_params(&self) -> Option<Value> {
         self.session_params
+            .lock()
+            .unwrap_or_else(|poison| poison.into_inner())
+            .clone()
+    }
+
+    /// Parameters of the last `session/load`, for asserting how a session is
+    /// reopened (session id, cwd and reconnected MCP servers).
+    pub fn load_session_params(&self) -> Option<Value> {
+        self.load_session_params
             .lock()
             .unwrap_or_else(|poison| poison.into_inner())
             .clone()
@@ -207,12 +229,14 @@ impl SimAgent {
         let answers = Arc::new(Mutex::new(Vec::new()));
         let cancelled = Arc::new(AtomicBool::new(false));
         let session_params = Arc::new(Mutex::new(None));
+        let load_session_params = Arc::new(Mutex::new(None));
         let prompt_params = Arc::new(Mutex::new(None));
         let set_config_params = Arc::new(Mutex::new(Vec::new()));
         let observed = Observations {
             answers: Arc::clone(&answers),
             cancelled: Arc::clone(&cancelled),
             session_params: Arc::clone(&session_params),
+            load_session_params: Arc::clone(&load_session_params),
             prompt_params: Arc::clone(&prompt_params),
             set_config_params: Arc::clone(&set_config_params),
         };
@@ -222,6 +246,7 @@ impl SimAgent {
             answers,
             cancelled,
             session_params,
+            load_session_params,
             prompt_params,
             set_config_params,
         }
@@ -233,6 +258,7 @@ struct Observations {
     answers: Arc<Mutex<Vec<Answer>>>,
     cancelled: Arc<AtomicBool>,
     session_params: Arc<Mutex<Option<Value>>>,
+    load_session_params: Arc<Mutex<Option<Value>>>,
     prompt_params: Arc<Mutex<Option<Value>>>,
     set_config_params: Arc<Mutex<Vec<Value>>>,
 }
@@ -283,7 +309,7 @@ where
                     json!({
                         "protocolVersion": options.protocol_version,
                         "agentCapabilities": {
-                            "loadSession": true,
+                            "loadSession": options.load_session,
                             "promptCapabilities": { "image": true, "audio": false, "embeddedContext": true },
                             "mcpCapabilities": { "http": false, "sse": false },
                         },
@@ -304,6 +330,44 @@ where
                     }),
                 )
                 .await;
+            }
+            "session/load" => {
+                store(&observed.load_session_params, &params);
+                if options.hang_on_load {
+                    std::future::pending::<()>().await;
+                }
+                if !options.load_session {
+                    reply_error(
+                        &mut writer,
+                        id,
+                        transport::RpcError::METHOD_NOT_FOUND,
+                        "method not found: session/load",
+                    )
+                    .await;
+                    continue;
+                }
+                if let Some(message) = &options.fail_load_session {
+                    reply_error(&mut writer, id, transport::RpcError::INTERNAL, message).await;
+                    continue;
+                }
+                let replay_session_id = params
+                    .get("sessionId")
+                    .and_then(Value::as_str)
+                    .unwrap_or(session_id.as_str());
+                for update in &options.load_updates {
+                    notify(
+                        &mut writer,
+                        "session/update",
+                        json!({ "sessionId": replay_session_id, "update": update }),
+                    )
+                    .await;
+                }
+                let response = if config_options.is_empty() {
+                    json!({})
+                } else {
+                    json!({ "configOptions": config_options })
+                };
+                reply(&mut writer, id, response).await;
             }
             "session/set_config_option" => {
                 observed

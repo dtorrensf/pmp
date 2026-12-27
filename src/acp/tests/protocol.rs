@@ -7,10 +7,10 @@ use serde_json::{Value, json};
 
 use crate::acp::protocol::{
     AuthMethod, CLIENT_NAME, CLIENT_TITLE, CLIENT_VERSION, CancelNotification, ContentBlock,
-    InitializeRequest, InitializeResponse, McpServer, NewSessionRequest, NewSessionResponse,
-    PROTOCOL_VERSION, PermissionOutcome, PromptRequest, RequestPermissionResponse, SessionId,
-    SessionUpdate, SessionUpdateNotification, SetSessionConfigOptionRequest, StopReason,
-    ToolCallStatus, ToolKind,
+    InitializeRequest, InitializeResponse, LoadSessionRequest, LoadSessionResponse, McpServer,
+    NewSessionRequest, NewSessionResponse, PROTOCOL_VERSION, PermissionOutcome, PromptRequest,
+    RequestPermissionResponse, SessionId, SessionUpdate, SessionUpdateNotification,
+    SetSessionConfigOptionRequest, StopReason, ToolCallStatus, ToolKind,
 };
 
 #[test]
@@ -522,4 +522,65 @@ fn config_option_update_is_parsed_from_a_session_update() {
         other => panic!("expected a config option update, got {other:?}"),
     }
     assert_eq!(notification.update.kind(), "config_option_update");
+}
+
+#[test]
+fn load_session_request_names_the_existing_session_the_cwd_and_the_mcp_servers() {
+    let request = LoadSessionRequest {
+        session_id: SessionId::new("sess-existing"),
+        cwd: "/home/dev/project".to_string(),
+        mcp_servers: vec![McpServer {
+            name: "pmp".to_string(),
+            command: "/usr/local/bin/pmp".to_string(),
+            args: vec!["mcp".to_string()],
+            env: Vec::new(),
+        }],
+    };
+    let value = serde_json::to_value(&request).unwrap();
+    assert_eq!(value["sessionId"], "sess-existing");
+    assert_eq!(value["cwd"], "/home/dev/project");
+    assert_eq!(value["mcpServers"][0]["name"], "pmp");
+    assert_eq!(value["mcpServers"][0]["command"], "/usr/local/bin/pmp");
+    assert_eq!(value["mcpServers"][0]["args"], json!(["mcp"]));
+
+    let bare = LoadSessionRequest {
+        session_id: SessionId::new("sess-existing"),
+        cwd: "/home/dev/project".to_string(),
+        mcp_servers: Vec::new(),
+    };
+    let value = serde_json::to_value(&bare).unwrap();
+    assert_eq!(
+        value,
+        json!({ "sessionId": "sess-existing", "cwd": "/home/dev/project" })
+    );
+}
+
+#[test]
+fn load_session_response_parses_config_options_and_tolerates_missing_ones() {
+    let response: LoadSessionResponse = serde_json::from_value(json!({
+        "configOptions": [{
+            "id": "model",
+            "name": "Model",
+            "category": "model",
+            "type": "select",
+            "currentValue": "opus",
+            "options": [
+                { "value": "sonnet", "name": "Sonnet" },
+                { "value": "opus", "name": "Opus" }
+            ],
+            "somethingNew": true
+        }],
+        "futureResponseField": { "ignored": true }
+    }))
+    .unwrap();
+    assert_eq!(response.config_options.len(), 1);
+    let model = crate::acp::protocol::model_option(&response.config_options).unwrap();
+    assert_eq!(model.id, "model");
+    assert_eq!(model.current_text(), Some("opus"));
+
+    let empty: LoadSessionResponse = serde_json::from_value(json!({
+        "sessionId": "ignored-unknown-field"
+    }))
+    .unwrap();
+    assert!(empty.config_options.is_empty());
 }

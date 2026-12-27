@@ -229,6 +229,34 @@ pub struct NewSessionResponse {
     pub config_options: Vec<SessionConfigOption>,
 }
 
+/// `session/load` request parameters (ACP v1).
+///
+/// Reopens an existing session in `cwd`, reconnecting the same `mcpServers`
+/// before the agent replays the conversation through `session/update`
+/// notifications. PMP only sends it when the agent advertises
+/// `agentCapabilities.loadSession`.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct LoadSessionRequest {
+    pub session_id: SessionId,
+    /// Absolute path of the workspace the existing session belongs to.
+    pub cwd: String,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub mcp_servers: Vec<McpServer>,
+}
+
+/// `session/load` response.
+///
+/// The replay itself arrives as `session/update` notifications before this
+/// response. Unknown fields are ignored; omitted `configOptions` means the
+/// agent announced none.
+#[derive(Debug, Clone, PartialEq, Eq, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct LoadSessionResponse {
+    #[serde(default)]
+    pub config_options: Vec<SessionConfigOption>,
+}
+
 /// Value of one session configuration option: an id for a `select`, or a
 /// boolean for a `boolean` option.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
