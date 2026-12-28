@@ -1337,6 +1337,66 @@ fn uncommitted_work_needs_a_second_yes_before_it_is_discarded() {
 }
 
 #[test]
+fn cleanup_is_blocked_while_the_selected_run_is_the_reopened_idle_session() {
+    let (repo, mut app, workspace, task_id) = clean_agent_app();
+    let worktrees = tempfile::tempdir().unwrap();
+    let (run_id, path) = kept_run(&repo, task_id, worktrees.path(), false);
+    let prepared =
+        crate::application::runs::prepare_resume(repo.as_ref(), run_id, &app.agent_profiles)
+            .expect("the kept run can be reopened");
+    let session = SessionId::new("sess-keep");
+    let resumed = crate::tui::sessions::ResumedRun {
+        session: session.clone(),
+        run_id,
+        task_id,
+        model: None,
+        warning: None,
+        replay: Vec::new(),
+    };
+    app.agent_session_resumed(&prepared, &resumed);
+    history_panel(&mut app, task_id);
+
+    app.handle_agent_key(KeyCode::Char('c'), KeyModifiers::NONE);
+
+    assert!(app.agent_panel_view().unwrap().cleanup.is_none());
+    let error = app.error().unwrap_or_default();
+    assert!(
+        error.contains("open agent session") && error.contains("close"),
+        "{error}"
+    );
+    assert!(path.is_dir(), "the open session keeps its worktree");
+    assert_eq!(
+        repo.get_agent_run(run_id).unwrap().workspace.unwrap().state,
+        crate::domain::agent_run::CleanupState::Retained
+    );
+
+    // Closing the session without sending a follow-up frees the worktree for
+    // the normal explicit cleanup.
+    let row = repo.get_agent_run(run_id).unwrap();
+    app.agent_session_closed(&crate::tui::events::AgentSessionClosed {
+        session,
+        task_id,
+        status: row.status,
+        summary: "closed without new turns".to_string(),
+        turns: 0,
+        finish_error: None,
+    });
+    history_panel(&mut app, task_id);
+    app.handle_agent_key(KeyCode::Char('c'), KeyModifiers::NONE);
+    assert!(app.agent_panel_view().unwrap().cleanup.is_some());
+    app.handle_agent_key(KeyCode::Char('y'), KeyModifiers::NONE);
+    assert!(
+        !path.exists(),
+        "cleanup is available after the session closes"
+    );
+    assert_eq!(
+        repo.get_agent_run(run_id).unwrap().workspace.unwrap().state,
+        crate::domain::agent_run::CleanupState::Removed
+    );
+    drop(workspace);
+}
+
+#[test]
 fn a_run_in_progress_is_explained_instead_of_cleaned() {
     let (repo, mut app, workspace, task_id) = clean_agent_app();
     let worktrees = tempfile::tempdir().unwrap();

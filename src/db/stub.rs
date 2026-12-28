@@ -1111,6 +1111,7 @@ impl RunRepository for StubRepository {
     }
 
     fn reopen_agent_run(&self, run_id: i64) -> Result<AgentRun, AppError> {
+        let mut tasks = self.tasks.lock().unwrap_or_else(|e| e.into_inner());
         let mut runs = self.agent_runs.lock().unwrap_or_else(|e| e.into_inner());
         let run = runs
             .iter_mut()
@@ -1132,6 +1133,18 @@ impl RunRepository for StubRepository {
                 workspace.state.as_str()
             )));
         }
+        let task = tasks
+            .iter_mut()
+            .find(|task| task.id == Some(run.task_id))
+            .ok_or(AppError::NotFound)?;
+        if task.status == Status::Done {
+            return Err(AppError::Validation(format!(
+                "task #{} is already done; reopen it before sending it to an agent",
+                run.task_id
+            )));
+        }
+        task.status = Status::InProgress;
+        task.completed_at = None;
         run.status = AgentRunStatus::Running;
         run.finished_at = None;
         run.stop_reason = None;
