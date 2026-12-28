@@ -389,12 +389,12 @@ impl AgentSessions {
     }
 
     /// Reopens a closed run over its retained worktree: launches the saved
-    /// profile in the worktree, initializes ACP, checks `loadSession`, subscribes
-    /// to events before `session/load`, reconnects the original PMP MCP server
-    /// and restores the conversation and model. The session is left waiting
-    /// for a reply without sending a prompt; the run row stays terminal until
-    /// the first follow-up. Any failure shuts the agent down and leaves the
-    /// row, worktree and transcript untouched.
+    /// profile in the worktree, initializes ACP, checks `loadSession`, captures
+    /// the `session/load` replay losslessly, reconnects the original PMP MCP
+    /// server and restores the conversation and model. The session is left
+    /// waiting for a reply without sending a prompt; the run row stays terminal
+    /// until the first follow-up. Any failure shuts the agent down and leaves
+    /// the row, worktree and transcript untouched.
     pub async fn resume_task(
         &mut self,
         prepared: &PreparedResume,
@@ -429,30 +429,12 @@ impl AgentSessions {
                         .to_string(),
                 ));
             }
-            let mut events = client.subscribe();
             let request = LoadSessionRequest {
                 session_id: session.clone(),
                 cwd: prepared.workspace.to_string_lossy().into_owned(),
                 mcp_servers: vec![mcp_server],
             };
-            let mut replay = Vec::new();
-            let load = client.load_session_response_with(request);
-            tokio::pin!(load);
-            let response = loop {
-                tokio::select! {
-                    result = &mut load => break result,
-                    event = events.recv() => match event {
-                        Ok(AcpEvent::Update(update)) => replay.push(update),
-                        Ok(_) | Err(RecvError::Lagged(_)) => {}
-                        Err(RecvError::Closed) => break (&mut load).await,
-                    },
-                }
-            }?;
-            while let Ok(event) = events.try_recv() {
-                if let AcpEvent::Update(update) = event {
-                    replay.push(update);
-                }
-            }
+            let (response, replay) = client.load_session_replay_with(request).await?;
 
             let mut config_options = response.config_options;
             let restored = models::effective_model(&config_options);
@@ -2486,6 +2468,48 @@ mod tests {
             transcript,
             "closing without a follow-up does not append a close entry"
         );
+        assert!(agent.finished().await);
+    }
+
+    #[tokio::test]
+    async fn resume_task_replays_more_updates_than_the_broadcast_buffer() {
+        const HISTORY: usize = 1500;
+        let fixture = resume_fixture();
+        let load_updates: Vec<_> = (0..HISTORY)
+            .map(|index| {
+                json!({
+                    "sessionUpdate": "agent_message_chunk",
+                    "content": { "type": "text", "text": format!("history {index}") },
+                })
+            })
+            .collect();
+        let (client, mut agent) = sim::spawn(SimOptions {
+            load_updates,
+            ..SimOptions::default()
+        })
+        .await;
+        let events = TuiEvents::detached(None, deadline());
+        let data_dir = tempfile::tempdir().unwrap();
+        let mut sessions = resume_sessions(&events, client, data_dir.path());
+
+        let resumed = sessions
+            .resume_task(&fixture.prepared, fixture.repo.clone())
+            .await
+            .expect("the run reopens with the complete replay");
+
+        assert_eq!(resumed.replay.len(), HISTORY);
+        for (index, update) in resumed.replay.iter().enumerate() {
+            assert_eq!(update.text(), Some(format!("history {index}").as_str()));
+        }
+        let transcript = std::fs::read_to_string(&fixture.transcript_path).unwrap();
+        assert!(transcript.contains("\"type\":\"session_resume\""));
+        assert!(
+            !transcript.contains("history 0") && !transcript.contains("history 1499"),
+            "the replay stays out of the historical JSONL: {transcript}"
+        );
+
+        let closed = sessions.close(&resumed.session).await.expect("closes");
+        assert_eq!(closed.turns, 0);
         assert!(agent.finished().await);
     }
 

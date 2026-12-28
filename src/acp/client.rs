@@ -59,7 +59,7 @@ use serde::Serialize;
 use serde_json::Value;
 use tokio::io::{AsyncBufRead, AsyncRead, AsyncWrite, AsyncWriteExt, BufReader};
 use tokio::process::{Child, Command};
-use tokio::sync::{Mutex, broadcast, oneshot};
+use tokio::sync::{Mutex, broadcast, mpsc, oneshot};
 use tokio::time::timeout;
 
 use crate::config::AgentProfile;
@@ -146,6 +146,10 @@ struct Inner {
     pending: StdMutex<HashMap<i64, oneshot::Sender<Result<Value, RpcError>>>>,
     next_id: AtomicU64,
     events: broadcast::Sender<AcpEvent>,
+    /// Lossless `session/update` captures, keyed by capture id. Used around
+    /// `session/load` so a long replay cannot overflow the broadcast buffer.
+    replay_captures: StdMutex<HashMap<u64, mpsc::UnboundedSender<SessionUpdateNotification>>>,
+    next_capture_id: AtomicU64,
     request_timeout_ms: AtomicU64,
     prompt_timeout_ms: AtomicU64,
     /// Whether the agent advertised `agentCapabilities.loadSession` in its
@@ -239,6 +243,8 @@ impl AcpClient {
             pending: StdMutex::new(HashMap::new()),
             next_id: AtomicU64::new(0),
             events,
+            replay_captures: StdMutex::new(HashMap::new()),
+            next_capture_id: AtomicU64::new(0),
             request_timeout_ms: AtomicU64::new(millis(DEFAULT_REQUEST_TIMEOUT)),
             prompt_timeout_ms: AtomicU64::new(millis(DEFAULT_PROMPT_TIMEOUT)),
             load_session: AtomicBool::new(false),
@@ -369,7 +375,8 @@ impl AcpClient {
     /// Reopens an existing session in `cwd` and returns its configuration
     /// state. The agent replays the conversation through `session/update`
     /// notifications before answering, so subscribe to events first if the
-    /// history matters.
+    /// history matters; use [`AcpClient::load_session_replay_with`] when the
+    /// replay must be complete even beyond the broadcast buffer.
     ///
     /// Requires `agentCapabilities.loadSession` from `initialize`; there is no
     /// silent fallback to a new session.
@@ -392,6 +399,30 @@ impl AcpClient {
         &self,
         mut request: LoadSessionRequest,
     ) -> Result<LoadSessionResponse, AppError> {
+        let params = self.prepare_load_session(&mut request)?;
+        self.send_load_session(params).await
+    }
+
+    /// Reopens a session and returns both its response and every replayed
+    /// `session/update`, in order. Unlike a broadcast subscription, the capture
+    /// is lossless: the reader never blocks on it and a history longer than
+    /// the broadcast buffer is returned whole. The capture is unregistered as
+    /// soon as the load succeeds or fails.
+    pub async fn load_session_replay_with(
+        &self,
+        mut request: LoadSessionRequest,
+    ) -> Result<(LoadSessionResponse, Vec<SessionUpdateNotification>), AppError> {
+        let params = self.prepare_load_session(&mut request)?;
+        let capture = ReplayCapture::register(Arc::clone(&self.inner));
+        let response = self.send_load_session(params).await?;
+        let replay = capture.finish();
+        Ok((response, replay))
+    }
+
+    fn prepare_load_session(
+        &self,
+        request: &mut LoadSessionRequest,
+    ) -> Result<serde_json::Value, AppError> {
         if request.session_id.as_str().trim().is_empty() {
             return Err(AppError::Validation(
                 "a session id to load cannot be empty".to_string(),
@@ -405,7 +436,13 @@ impl AcpClient {
                     .to_string(),
             ));
         }
-        let params = to_params("session/load", &request)?;
+        to_params("session/load", request)
+    }
+
+    async fn send_load_session(
+        &self,
+        params: serde_json::Value,
+    ) -> Result<LoadSessionResponse, AppError> {
         let result = self.request("session/load", params).await?;
         let response: LoadSessionResponse = serde_json::from_value(result)
             .map_err(|error| protocol_error("session/load", &error))?;
@@ -618,6 +655,10 @@ impl Inner {
     }
 
     fn publish(&self, event: AcpEvent) {
+        if let AcpEvent::Update(update) = &event {
+            let mut captures = lock(&self.replay_captures);
+            captures.retain(|_, sender| sender.send(update.clone()).is_ok());
+        }
         if self.events.send(event).is_err() {
             tracing::trace!("no subscriber for the ACP event");
         }
@@ -630,6 +671,51 @@ impl Inner {
             self.request_timeout_ms.load(Ordering::SeqCst)
         };
         Duration::from_millis(millis)
+    }
+}
+
+/// Lossless capture of `session/update` notifications for one operation.
+///
+/// Publishing uses an unbounded channel, so the reader never waits on the
+/// consumer and no update is dropped. Dropping the capture unregisters it,
+/// including when the load is cancelled or fails.
+struct ReplayCapture {
+    inner: Arc<Inner>,
+    id: Option<u64>,
+    receiver: mpsc::UnboundedReceiver<SessionUpdateNotification>,
+}
+
+impl ReplayCapture {
+    fn register(inner: Arc<Inner>) -> Self {
+        let id = inner.next_capture_id.fetch_add(1, Ordering::Relaxed);
+        let (sender, receiver) = mpsc::unbounded_channel();
+        lock(&inner.replay_captures).insert(id, sender);
+        Self {
+            inner,
+            id: Some(id),
+            receiver,
+        }
+    }
+
+    fn finish(mut self) -> Vec<SessionUpdateNotification> {
+        self.unregister();
+        let mut updates = Vec::new();
+        while let Ok(update) = self.receiver.try_recv() {
+            updates.push(update);
+        }
+        updates
+    }
+
+    fn unregister(&mut self) {
+        if let Some(id) = self.id.take() {
+            lock(&self.inner.replay_captures).remove(&id);
+        }
+    }
+}
+
+impl Drop for ReplayCapture {
+    fn drop(&mut self) {
+        self.unregister();
     }
 }
 
