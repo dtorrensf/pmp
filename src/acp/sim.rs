@@ -58,6 +58,10 @@ pub struct SimOptions {
     /// Configuration options returned by `session/new` (C21). The simulated
     /// agent applies `session/set_config_option` to this same list.
     pub config_options: Vec<Value>,
+    /// Answer `session/new` and `session/load` with `configOptions: null`.
+    pub null_config_options: bool,
+    /// Omit `configOptions` from `session/new` and `session/load` responses.
+    pub omit_config_options: bool,
     /// Answer `session/set_config_option` with this error instead of applying
     /// the change.
     pub fail_set_config: Option<String>,
@@ -90,6 +94,8 @@ impl Default for SimOptions {
             die_on_prompt: false,
             hang: false,
             config_options: Vec::new(),
+            null_config_options: false,
+            omit_config_options: false,
             fail_set_config: None,
             empty_set_config_response: false,
             load_session: true,
@@ -321,15 +327,17 @@ where
             }
             "session/new" => {
                 store(&observed.session_params, &params);
-                reply(
-                    &mut writer,
-                    id,
+                let response = if options.null_config_options {
+                    json!({ "sessionId": session_id, "configOptions": null })
+                } else if options.omit_config_options {
+                    json!({ "sessionId": session_id })
+                } else {
                     json!({
                         "sessionId": session_id,
                         "configOptions": config_options,
-                    }),
-                )
-                .await;
+                    })
+                };
+                reply(&mut writer, id, response).await;
             }
             "session/load" => {
                 store(&observed.load_session_params, &params);
@@ -362,7 +370,9 @@ where
                     )
                     .await;
                 }
-                let response = if config_options.is_empty() {
+                let response = if options.null_config_options {
+                    json!({ "configOptions": null })
+                } else if options.omit_config_options || config_options.is_empty() {
                     json!({})
                 } else {
                     json!({ "configOptions": config_options })

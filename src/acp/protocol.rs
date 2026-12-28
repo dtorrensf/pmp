@@ -16,7 +16,7 @@
 
 use std::fmt;
 
-use serde::{Deserialize, Serialize};
+use serde::{Deserialize, Deserializer, Serialize};
 use serde_json::Value;
 
 /// The ACP major version PMP implements. Sent in `initialize`; the agent
@@ -225,7 +225,7 @@ pub struct NewSessionResponse {
     pub session_id: SessionId,
     /// Initial configuration options announced by the agent (C21).
     /// Omitted or `null` means the agent has nothing to configure.
-    #[serde(default)]
+    #[serde(default, deserialize_with = "null_as_empty")]
     pub config_options: Vec<SessionConfigOption>,
 }
 
@@ -241,20 +241,30 @@ pub struct LoadSessionRequest {
     pub session_id: SessionId,
     /// Absolute path of the workspace the existing session belongs to.
     pub cwd: String,
-    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    /// Always serialized, as `[]` when there are no servers (ACP v1).
+    #[serde(default)]
     pub mcp_servers: Vec<McpServer>,
 }
 
 /// `session/load` response.
 ///
 /// The replay itself arrives as `session/update` notifications before this
-/// response. Unknown fields are ignored; omitted `configOptions` means the
-/// agent announced none.
+/// response. Unknown fields are ignored; omitted or `null` `configOptions`
+/// means the agent announced none.
 #[derive(Debug, Clone, PartialEq, Eq, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct LoadSessionResponse {
-    #[serde(default)]
+    #[serde(default, deserialize_with = "null_as_empty")]
     pub config_options: Vec<SessionConfigOption>,
+}
+
+/// Deserializes an absent or `null` value as `T::default()`.
+fn null_as_empty<'de, D, T>(deserializer: D) -> Result<T, D::Error>
+where
+    D: Deserializer<'de>,
+    T: Default + Deserialize<'de>,
+{
+    Option::<T>::deserialize(deserializer).map(Option::unwrap_or_default)
 }
 
 /// Value of one session configuration option: an id for a `select`, or a

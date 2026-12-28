@@ -476,9 +476,17 @@ fn new_session_response_parses_model_config_options_and_groups() {
 
 #[test]
 fn a_session_without_config_options_is_still_valid() {
-    let response: NewSessionResponse =
+    let omitted: NewSessionResponse =
         serde_json::from_value(json!({ "sessionId": "sess-1" })).unwrap();
-    assert!(response.config_options.is_empty());
+    assert!(omitted.config_options.is_empty());
+
+    let null: NewSessionResponse = serde_json::from_value(json!({
+        "sessionId": "sess-1",
+        "configOptions": null,
+        "futureResponseField": true
+    }))
+    .unwrap();
+    assert!(null.config_options.is_empty());
 }
 
 #[test]
@@ -551,7 +559,11 @@ fn load_session_request_names_the_existing_session_the_cwd_and_the_mcp_servers()
     let value = serde_json::to_value(&bare).unwrap();
     assert_eq!(
         value,
-        json!({ "sessionId": "sess-existing", "cwd": "/home/dev/project" })
+        json!({
+            "sessionId": "sess-existing",
+            "cwd": "/home/dev/project",
+            "mcpServers": []
+        })
     );
 }
 
@@ -578,9 +590,16 @@ fn load_session_response_parses_config_options_and_tolerates_missing_ones() {
     assert_eq!(model.id, "model");
     assert_eq!(model.current_text(), Some("opus"));
 
-    let empty: LoadSessionResponse = serde_json::from_value(json!({
+    let omitted: LoadSessionResponse = serde_json::from_value(json!({
         "sessionId": "ignored-unknown-field"
     }))
     .unwrap();
-    assert!(empty.config_options.is_empty());
+    assert!(omitted.config_options.is_empty());
+
+    let null: LoadSessionResponse = serde_json::from_value(json!({
+        "configOptions": null,
+        "futureResponseField": { "ignored": true }
+    }))
+    .unwrap();
+    assert!(null.config_options.is_empty());
 }

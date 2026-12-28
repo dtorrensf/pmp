@@ -225,6 +225,28 @@ async fn session_response_exposes_the_announced_config_options() {
 }
 
 #[tokio::test]
+async fn session_response_accepts_null_and_omitted_config_options() {
+    for options in [
+        SimOptions {
+            null_config_options: true,
+            ..SimOptions::default()
+        },
+        SimOptions {
+            omit_config_options: true,
+            ..SimOptions::default()
+        },
+    ] {
+        let (client, _agent) = sim::spawn(options).await;
+        client.initialize().await.unwrap();
+        let workspace = workspace();
+        let response = client.new_session_response(workspace.path()).await.unwrap();
+        assert_eq!(response.session_id.as_str(), "sess-sim");
+        assert!(response.config_options.is_empty());
+        client.shutdown().await;
+    }
+}
+
+#[tokio::test]
 async fn set_config_option_sends_the_model_and_returns_the_full_state() {
     let (client, agent) = sim::spawn(SimOptions {
         config_options: vec![json!({
@@ -810,9 +832,10 @@ async fn load_session_replays_history_in_order_and_returns_config_options() {
     let expected = std::path::absolute(workspace.path()).unwrap();
     assert_eq!(params["sessionId"], "sess-existing");
     assert_eq!(params["cwd"], expected.to_string_lossy().as_ref());
-    assert!(
-        params.get("mcpServers").is_none(),
-        "no servers are injected yet"
+    assert_eq!(
+        params["mcpServers"],
+        json!([]),
+        "session/load must always carry mcpServers"
     );
     assert!(
         agent.prompt_params().is_none(),
@@ -849,6 +872,23 @@ async fn load_session_with_reconnects_mcp_servers_and_accepts_no_config_options(
     assert_eq!(params["mcpServers"][0]["name"], "pmp");
     assert_eq!(params["mcpServers"][0]["command"], "/usr/local/bin/pmp");
     assert!(agent.prompt_params().is_none());
+    client.shutdown().await;
+}
+
+#[tokio::test]
+async fn load_session_response_accepts_null_config_options() {
+    let (client, _agent) = sim::spawn(SimOptions {
+        null_config_options: true,
+        ..SimOptions::default()
+    })
+    .await;
+    client.initialize().await.unwrap();
+    let workspace = workspace();
+    let response = client
+        .load_session_response(&SessionId::new("sess-existing"), workspace.path())
+        .await
+        .expect("the session reopens");
+    assert!(response.config_options.is_empty());
     client.shutdown().await;
 }
 
