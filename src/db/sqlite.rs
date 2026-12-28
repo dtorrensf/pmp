@@ -1181,6 +1181,17 @@ impl RunRepository for SqliteRepository {
                     workspace.state.as_str()
                 )));
             }
+            let task = task_by_id(tx, run.task_id)?;
+            if task.status == Status::Done {
+                return Err(AppError::Validation(format!(
+                    "task #{} is already done; reopen it before sending it to an agent",
+                    run.task_id
+                )));
+            }
+            tx.execute(
+                "UPDATE tasks SET status = 'in_progress', completed_at = NULL WHERE id = ?1",
+                [run.task_id],
+            )?;
             tx.execute(
                 "UPDATE agent_runs
                  SET status = 'running', finished_at = NULL, stop_reason = NULL,

@@ -1943,6 +1943,11 @@ fn reopening_an_agent_run_only_accepts_terminal_retained_workspaces() {
         assert!(reopened.stop_reason.is_none(), "{name}");
         assert!(reopened.summary.is_none(), "{name}");
         assert_eq!(
+            repo.get_task(task_id).unwrap().status,
+            Status::InProgress,
+            "{name}: the first follow-up marks the task in progress atomically"
+        );
+        assert_eq!(
             repo.list_task_notes(task_id).unwrap().len(),
             notes_before,
             "{name}: reopening does not write a note"
@@ -1970,6 +1975,33 @@ fn reopening_an_agent_run_only_accepts_terminal_retained_workspaces() {
             repo.list_task_notes(task_id).unwrap().len(),
             notes_before + 1,
             "{name}: the next finish writes one note"
+        );
+
+        repo.update_task_status(task_id, Status::Done).unwrap();
+        let notes_done = repo.list_task_notes(task_id).unwrap().len();
+        let error = repo
+            .reopen_agent_run(run_id)
+            .expect_err("a done task cannot reopen its run");
+        assert!(
+            matches!(error, AppError::Validation(ref message) if message.contains("already done")),
+            "{name}: expected done validation, got {error:?}"
+        );
+        let refused = repo.get_agent_run(run_id).unwrap();
+        assert_eq!(refused.status, AgentRunStatus::Finished, "{name}");
+        assert_eq!(
+            refused.workspace.as_ref().map(|workspace| workspace.state),
+            Some(CleanupState::Retained),
+            "{name}"
+        );
+        assert_eq!(
+            repo.get_task(task_id).unwrap().status,
+            Status::Done,
+            "{name}"
+        );
+        assert_eq!(
+            repo.list_task_notes(task_id).unwrap().len(),
+            notes_done,
+            "{name}: a refused reopen writes no note"
         );
 
         for state in [CleanupState::Removed, CleanupState::BranchRemoved] {

@@ -207,7 +207,9 @@ pub fn prepare_resume(
 }
 
 /// Reopens the persisted row of a retained terminal run for its first new
-/// follow-up. Does not write a note or touch the task status.
+/// follow-up. The task validation, the `in_progress` transition and the row
+/// activation happen atomically; a done task leaves the row terminal and
+/// retained, and no note is written.
 pub fn reopen(repo: &dyn Repository, run_id: i64) -> Result<AgentRun, AppError> {
     repo.reopen_agent_run(run_id)
 }

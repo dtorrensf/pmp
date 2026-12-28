@@ -798,31 +798,6 @@ impl AgentSessions {
                 "a follow-up cannot be empty".to_string(),
             ));
         }
-        let needs_reopen = {
-            let mut state = lock(&ctx.state);
-            if state.closing || state.finished {
-                return Err(AppError::Validation(
-                    "the agent session is closed".to_string(),
-                ));
-            }
-            if state.active {
-                state.queue.push_back(text.clone());
-                return Ok(FollowUp::Queued);
-            }
-            state.needs_reopen
-        };
-        if needs_reopen {
-            // The row transition happens only when the first follow-up is
-            // actually sent; a failure leaves the session open and idle.
-            runs::reopen(ctx.repo.as_ref(), ctx.run_id)?;
-            let mut state = lock(&ctx.state);
-            if state.closing || state.finished {
-                return Err(AppError::Validation(
-                    "the agent session is closed".to_string(),
-                ));
-            }
-            state.needs_reopen = false;
-        }
         let active = {
             let mut state = lock(&ctx.state);
             if state.closing || state.finished {
@@ -834,12 +809,25 @@ impl AgentSessions {
                 state.queue.push_back(text.clone());
                 return Ok(FollowUp::Queued);
             }
+            if state.needs_reopen {
+                // Validating the task, moving it to `in_progress` and activating
+                // the terminal/retained row happen atomically. On any refusal
+                // the session stays open, idle and awaiting its first follow-up.
+                runs::reopen(ctx.repo.as_ref(), ctx.run_id)?;
+                state.needs_reopen = false;
+            } else {
+                // The live row is already running, but an external writer may
+                // have marked the task done since the previous turn. Refuse
+                // before reserving the turn or writing anything.
+                runs::mark_started(ctx.repo.as_ref(), ctx.task_id)?;
+            }
             state.active = true;
             state.turn += 1;
+            state.cancel_requested = false;
             state.turn
         };
-        // `active` is the new turn number here; `start_turn` expects to own the
-        // counter, so hand it the already-reserved turn.
+        // `active` is the new turn number here; the state lock reserved and
+        // validated the turn, so already-reserved turn goes straight to spawn.
         start_reserved_turn(ctx.clone(), text, Actor::User, active);
         Ok(FollowUp::Sent)
     }
@@ -1067,6 +1055,14 @@ pub(crate) async fn open_session(
 
 /// Starts a turn, reserving the next turn number.
 fn start_turn(ctx: Arc<SessionContext>, prompt: String, actor: Actor) {
+    // A follow-up on an `InReview` task reopens it while the agent works; an
+    // initial prompt was already marked when its run opened. A refused
+    // transition must not write a transcript entry, announce a turn or prompt
+    // the agent.
+    if let Err(error) = runs::mark_started(ctx.repo.as_ref(), ctx.task_id) {
+        tracing::warn!(%error, task = ctx.task_id, "cannot mark the task in progress for the turn");
+        return;
+    }
     let turn = {
         let mut state = lock(&ctx.state);
         if state.closing || state.finished {
@@ -1086,7 +1082,8 @@ fn start_turn(ctx: Arc<SessionContext>, prompt: String, actor: Actor) {
     start_reserved_turn(ctx, prompt, actor, turn);
 }
 
-/// Starts a turn whose number the caller already reserved.
+/// Starts a turn whose number the caller already reserved and whose task was
+/// already validated and marked `in_progress`.
 fn start_reserved_turn(ctx: Arc<SessionContext>, prompt: String, actor: Actor, turn: u32) {
     {
         let mut state = lock(&ctx.state);
@@ -1095,12 +1092,6 @@ fn start_reserved_turn(ctx: Arc<SessionContext>, prompt: String, actor: Actor, t
         }
         state.active = true;
         state.cancel_requested = false;
-    }
-    // A follow-up on an `InReview` task reopens it while the agent works; the
-    // first prompt was already marked when its run opened. Idempotent for an
-    // already `InProgress` task.
-    if let Err(error) = runs::mark_started(ctx.repo.as_ref(), ctx.task_id) {
-        tracing::warn!(%error, task = ctx.task_id, "cannot mark the task in progress for the turn");
     }
     write_entry(
         &ctx,
@@ -2783,6 +2774,136 @@ mod tests {
             fixture.repo.list_task_notes(fixture.task_id).unwrap().len(),
             1
         );
+        assert!(agent.finished().await);
+    }
+
+    #[tokio::test]
+    async fn a_done_task_between_load_and_first_follow_up_leaves_everything_untouched() {
+        let fixture = resume_fixture();
+        let (client, mut agent) = sim::spawn(SimOptions::default()).await;
+        let mut events = TuiEvents::detached(None, deadline());
+        let data_dir = tempfile::tempdir().unwrap();
+        let mut sessions = resume_sessions(&events, client, data_dir.path());
+        let resumed = sessions
+            .resume_task(&fixture.prepared, fixture.repo.clone())
+            .await
+            .expect("reopens");
+        let transcript_before = std::fs::read_to_string(&fixture.transcript_path).unwrap();
+
+        fixture
+            .repo
+            .update_task_status(fixture.task_id, Status::Done)
+            .unwrap();
+        let error = sessions
+            .send_follow_up(&resumed.session, "please continue")
+            .expect_err("a done task refuses the first follow-up");
+        assert!(error.user_message().contains("already done"), "{error:?}");
+
+        assert!(agent.prompt_params().is_none(), "no prompt is sent");
+        assert!(
+            sessions.contains(&resumed.session),
+            "the reopened session stays open"
+        );
+        assert!(
+            sessions.awaiting_reopen(&resumed.session),
+            "the row stays terminal until a follow-up is accepted"
+        );
+        let row = fixture.repo.get_agent_run(fixture.run_id).unwrap();
+        assert_eq!(row.status, AgentRunStatus::Failed);
+        assert_eq!(row.summary.as_deref(), Some("old summary"));
+        assert_eq!(
+            row.workspace.as_ref().map(|workspace| workspace.state),
+            Some(CleanupState::Retained)
+        );
+        assert_eq!(
+            fixture.repo.get_task(fixture.task_id).unwrap().status,
+            Status::Done
+        );
+        assert_eq!(
+            std::fs::read_to_string(&fixture.transcript_path).unwrap(),
+            transcript_before,
+            "the refused follow-up writes no transcript entry"
+        );
+        assert!(
+            matches!(next_event(&mut events).await, TuiEvent::Tick),
+            "the refused follow-up emits no turn-started event"
+        );
+
+        let closed = sessions.close(&resumed.session).await.expect("closes");
+        assert_eq!(closed.turns, 0);
+        let row = fixture.repo.get_agent_run(fixture.run_id).unwrap();
+        assert_eq!(row.status, AgentRunStatus::Failed);
+        assert_eq!(row.summary.as_deref(), Some("old summary"));
+        assert_eq!(
+            fixture.repo.list_task_notes(fixture.task_id).unwrap().len(),
+            1
+        );
+        assert!(agent.finished().await);
+    }
+
+    #[tokio::test]
+    async fn a_failed_mark_started_refuses_the_follow_up_without_a_prompt() {
+        let (repo, task_id, workspace) = workspace_task();
+        let (client, mut agent) = sim::spawn(SimOptions {
+            updates: vec![json!({
+                "sessionUpdate": "agent_message_chunk",
+                "content": { "type": "text", "text": "first" },
+            })],
+            ..SimOptions::default()
+        })
+        .await;
+        client.initialize().await.unwrap();
+        let session = client.new_session(workspace.path()).await.unwrap();
+        let runs_dir = tempfile::tempdir().unwrap();
+        let mut events = TuiEvents::detached(None, deadline());
+        let mut sessions = AgentSessions::new(events.sender()).with_runs_dir(runs_dir.path());
+        sessions
+            .start_prompt(
+                client.clone(),
+                session.clone(),
+                "claude",
+                task_id,
+                "implement it".to_string(),
+                repo.clone(),
+            )
+            .unwrap();
+        let _ = next_event(&mut events).await; // turn started
+        let first = next_finished(&mut events).await;
+        assert_eq!(first.turn, 1);
+        let prompt_before = agent.prompt_params();
+        let transcript_path = repo.list_agent_runs(task_id).unwrap()[0]
+            .transcript_path
+            .clone()
+            .unwrap();
+        let transcript_before = std::fs::read_to_string(&transcript_path).unwrap();
+
+        repo.update_task_status(task_id, Status::Done).unwrap();
+        let error = sessions
+            .send_follow_up(&session, "also run the tests")
+            .expect_err("a done task refuses the follow-up");
+        assert!(error.user_message().contains("already done"), "{error:?}");
+
+        assert_eq!(
+            agent.prompt_params(),
+            prompt_before,
+            "no further prompt is sent"
+        );
+        assert_eq!(
+            std::fs::read_to_string(&transcript_path).unwrap(),
+            transcript_before,
+            "the refused follow-up writes no transcript entry"
+        );
+        assert!(
+            matches!(next_event(&mut events).await, TuiEvent::Tick),
+            "the refused follow-up emits no turn-started event"
+        );
+        assert_eq!(
+            repo.get_task(task_id).unwrap().status,
+            Status::Done,
+            "the task stays done"
+        );
+        assert!(sessions.contains(&session));
+        sessions.close(&session).await.unwrap();
         assert!(agent.finished().await);
     }
 }

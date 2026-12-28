@@ -1219,6 +1219,12 @@ impl App {
             return;
         };
         let run_id = run.id.unwrap_or_default();
+        if self.has_active_session_for_run(run_id) {
+            self.push_error(format!(
+                "run #{run_id} still has an open agent session; close it before cleaning up"
+            ));
+            return;
+        }
         let Some(workspace) = run.workspace.as_ref() else {
             self.push_error(format!(
                 "run #{run_id} has no isolated worktree to clean up"
@@ -1286,6 +1292,16 @@ impl App {
     /// Runs the cleanup the user confirmed. A refusal for uncommitted work or
     /// unmerged commits keeps the question open with the explicit discard step.
     fn confirm_cleanup(&mut self, prompt: CleanupPrompt) {
+        if self.has_active_session_for_run(prompt.run_id) {
+            if let Some(panel) = self.agent_panel.as_mut() {
+                panel.cleanup = None;
+            }
+            self.push_error(format!(
+                "run #{} still has an open agent session; close it before cleaning up",
+                prompt.run_id
+            ));
+            return;
+        }
         let options = CleanupOptions {
             delete_branch: prompt.delete_branch,
             discard_changes: prompt.discard,
@@ -1327,6 +1343,13 @@ impl App {
                 self.push_error(error.user_message());
             }
         }
+    }
+
+    /// Whether the selected persisted run is the live session currently open.
+    fn has_active_session_for_run(&self, run_id: i64) -> bool {
+        self.active_run
+            .as_ref()
+            .is_some_and(|run| run.session.is_some() && run.run_id == Some(run_id))
     }
 
     /// The workspace state of a run in the open panel.
