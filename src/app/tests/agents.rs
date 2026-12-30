@@ -385,22 +385,41 @@ fn launching_a_run_opens_the_panel_and_follows_live_output() {
 
 #[test]
 fn the_panel_loads_saved_transcripts_and_opens_the_selected_run() {
+    use crate::screens::UiContext;
+    use crate::screens::components::agent::render_panel;
+    use crate::tui::transcript::{self, Writer};
+    use ratatui::{Terminal, backend::TestBackend};
+
+    fn rendered_panel(app: &App) -> String {
+        let view = app.agent_panel_view().unwrap();
+        let mut terminal = Terminal::new(TestBackend::new(90, 24)).unwrap();
+        let ui = UiContext::default();
+        terminal
+            .draw(|frame| render_panel(frame, frame.area(), &view, &ui))
+            .unwrap();
+        crate::screens::test_utils::buffer_to_string(terminal.backend().buffer())
+    }
+
+    fn answer(text: &str) -> SessionUpdate {
+        SessionUpdate::AgentMessageChunk {
+            content: ContentBlock::text(text),
+            message_id: None,
+        }
+    }
+
     let (repo, mut app, task_id, _workspace) = ready_app(&[("claude", "unused")]);
     let runs = tempfile::tempdir().unwrap();
-    let write = |name: &str, text: &str| {
-        let path = runs.path().join(name);
-        let line = serde_json::json!({
-            "sessionId": "sess-1",
-            "update": {
-                "sessionUpdate": "agent_message_chunk",
-                "content": { "type": "text", "text": text }
-            }
-        });
-        std::fs::write(&path, format!("{line}\n")).unwrap();
-        path
-    };
 
-    let first_path = write("first.jsonl", "First run output.");
+    // Legacy transcript: bare session/update notifications.
+    let first_path = runs.path().join("first.jsonl");
+    let legacy = serde_json::json!({
+        "sessionId": "sess-1",
+        "update": {
+            "sessionUpdate": "agent_message_chunk",
+            "content": { "type": "text", "text": "First run output." }
+        }
+    });
+    std::fs::write(&first_path, format!("{legacy}\n")).unwrap();
     let first = repo.begin_agent_run(task_id, "claude", "sess-1").unwrap();
     repo.set_agent_run_transcript(first.id.unwrap(), first_path.to_str().unwrap())
         .unwrap();
@@ -413,8 +432,19 @@ fn the_panel_loads_saved_transcripts_and_opens_the_selected_run() {
     )
     .unwrap();
 
-    let second_path = write("second.jsonl", "Second run output.");
+    // Current transcript: version 2 envelopes, as the live run writes them.
     let second = repo.begin_agent_run(task_id, "codex", "sess-2").unwrap();
+    let second_path = runs.path().join("second.jsonl");
+    {
+        let mut writer = Writer::open(&second_path, second.id.unwrap(), Vec::new()).unwrap();
+        writer.append_update(
+            1,
+            &SessionUpdateNotification {
+                session_id: SessionId::new("sess-2"),
+                update: answer("Second run output."),
+            },
+        );
+    }
     repo.set_agent_run_transcript(second.id.unwrap(), second_path.to_str().unwrap())
         .unwrap();
     repo.finish_agent_run(
@@ -430,11 +460,13 @@ fn the_panel_loads_saved_transcripts_and_opens_the_selected_run() {
     let view = app.agent_panel_view().unwrap();
     assert!(!view.show_live);
     assert_eq!(view.history.len(), 2);
-    assert_eq!(
-        view.transcript,
-        Some("[agent] Second run output."),
-        "the newest saved transcript loads automatically"
-    );
+    let newest = view.transcript.expect("the newest saved transcript loads");
+    let newest_messages = transcript::messages(newest);
+    assert_eq!(newest_messages.len(), 1, "{newest_messages:?}");
+    assert_eq!(newest_messages[0].text, "Second run output.");
+    let rendered = rendered_panel(&app);
+    assert!(rendered.contains("Second run output."), "{rendered}");
+    assert!(!rendered.contains("no saved transcript"), "{rendered}");
 
     assert!(app.handle_agent_key(KeyCode::Char('h'), KeyModifiers::NONE));
     assert!(app.agent_panel_view().unwrap().history_open);
@@ -444,8 +476,16 @@ fn the_panel_loads_saved_transcripts_and_opens_the_selected_run() {
 
     let view = app.agent_panel_view().unwrap();
     assert!(!view.history_open, "Enter closes the overlay");
-    assert_eq!(view.transcript, Some("[agent] First run output."));
     assert_eq!(view.selected_run, 1);
+    let legacy_text = view
+        .transcript
+        .expect("the selected run loads its transcript");
+    let legacy_messages = transcript::messages(legacy_text);
+    assert_eq!(legacy_messages.len(), 1, "{legacy_messages:?}");
+    assert_eq!(legacy_messages[0].text, "First run output.");
+    let rendered = rendered_panel(&app);
+    assert!(rendered.contains("First run output."), "{rendered}");
+    assert!(!rendered.contains("no saved transcript"), "{rendered}");
 }
 
 #[test]

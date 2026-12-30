@@ -203,10 +203,12 @@ impl Writer {
     }
 }
 
-/// Reads a run transcript and returns the whole conversation, with the
-/// participants labelled.
+/// Reads a run transcript as stored: the JSONL text, envelopes included.
+///
+/// Feed the result to [`messages`], [`ends_in_thinking`] or [`conversation`].
+/// Formatting it first would turn it into text those parsers cannot read.
 pub fn read(path: &Path) -> std::io::Result<String> {
-    Ok(conversation(&std::fs::read_to_string(path)?))
+    std::fs::read_to_string(path)
 }
 
 /// The agent-only text of a transcript.
@@ -536,7 +538,7 @@ mod tests {
         }
         let content = std::fs::read_to_string(&path).unwrap();
         assert_eq!(extract(&content), "WorkingDone");
-        let rendered = read(&path).unwrap();
+        let rendered = conversation(&read(&path).unwrap());
         assert!(rendered.contains("[pmp] Implement it"), "{rendered}");
         assert!(rendered.contains("[user] Also test"), "{rendered}");
     }
@@ -616,6 +618,30 @@ mod tests {
     }
 
     #[test]
+    fn a_stored_transcript_reads_back_as_renderable_messages() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("1.jsonl");
+        {
+            let mut writer = Writer::open(&path, 7, Vec::new()).unwrap();
+            writer.append(1, Actor::Pmp, EntryType::Prompt, json!({"text": "Go"}));
+            writer.append_update(
+                1,
+                &SessionUpdateNotification {
+                    session_id: SessionId::new("sess-1"),
+                    update: text_update("Done."),
+                },
+            );
+        }
+        let stored = read(&path).unwrap();
+        assert_eq!(stored, std::fs::read_to_string(&path).unwrap());
+
+        let parsed = messages(&stored);
+        assert_eq!(parsed.len(), 2, "{parsed:?}");
+        assert_eq!(parsed[1].actor, Actor::Agent);
+        assert_eq!(parsed[1].text, "Done.");
+    }
+
+    #[test]
     fn conversation_labels_pmp_user_agent_and_system() {
         let dir = tempfile::tempdir().unwrap();
         let path = dir.path().join("1.jsonl");
@@ -660,7 +686,7 @@ mod tests {
                 json!({"outcome": "finished", "stop_reason": "end_turn"}),
             );
         }
-        let rendered = read(&path).unwrap();
+        let rendered = conversation(&read(&path).unwrap());
         assert!(
             rendered.starts_with("[system] session sess-1 opened"),
             "{rendered}"
