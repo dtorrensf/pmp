@@ -6,6 +6,7 @@
 //! status and priority, a dependency flowchart (when small enough) and a task
 //! table plus per-task notes, all derived from the frozen `CompactSnapshot`.
 
+use std::io::Write;
 use std::path::{Path, PathBuf};
 use std::time::{SystemTime, UNIX_EPOCH};
 
@@ -56,9 +57,57 @@ pub(crate) fn write_markdown_export(
     let stem = sanitize_file_component(version_name);
     let target = base.join(file_name(&stem));
     ensure_within_dir(&base, &target)?;
-    std::fs::write(&target, markdown)
+    write_export_file(&target, markdown)
         .map_err(|e| AppError::Validation(format!("cannot write export file: {e}")))?;
     Ok(client_path(target))
+}
+
+/// Writes an export without following a symlink at the final path component.
+fn write_export_file(target: &Path, markdown: &str) -> std::io::Result<()> {
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::OpenOptionsExt;
+
+        let mut file = std::fs::OpenOptions::new()
+            .write(true)
+            .create(true)
+            .truncate(true)
+            .custom_flags(libc::O_NOFOLLOW)
+            .open(target)?;
+        file.write_all(markdown.as_bytes())
+    }
+
+    #[cfg(windows)]
+    {
+        use std::os::windows::fs::{MetadataExt, OpenOptionsExt};
+
+        // Open the reparse point itself instead of traversing its target.
+        const FILE_FLAG_OPEN_REPARSE_POINT: u32 = 0x0020_0000;
+        const FILE_ATTRIBUTE_REPARSE_POINT: u32 = 0x0000_0400;
+        let mut file = std::fs::OpenOptions::new()
+            .write(true)
+            .create(true)
+            .custom_flags(FILE_FLAG_OPEN_REPARSE_POINT)
+            .open(target)?;
+        if file.metadata()?.file_attributes() & FILE_ATTRIBUTE_REPARSE_POINT != 0 {
+            return Err(std::io::Error::new(
+                std::io::ErrorKind::InvalidInput,
+                "refusing to write export through a symbolic link",
+            ));
+        }
+        file.set_len(0)?;
+        file.write_all(markdown.as_bytes())
+    }
+
+    #[cfg(not(any(unix, windows)))]
+    {
+        // Exclusive creation is atomic and refuses existing symlinks.
+        let mut file = std::fs::OpenOptions::new()
+            .write(true)
+            .create_new(true)
+            .open(target)?;
+        file.write_all(markdown.as_bytes())
+    }
 }
 
 /// Returns `path` without the Windows verbatim prefix that `canonicalize`
@@ -337,6 +386,54 @@ mod tests {
         let err = write_markdown_export(dir.path(), "v1", |_| "../escape.md".to_string(), "x")
             .unwrap_err();
         assert!(matches!(err, AppError::Validation(message) if message.contains("escapes")));
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn write_markdown_export_does_not_follow_a_symlink_at_the_target() {
+        use std::os::unix::fs::symlink;
+
+        let dir = tempfile::tempdir().unwrap();
+        let outside_dir = tempfile::tempdir().unwrap();
+        let outside = outside_dir.path().join("outside.md");
+        std::fs::write(&outside, "untouched").unwrap();
+        symlink(&outside, dir.path().join("notes.md")).unwrap();
+
+        let err = write_markdown_export(dir.path(), "v1", |_| "notes.md".to_string(), "# Evil\n")
+            .unwrap_err();
+        assert!(
+            matches!(err, AppError::Validation(message) if message.contains("cannot write export file"))
+        );
+        assert_eq!(std::fs::read_to_string(&outside).unwrap(), "untouched");
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn write_markdown_export_does_not_follow_a_dangling_symlink_at_the_target() {
+        use std::os::unix::fs::symlink;
+
+        let dir = tempfile::tempdir().unwrap();
+        let outside_dir = tempfile::tempdir().unwrap();
+        let outside = outside_dir.path().join("missing.md");
+        symlink(&outside, dir.path().join("notes.md")).unwrap();
+
+        let err = write_markdown_export(dir.path(), "v1", |_| "notes.md".to_string(), "# Evil\n")
+            .unwrap_err();
+        assert!(
+            matches!(err, AppError::Validation(message) if message.contains("cannot write export file"))
+        );
+        assert!(!outside.exists());
+    }
+
+    #[test]
+    fn write_markdown_export_replaces_an_existing_regular_file() {
+        let dir = tempfile::tempdir().unwrap();
+        let target = dir.path().join("notes.md");
+        std::fs::write(&target, "old").unwrap();
+
+        write_markdown_export(dir.path(), "v1", |_| "notes.md".to_string(), "new").unwrap();
+
+        assert_eq!(std::fs::read_to_string(&target).unwrap(), "new");
     }
 
     #[test]

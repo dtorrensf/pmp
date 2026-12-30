@@ -1584,6 +1584,7 @@ dependencies = [
  "crossterm",
  "dirs",
  "insta",
+ "libc",
  "mockito",
  "pretty_assertions",
  "ratatui",
