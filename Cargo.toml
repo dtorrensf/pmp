@@ -11,6 +11,7 @@ authors = ["Diego Torréns Farias <dtorrensfarias@outlook.com>"]
 anyhow = "1"
 crossterm = "0.29"
 dirs = "5"
+libc = "0.2"
 ratatui = "0.30.2"
 refinery = { version = "0.10", features = ["rusqlite"] }
 rmcp = { version = "3.13", default-features = false, features = ["server", "transport-io", "macros"] }
